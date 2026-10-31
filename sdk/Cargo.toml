@@ -1,0 +1,9 @@
+[package]
+name = "kernel-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Rust author interface for kernel WebAssembly plugins"
+
+[dependencies]
+wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc", "std"] }

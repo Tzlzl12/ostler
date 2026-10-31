@@ -1,0 +1,6 @@
+id = "example.uppercase"
+version = "1.0.0"
+
+[[provides]]
+name = "example:uppercase"
+version = "1.0.0"

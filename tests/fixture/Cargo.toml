@@ -1,0 +1,21 @@
+[package]
+name = "kernel-test-fixture"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[features]
+default = []
+forward = []
+init-trap = []
+init-fail = []
+cleanup-a = []
+cleanup-b = []
+stop-error = []
+
+[dependencies]
+kernel-sdk = { package = "kernel-sdk", path = "../../sdk" }
+
+[lib]
+crate-type = ["cdylib"]

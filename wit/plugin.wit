@@ -1,0 +1,34 @@
+package kernel:plugin@0.1.0;
+
+interface host {
+    variant call-error {
+        not-bound(string),
+        revoked,
+        busy,
+        reentrant,
+        payload-too-large,
+        resource-limit,
+        application(list<u8>),
+        fault(string),
+    }
+
+    // A per-Store proxy, not a transferable provider identity.
+    resource capability {
+        call: func(method: string, payload: list<u8>) -> result<list<u8>, call-error>;
+    }
+
+    resolve: func(alias: string) -> result<option<own<capability>>, call-error>;
+}
+
+interface guest {
+    use host.{call-error};
+
+    init: func() -> result<_, call-error>;
+    call: func(capability: string, method: string, payload: list<u8>) -> result<list<u8>, call-error>;
+    stop: func() -> result<_, call-error>;
+}
+
+world plugin {
+    import host;
+    export guest;
+}

@@ -1,0 +1,9 @@
+[workspace]
+members = ["uppercase", "greeter"]
+resolver = "3"
+
+[workspace.dependencies]
+kernel-sdk = { path = "../../sdk" }
+
+[profile.dev]
+debug = 1

@@ -1,0 +1,10 @@
+id = "example.greeter"
+version = "1.0.0"
+
+[[provides]]
+name = "example:greeter"
+version = "1.0.0"
+
+[[requires]]
+alias = "uppercase"
+capability = { name = "example:uppercase", version = "1.0.0" }

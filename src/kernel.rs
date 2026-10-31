@@ -1,0 +1,729 @@
+//! Authoritative instance state, call admission, and host-owned work.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use futures::{
+    future::{BoxFuture, FutureExt, poll_fn},
+    lock::Mutex as AsyncMutex,
+    stream::{FuturesUnordered, Stream},
+};
+use wasmtime::{Config, Engine, component::Component};
+
+use crate::{
+    Error, InstanceSpec, Manifest, Operation, Result,
+    operation::Completion,
+    runtime::{Guest, Invocation},
+};
+
+mod lifecycle;
+
+static NEXT_KERNEL: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ArtifactId {
+    kernel: u64,
+    serial: u64,
+}
+
+/// An incarnation, not a reusable instance name. IDs are scoped to a kernel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct InstanceId {
+    kernel: u64,
+    serial: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CapabilityHandle {
+    kernel: u64,
+    target: Target,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Initializing,
+    Ready,
+    Running,
+    Stopping,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Termination {
+    Clean,
+    Faulted,
+}
+
+#[derive(Clone, Debug)]
+pub struct InstanceSnapshot {
+    pub id: InstanceId,
+    pub name: String,
+    pub phase: Phase,
+    pub termination: Option<Termination>,
+    /// An exported init/call/stop has not completed, including cooperative yields.
+    /// Component instantiation is instead represented by `Phase::Initializing`.
+    pub in_flight: bool,
+    pub queued: usize,
+    pub resource_handles: usize,
+    pub last_error: Option<Error>,
+}
+
+/// Per-kernel limits. Store resource handles are bounded independently per instance.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub max_artifacts: usize,
+    pub max_instances: usize,
+    /// Ended diagnostics retained in addition to active instances.
+    pub max_history: usize,
+    pub max_component_bytes: usize,
+    pub max_payload_bytes: usize,
+    pub max_method_bytes: usize,
+    pub max_resource_handles: usize,
+    /// Bytes per linear memory, not total Store memory. The adapter allows up to 16 memories.
+    pub memory_bytes: usize,
+    pub fuel: u64,
+    pub fuel_yield_interval: u64,
+    pub max_nesting: usize,
+    /// Total delegated attempts per root or lifecycle scope, including Busy retries.
+    pub max_nested_calls: usize,
+    /// Waiting roots per instance; the currently executing root is not counted.
+    pub queue_capacity: usize,
+    /// Soft boundary deadline from submission, not a wall-clock preemption guarantee.
+    pub call_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_artifacts: 64,
+            max_instances: 64,
+            max_history: 128,
+            max_component_bytes: 4 * 1024 * 1024,
+            max_payload_bytes: 64 * 1024,
+            max_method_bytes: 128,
+            max_resource_handles: 64,
+            memory_bytes: 8 * 1024 * 1024,
+            fuel: 1_000_000,
+            fuel_yield_interval: 1_000,
+            max_nesting: 32,
+            max_nested_calls: 128,
+            queue_capacity: 32,
+            call_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The application owns this driver. Activate, submit, and stop enqueue owned work;
+/// only `poll`/`drive` execute it. Install performs synchronous validation/compilation.
+/// A mutable driver borrow excludes concurrent pumps; use `poll` in an application's
+/// event loop to interleave commands rather than blocking on an undriven operation.
+pub struct Kernel {
+    shared: Arc<Shared>,
+    work: FuturesUnordered<BoxFuture<'static, ()>>,
+}
+
+impl std::fmt::Debug for Kernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.shared.state();
+        f.debug_struct("Kernel")
+            .field("artifacts", &state.artifacts.len())
+            .field("instance_records", &state.instances.len())
+            .field("owned_work", &self.work.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct Shared {
+    pub(crate) engine: Engine,
+    pub(crate) limits: Limits,
+    state: Mutex<State>,
+    lifecycle: AsyncMutex<()>,
+}
+
+struct State {
+    kernel: u64,
+    serial: u64,
+    artifacts: BTreeMap<ArtifactId, Artifact>,
+    instances: BTreeMap<InstanceId, Entry>,
+    history: VecDeque<InstanceId>,
+}
+
+#[derive(Clone)]
+struct Artifact {
+    manifest: Manifest,
+    component: Component,
+}
+
+type Slot = Arc<AsyncMutex<Option<Guest>>>;
+
+struct Entry {
+    name: String,
+    manifest: Manifest,
+    slot: Slot,
+    bindings: BTreeMap<String, Option<Target>>,
+    phase: Phase,
+    batch: u64,
+    reservation: Option<u64>,
+    in_flight: bool,
+    handles: usize,
+    termination: Option<Termination>,
+    last_error: Option<Error>,
+    queue: VecDeque<Request>,
+    worker: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Target {
+    pub(crate) instance: InstanceId,
+    pub(crate) capability: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct CallContext {
+    pub(crate) chain: Vec<InstanceId>,
+    pub(crate) batch: Option<u64>,
+    pub(crate) teardown: Option<u64>,
+    pub(crate) deadline: Option<Instant>,
+    budget: Arc<AtomicUsize>,
+}
+
+impl CallContext {
+    pub(crate) fn new(limits: &Limits) -> Self {
+        Self {
+            chain: Vec::new(),
+            batch: None,
+            teardown: None,
+            deadline: None,
+            budget: Arc::new(AtomicUsize::new(limits.max_nested_calls)),
+        }
+    }
+
+    fn charge_nested(&self) -> Result<()> {
+        self.budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .map(|_| ())
+            .map_err(|_| Error::ResourceLimit("delegated call budget".into()))
+    }
+
+    pub(crate) fn check_deadline(&self) -> Result<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(Error::DeadlineExceeded)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Request {
+    target: Target,
+    method: String,
+    payload: Vec<u8>,
+    completion: Completion<Vec<u8>>,
+    deadline: Instant,
+}
+
+impl Kernel {
+    pub fn new(limits: Limits) -> Result<Self> {
+        if limits.max_artifacts == 0
+            || limits.max_instances == 0
+            || limits.queue_capacity == 0
+            || limits.max_resource_handles == 0
+            || limits.memory_bytes == 0
+            || limits.max_component_bytes == 0
+            || limits.max_payload_bytes == 0
+            || limits.max_method_bytes == 0
+            || limits.max_nesting == 0
+            || limits.fuel == 0
+            || limits.fuel_yield_interval == 0
+            || limits.fuel_yield_interval > limits.fuel
+        {
+            return Err(Error::InvalidLimits(
+                "all execution limits must be positive; yield interval must not exceed fuel".into(),
+            ));
+        }
+        let mut config = Config::new();
+        config.wasm_component_model(true).consume_fuel(true);
+        let engine = Engine::new(&config).map_err(|e| Error::Runtime(e.to_string()))?;
+        let shared = Shared {
+            engine,
+            limits,
+            lifecycle: AsyncMutex::new(()),
+            state: Mutex::new(State {
+                kernel: NEXT_KERNEL.fetch_add(1, Ordering::Relaxed),
+                serial: 0,
+                artifacts: BTreeMap::new(),
+                instances: BTreeMap::new(),
+                history: VecDeque::new(),
+            }),
+        };
+        Ok(Self {
+            shared: Arc::new(shared),
+            work: FuturesUnordered::new(),
+        })
+    }
+
+    /// Validate and compile bytes, without executing the component. This is a
+    /// synchronous admission boundary; compilation is not covered by guest fuel.
+    pub fn install(&mut self, manifest: Manifest, bytes: &[u8]) -> Result<ArtifactId> {
+        manifest.validate()?;
+        self.shared
+            .check_size(bytes.len(), self.shared.limits.max_component_bytes)?;
+        if self.shared.state().artifacts.len() >= self.shared.limits.max_artifacts {
+            return Err(Error::ResourceLimit("artifacts".into()));
+        }
+        let component =
+            Component::new(&self.shared.engine, bytes).map_err(|e| Error::Abi(e.to_string()))?;
+        Guest::validate(&self.shared.engine, &component)?;
+        let mut state = self.shared.state();
+        let id = ArtifactId {
+            kernel: state.kernel,
+            serial: state.next()?,
+        };
+        state.artifacts.insert(
+            id,
+            Artifact {
+                manifest,
+                component,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Publish a batch only after every new instance has initialized. Errors
+    /// occurring after admission are reported by the returned operation.
+    pub fn activate(&mut self, specs: Vec<InstanceSpec>) -> Result<Operation<Vec<InstanceId>>> {
+        if specs.is_empty() {
+            return Err(Error::InvalidManifest("empty activation plan".into()));
+        }
+        let (operation, mut completion) = Completion::pair();
+        let shared = self.shared.clone();
+        self.work.push(
+            async move {
+                if !completion.start() {
+                    completion.finish(Err(Error::Cancelled));
+                    return;
+                }
+                let result = lifecycle::activate(shared, specs).await;
+                completion.finish(result);
+            }
+            .boxed(),
+        );
+        Ok(operation)
+    }
+
+    pub fn capability(&self, instance: InstanceId, name: &str) -> Result<CapabilityHandle> {
+        let state = self.shared.state();
+        let entry = state.instances.get(&instance).ok_or(Error::Revoked)?;
+        if entry.phase != Phase::Running {
+            return Err(Error::NotReady);
+        }
+        if !entry.manifest.provides.iter().any(|cap| cap.name == name) {
+            return Err(Error::NotBound(name.into()));
+        }
+        Ok(CapabilityHandle {
+            kernel: state.kernel,
+            target: Target {
+                instance,
+                capability: name.into(),
+            },
+        })
+    }
+
+    /// Admit an external root. Waiting roots are FIFO within each instance.
+    pub fn submit(
+        &mut self, handle: &CapabilityHandle, method: &str, payload: Vec<u8>,
+    ) -> Result<Operation<Vec<u8>>> {
+        self.shared.check_request(method, &payload)?;
+        let mut state = self.shared.state();
+        if handle.kernel != state.kernel {
+            return Err(Error::Revoked);
+        }
+        let entry = state
+            .instances
+            .get_mut(&handle.target.instance)
+            .ok_or(Error::Revoked)?;
+        if entry.phase != Phase::Running {
+            return Err(Error::Revoked);
+        }
+        prune_cancelled(&mut entry.queue);
+        if entry.queue.len() >= self.shared.limits.queue_capacity {
+            return Err(Error::QueueFull);
+        }
+        let (operation, completion) = Completion::pair();
+        let deadline = Instant::now()
+            .checked_add(self.shared.limits.call_timeout)
+            .ok_or_else(|| {
+                Error::InvalidLimits("call deadline is outside the clock range".into())
+            })?;
+        entry.queue.push_back(Request {
+            target: handle.target.clone(),
+            method: method.into(),
+            payload,
+            completion,
+            deadline,
+        });
+        if !entry.worker {
+            entry.worker = true;
+            let shared = self.shared.clone();
+            let id = handle.target.instance;
+            self.work
+                .push(async move { shared.run_queue(id).await }.boxed());
+        }
+        Ok(operation)
+    }
+
+    /// Refuse implicit cascading. An ended instance is an idempotent stop.
+    pub fn stop(&mut self, instance: InstanceId) -> Result<Operation<()>> {
+        {
+            let state = self.shared.state();
+            if !state.instances.contains_key(&instance) {
+                return Err(Error::UnknownInstance);
+            }
+            let consumers = state.consumers(instance);
+            if !consumers.is_empty() && state.instances[&instance].phase != Phase::Ended {
+                return Err(Error::HasConsumers(consumers));
+            }
+        }
+        let (operation, mut completion) = Completion::pair();
+        let shared = self.shared.clone();
+        self.work.push(
+            async move {
+                if !completion.start() {
+                    completion.finish(Err(Error::Cancelled));
+                    return;
+                }
+                let result = lifecycle::stop(shared, instance).await;
+                completion.finish(result);
+            }
+            .boxed(),
+        );
+        Ok(operation)
+    }
+
+    pub fn snapshot(&self, id: InstanceId) -> Result<InstanceSnapshot> {
+        let state = self.shared.state();
+        let entry = state.instances.get(&id).ok_or(Error::UnknownInstance)?;
+        Ok(InstanceSnapshot {
+            id,
+            name: entry.name.clone(),
+            phase: entry.phase,
+            termination: entry.termination,
+            in_flight: entry.in_flight,
+            queued: entry
+                .queue
+                .iter()
+                .filter(|request| !request.completion.cancelled())
+                .count(),
+            resource_handles: entry.handles,
+            last_error: entry.last_error.clone(),
+        })
+    }
+
+    pub fn instances(&self) -> Vec<InstanceSnapshot> {
+        let ids: Vec<_> = self.shared.state().instances.keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|id| self.snapshot(id).ok())
+            .collect()
+    }
+
+    /// Poll owned work with a bounded completion budget. Pending does not mean
+    /// failure: Wasmtime fuel yields and other instance work must keep advancing.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        for _ in 0..32 {
+            match std::pin::Pin::new(&mut self.work).poll_next(cx) {
+                Poll::Ready(Some(())) => continue,
+                Poll::Ready(None) => return Poll::Ready(()),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    /// Drive until all currently admitted work finishes. The application must
+    /// not block this same thread waiting on an Operation instead of driving.
+    pub async fn drive(&mut self) {
+        poll_fn(|cx| self.poll(cx)).await
+    }
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("kernel state poisoned by a host panic")
+    }
+
+    pub(crate) fn check_size(&self, actual: usize, limit: usize) -> Result<()> {
+        if actual > limit {
+            Err(Error::PayloadTooLarge { limit, actual })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_request(&self, method: &str, payload: &[u8]) -> Result<()> {
+        self.check_size(method.len(), self.limits.max_method_bytes)?;
+        self.check_size(payload.len(), self.limits.max_payload_bytes)
+    }
+
+    pub(crate) fn resolve(&self, owner: InstanceId, alias: &str) -> Result<Option<Target>> {
+        let state = self.state();
+        let entry = state.instances.get(&owner).ok_or(Error::Revoked)?;
+        entry
+            .bindings
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| Error::NotBound(alias.into()))
+    }
+
+    pub(crate) fn handles(&self, id: InstanceId, count: usize) {
+        if let Some(entry) = self.state().instances.get_mut(&id) {
+            entry.handles = count;
+        }
+    }
+
+    fn admission(&self, target: &Target, context: &CallContext) -> Result<Slot> {
+        if context.chain.contains(&target.instance) {
+            return Err(Error::Reentrant);
+        }
+        if context.chain.len() >= self.limits.max_nesting {
+            return Err(Error::ResourceLimit("call depth".into()));
+        }
+        let state = self.state();
+        let entry = state
+            .instances
+            .get(&target.instance)
+            .ok_or(Error::Revoked)?;
+        let teardown = context.teardown.is_some() && context.teardown == entry.reservation;
+        let allowed = entry.phase == Phase::Running
+            || (entry.phase == Phase::Ready && context.batch == Some(entry.batch))
+            || (matches!(entry.phase, Phase::Ready | Phase::Stopping) && teardown);
+        if !allowed {
+            return Err(Error::Revoked);
+        }
+        if let Some(reservation) = entry.reservation {
+            // A drain barrier closes new ingress, not the dependency calls of
+            // guest work that already held a reserved slot when it was installed.
+            let continuing = context.chain.iter().any(|caller| {
+                state
+                    .instances
+                    .get(caller)
+                    .is_some_and(|entry| entry.reservation == Some(reservation) && entry.in_flight)
+            });
+            if context.teardown != Some(reservation) && !continuing {
+                return Err(Error::Busy);
+            }
+        }
+        Ok(entry.slot.clone())
+    }
+
+    pub(crate) fn invoke(
+        self: Arc<Self>, target: Target, mut context: CallContext, method: String, payload: Vec<u8>,
+    ) -> BoxFuture<'static, Result<Vec<u8>>> {
+        async move {
+            self.check_request(&method, &payload)?;
+            context.check_deadline()?;
+            context.charge_nested()?;
+            let slot = self.admission(&target, &context)?;
+            let mut guard = slot.try_lock().ok_or(Error::Busy)?;
+            context.chain.push(target.instance);
+            self.run_guest(
+                target.instance,
+                &mut guard,
+                context,
+                Invocation::Call {
+                    capability: target.capability,
+                    method,
+                    payload,
+                },
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    async fn run_guest(
+        self: &Arc<Self>, id: InstanceId, slot: &mut Option<Guest>, context: CallContext,
+        invocation: Invocation,
+    ) -> Result<Vec<u8>> {
+        let guest = slot.as_mut().ok_or(Error::Revoked)?;
+        if let Some(entry) = self.state().instances.get_mut(&id) {
+            entry.in_flight = true;
+        }
+        let result = guest.invoke(context, invocation).await;
+        if let Some(entry) = self.state().instances.get_mut(&id) {
+            entry.in_flight = false;
+        }
+        if matches!(result, Err(Error::Fault { .. })) {
+            *slot = None;
+            self.end(id, result.as_ref().err().cloned());
+        }
+        result
+    }
+
+    async fn run_queue(self: Arc<Self>, id: InstanceId) {
+        loop {
+            let slot = {
+                let mut state = self.state();
+                let Some(entry) = state.instances.get_mut(&id) else {
+                    return;
+                };
+                prune_cancelled(&mut entry.queue);
+                if entry.phase != Phase::Running {
+                    for mut request in entry.queue.drain(..) {
+                        request.completion.finish(Err(Error::Revoked));
+                    }
+                }
+                if entry.queue.is_empty() {
+                    entry.worker = false;
+                    return;
+                }
+                entry.slot.clone()
+            };
+            // Root waiters own no execution slot while waiting for admission.
+            let reserved = self
+                .state()
+                .instances
+                .get(&id)
+                .is_none_or(|e| e.reservation.is_some());
+            if reserved {
+                yield_once().await;
+                continue;
+            }
+            let Some(mut guard) = slot.try_lock() else {
+                yield_once().await;
+                continue;
+            };
+            let request = self
+                .state()
+                .instances
+                .get_mut(&id)
+                .and_then(|entry| entry.queue.pop_front());
+            let Some(mut request) = request else {
+                continue;
+            };
+            if Instant::now() >= request.deadline {
+                request.completion.finish(Err(Error::DeadlineExceeded));
+                continue;
+            }
+            if !request.completion.start() {
+                request.completion.finish(Err(Error::Cancelled));
+                continue;
+            }
+            let context = CallContext {
+                chain: vec![id],
+                deadline: Some(request.deadline),
+                ..CallContext::new(&self.limits)
+            };
+            let result = self
+                .run_guest(
+                    id,
+                    &mut guard,
+                    context,
+                    Invocation::Call {
+                        capability: request.target.capability,
+                        method: request.method,
+                        payload: request.payload,
+                    },
+                )
+                .await;
+            request.completion.finish(result);
+            drop(guard);
+            yield_once().await;
+        }
+    }
+
+    fn end(&self, id: InstanceId, error: Option<Error>) {
+        let mut state = self.state();
+        if let Some(entry) = state.instances.get_mut(&id) {
+            if entry.phase == Phase::Ended {
+                return;
+            }
+            entry.phase = Phase::Ended;
+            entry.termination = Some(if error.is_some() {
+                Termination::Faulted
+            } else {
+                Termination::Clean
+            });
+            // Diagnostics retain the category, not business error payloads.
+            entry.last_error = error.map(|error| match error {
+                Error::Application(_) => Error::Application(Vec::new()),
+                other => other,
+            });
+            entry.handles = 0;
+            entry.bindings.clear();
+            for mut request in entry.queue.drain(..) {
+                request.completion.finish(Err(Error::Revoked));
+            }
+            state.history.push_back(id);
+        }
+        while state.history.len() > self.limits.max_history {
+            if let Some(old) = state.history.pop_front() {
+                state.instances.remove(&old);
+            }
+        }
+    }
+}
+
+impl State {
+    fn next(&mut self) -> Result<u64> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceLimit("identity space".into()))?;
+        Ok(self.serial)
+    }
+
+    fn consumers(&self, provider: InstanceId) -> Vec<InstanceId> {
+        self.instances
+            .iter()
+            .filter_map(|(id, entry)| {
+                (entry.phase != Phase::Ended
+                    && entry
+                        .bindings
+                        .values()
+                        .flatten()
+                        .any(|t| t.instance == provider))
+                .then_some(*id)
+            })
+            .collect()
+    }
+}
+
+fn prune_cancelled(queue: &mut VecDeque<Request>) {
+    queue.retain_mut(|request| {
+        if request.completion.cancelled() {
+            request.completion.finish(Err(Error::Cancelled));
+            false
+        } else {
+            true
+        }
+    });
+}
+
+async fn yield_once() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}

@@ -1,0 +1,166 @@
+#![allow(dead_code)]
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
+
+use kernel::{CapabilityDecl, Dependency, InstanceId, InstanceSpec, Kernel, Manifest};
+use semver::Version;
+
+struct BuildLock(fs::File);
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn component(feature: &str) -> Vec<u8> {
+    let key = feature_key(feature);
+    if let Some(bytes) = cached(&key) {
+        return bytes;
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let target_dir = root.join("tests/fixture/target");
+    fs::create_dir_all(&target_dir).expect("fixture target");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(target_dir.join("build.lock"))
+        .expect("fixture build lock");
+    lock_file.lock().expect("lock fixture build");
+    let _lock = BuildLock(lock_file);
+    if let Some(bytes) = cached(&key) {
+        return bytes;
+    }
+    let mut command = Command::new("cargo");
+    command.env("CARGO_BUILD_JOBS", "2");
+    command.current_dir(root.join("tests/fixture"));
+    command.args([
+        "build",
+        "--locked",
+        "--jobs",
+        "2",
+        "--target-dir",
+        target_dir.to_str().expect("target dir"),
+        "--target",
+        "wasm32-unknown-unknown",
+        "--lib",
+        "--no-default-features",
+    ]);
+    if key != "base" {
+        let features = key.replace('_', ",");
+        command.args(["--features", &features]);
+    }
+    let output = command.output().expect("build fixture");
+    assert!(
+        output.status.success(),
+        "fixture build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wasm = target_dir.join("wasm32-unknown-unknown/debug/kernel_test_fixture.wasm");
+    let module = fs::read(&wasm).unwrap_or_else(|_| panic!("fixture wasm {}", wasm.display()));
+    let encoded = wit_component::ComponentEncoder::default()
+        .module(&module)
+        .expect("component module")
+        .validate(true)
+        .encode()
+        .expect("component encode");
+    cache()
+        .lock()
+        .expect("component cache")
+        .insert(key, encoded.clone());
+    encoded
+}
+
+pub fn cap(name: &str, version: &str) -> CapabilityDecl {
+    CapabilityDecl {
+        name: name.into(),
+        version: Version::parse(version).unwrap(),
+    }
+}
+
+pub fn provider_manifest(name: &str) -> Manifest {
+    Manifest {
+        id: name.into(),
+        version: Version::new(1, 0, 0),
+        provides: vec![cap("echo", "1.0.0")],
+        requires: vec![],
+    }
+}
+
+pub fn consumer_manifest(name: &str, optional: bool) -> Manifest {
+    Manifest {
+        id: name.into(),
+        version: Version::new(1, 0, 0),
+        provides: vec![cap("echo", "1.0.0")],
+        requires: vec![Dependency {
+            alias: "dep".into(),
+            capability: cap("echo", "1.0.0"),
+            optional,
+        }],
+    }
+}
+
+pub fn spec(name: &str, artifact: kernel::ArtifactId) -> InstanceSpec {
+    InstanceSpec::new(name, artifact)
+}
+
+pub async fn wait<T>(kernel: &mut Kernel, op: kernel::Operation<T>) -> kernel::Result<T> {
+    futures::join!(kernel.drive(), op.wait()).1
+}
+
+pub fn activate(k: &mut Kernel, specs: Vec<InstanceSpec>) -> kernel::Result<Vec<InstanceId>> {
+    let op = k.activate(specs)?;
+    futures::executor::block_on(wait(k, op))
+}
+
+pub fn stop(k: &mut Kernel, id: InstanceId) -> kernel::Result<()> {
+    let op = k.stop(id)?;
+    futures::executor::block_on(wait(k, op))
+}
+
+pub fn call(
+    k: &mut Kernel, id: InstanceId, method: &str, payload: &[u8],
+) -> kernel::Result<Vec<u8>> {
+    let handle = k.capability(id, "echo")?;
+    let op = k.submit(&handle, method, payload.to_vec())?;
+    futures::executor::block_on(wait(k, op))
+}
+
+pub fn poll_until(
+    kernel: &mut Kernel, mut ready: impl FnMut(&mut Kernel) -> bool, bound: usize,
+) -> bool {
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    for _ in 0..bound {
+        let _ = kernel.poll(&mut context);
+        if ready(kernel) {
+            return true;
+        }
+    }
+    ready(kernel)
+}
+
+fn cache() -> &'static Mutex<HashMap<String, Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached(key: &str) -> Option<Vec<u8>> {
+    cache().lock().expect("component cache").get(key).cloned()
+}
+
+fn feature_key(feature: &str) -> String {
+    let mut parts: Vec<_> = feature.split(',').filter(|part| !part.is_empty()).collect();
+    parts.sort_unstable();
+    if parts.is_empty() {
+        "base".into()
+    } else {
+        parts.join("_")
+    }
+}

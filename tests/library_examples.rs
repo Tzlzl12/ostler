@@ -1,0 +1,402 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+};
+
+use futures::executor::block_on;
+use kernel::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest, Phase, Termination};
+
+struct ExampleArtifacts {
+    components: PathBuf,
+    uppercase_core: PathBuf,
+    minimal: PathBuf,
+    interaction: PathBuf,
+    componentize: PathBuf,
+}
+
+struct BuildLock(File);
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn artifacts() -> &'static ExampleArtifacts {
+    static ARTIFACTS: OnceLock<ExampleArtifacts> = OnceLock::new();
+    ARTIFACTS.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let target = target_dir(&root);
+        fs::create_dir_all(&target).expect("create target directory");
+        let lock_path = target.join("library-examples.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .expect("open example build lock");
+        lock_file.lock().expect("lock example build");
+        let _lock = BuildLock(lock_file);
+
+        run_cargo(
+            &root,
+            [
+                "build",
+                "--manifest-path",
+                "examples/plugins/Cargo.toml",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--locked",
+                "-j2",
+                "--target-dir",
+                target.to_str().expect("target path"),
+            ],
+        );
+        run_cargo(
+            &root,
+            [
+                "build",
+                "--examples",
+                "--locked",
+                "-j2",
+                "--target-dir",
+                target.to_str().unwrap(),
+            ],
+        );
+
+        let core_dir = target.join("wasm32-unknown-unknown/debug");
+        let components = target.join("library-example-components");
+        fs::create_dir_all(&components).expect("create component directory");
+        let componentize = example_bin(&target, "componentize");
+        let uppercase_core = core_dir.join("example_uppercase.wasm");
+        let greeter_core = core_dir.join("example_greeter.wasm");
+        let uppercase_component = components.join("uppercase.component.wasm");
+        let greeter_component = components.join("greeter.component.wasm");
+        run(&componentize, [&uppercase_core, &uppercase_component]);
+        run(&componentize, [&greeter_core, &greeter_component]);
+
+        ExampleArtifacts {
+            components,
+            uppercase_core,
+            minimal: example_bin(&target, "minimal"),
+            interaction: example_bin(&target, "interaction"),
+            componentize,
+        }
+    })
+}
+
+fn target_dir(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        })
+        .unwrap_or_else(|| root.join("target"))
+}
+
+fn example_bin(target: &Path, name: &str) -> PathBuf {
+    target
+        .join("debug/examples")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn run_cargo<const N: usize>(root: &Path, args: [&str; N]) {
+    let output = Command::new("cargo")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("run cargo");
+    assert!(
+        output.status.success(),
+        "cargo {:?} failed:\n{}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run<const N: usize>(program: &Path, args: [&Path; N]) {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
+    assert!(
+        output.status.success(),
+        "{} {:?} failed:\n{}",
+        program.display(),
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn wait<T>(kernel: &mut Kernel, operation: kernel::Operation<T>) -> kernel::Result<T> {
+    block_on(async { futures::join!(kernel.drive(), operation.wait()).1 })
+}
+
+fn component(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn install_uppercase(kernel: &mut Kernel) -> kernel::ArtifactId {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = Manifest::parse(
+        &fs::read_to_string(root.join("examples/plugins/uppercase/plugin.toml")).unwrap(),
+    )
+    .unwrap();
+    kernel
+        .install(
+            manifest,
+            &component(&artifacts().components.join("uppercase.component.wasm")),
+        )
+        .unwrap()
+}
+
+fn install_greeter(kernel: &mut Kernel) -> kernel::ArtifactId {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = Manifest::parse(
+        &fs::read_to_string(root.join("examples/plugins/greeter/plugin.toml")).unwrap(),
+    )
+    .unwrap();
+    kernel
+        .install(
+            manifest,
+            &component(&artifacts().components.join("greeter.component.wasm")),
+        )
+        .unwrap()
+}
+
+fn activate(
+    kernel: &mut Kernel, specs: Vec<InstanceSpec>,
+) -> kernel::Result<Vec<kernel::InstanceId>> {
+    let operation = kernel.activate(specs)?;
+    wait(kernel, operation)
+}
+
+fn stop(kernel: &mut Kernel, id: kernel::InstanceId) -> kernel::Result<()> {
+    let operation = kernel.stop(id)?;
+    wait(kernel, operation)
+}
+
+#[test]
+fn examples_build_components_and_print_the_documented_stdout() {
+    let built = artifacts();
+    let minimal = Command::new(&built.minimal)
+        .arg(&built.components)
+        .output()
+        .expect("run minimal");
+    assert!(
+        minimal.status.success(),
+        "minimal stderr: {}",
+        String::from_utf8_lossy(&minimal.stderr)
+    );
+    assert_eq!(minimal.stdout, b"HELLO\n");
+    assert!(
+        minimal.stderr.is_empty(),
+        "minimal logged to stdout: {:?}",
+        minimal.stderr
+    );
+
+    let interaction = Command::new(&built.interaction)
+        .arg(&built.components)
+        .output()
+        .expect("run interaction");
+    assert!(
+        interaction.status.success(),
+        "interaction stderr: {}",
+        String::from_utf8_lossy(&interaction.stderr)
+    );
+    assert_eq!(interaction.stdout, b"Hello, ADA!\n");
+}
+
+#[test]
+fn componentize_requires_exactly_two_paths_and_rejects_bad_input_without_output() {
+    let built = artifacts();
+    let missing = Command::new(&built.componentize)
+        .output()
+        .expect("run componentize");
+    assert!(!missing.status.success());
+
+    let root = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("componentize-tests");
+    fs::create_dir_all(&root).unwrap();
+    let bad_core = root.join("not-a-core-module.wasm");
+    fs::write(&bad_core, b"not a wasm core module").unwrap();
+    let bad_output = root.join("bad.component.wasm");
+    let _ = fs::remove_file(&bad_output);
+    let bad = Command::new(&built.componentize)
+        .arg(&bad_core)
+        .arg(&bad_output)
+        .output()
+        .expect("run bad componentize");
+    assert!(!bad.status.success());
+    assert!(!bad_output.exists());
+
+    let blocked = root.join("output-is-dir");
+    fs::create_dir_all(&blocked).unwrap();
+    let unwritable = Command::new(&built.componentize)
+        .arg(&built.uppercase_core)
+        .arg(&blocked)
+        .output()
+        .expect("run componentize with unwritable output");
+    assert!(!unwritable.status.success());
+    assert!(blocked.is_dir());
+
+    let extra = Command::new(&built.componentize)
+        .args(["one.wasm", "two.wasm", "three.wasm"])
+        .output()
+        .expect("run componentize with extra argument");
+    assert!(!extra.status.success());
+}
+
+#[test]
+fn uppercase_unicode_and_guest_business_errors_cross_the_real_component_boundary() {
+    let mut kernel = Kernel::new(Limits::default()).unwrap();
+    let artifact = install_uppercase(&mut kernel);
+    let id = activate(&mut kernel, vec![InstanceSpec::new("uppercase", artifact)]).unwrap()[0];
+    let capability = kernel.capability(id, "example:uppercase").unwrap();
+
+    let call = kernel
+        .submit(
+            &capability,
+            "convert",
+            "Straße Καλημέρα".as_bytes().to_vec(),
+        )
+        .unwrap();
+    assert_eq!(
+        wait(&mut kernel, call).unwrap(),
+        "STRASSE ΚΑΛΗΜΈΡΑ".as_bytes()
+    );
+
+    let invalid = kernel
+        .submit(&capability, "convert", vec![0xff, 0xfe])
+        .unwrap();
+    assert!(matches!(
+        wait(&mut kernel, invalid),
+        Err(Error::Application(_))
+    ));
+    let unknown = kernel
+        .submit(&capability, "unknown", b"hello".to_vec())
+        .unwrap();
+    assert!(matches!(
+        wait(&mut kernel, unknown),
+        Err(Error::Application(_))
+    ));
+    stop(&mut kernel, id).unwrap();
+}
+
+#[test]
+fn greeter_requires_binding_and_delegates_under_the_nested_call_budget() {
+    let mut kernel = Kernel::new(Limits::default()).unwrap();
+    let greeter = install_greeter(&mut kernel);
+    let missing = activate(&mut kernel, vec![InstanceSpec::new("greeter", greeter)]).unwrap_err();
+    assert!(matches!(
+        missing,
+        Error::MissingDependency { instance, alias }
+            if instance == "greeter" && alias == "uppercase"
+    ));
+
+    let mut kernel = Kernel::new(Limits {
+        max_nested_calls: 0,
+        ..Limits::default()
+    })
+    .unwrap();
+    let uppercase = install_uppercase(&mut kernel);
+    let greeter = install_greeter(&mut kernel);
+    let ids = activate(
+        &mut kernel,
+        vec![
+            InstanceSpec::new("greeter", greeter)
+                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
+            InstanceSpec::new("uppercase", uppercase),
+        ],
+    )
+    .unwrap();
+    let greeter_id = ids[0];
+    let direct = kernel
+        .submit(
+            &kernel.capability(ids[1], "example:uppercase").unwrap(),
+            "convert",
+            b"Ada".to_vec(),
+        )
+        .unwrap();
+    assert_eq!(wait(&mut kernel, direct).unwrap(), b"ADA");
+    let call = kernel
+        .submit(
+            &kernel.capability(greeter_id, "example:greeter").unwrap(),
+            "greet",
+            b"Ada".to_vec(),
+        )
+        .unwrap();
+    assert!(matches!(
+        wait(&mut kernel, call),
+        Err(Error::ResourceLimit(_))
+    ));
+    assert_eq!(stop(&mut kernel, greeter_id), Ok(()));
+    assert_eq!(stop(&mut kernel, ids[1]), Ok(()));
+}
+
+#[test]
+fn failed_interaction_call_still_stops_consumer_before_provider_and_releases_resources() {
+    let mut kernel = Kernel::new(Limits {
+        max_nested_calls: 0,
+        ..Limits::default()
+    })
+    .unwrap();
+    let uppercase = install_uppercase(&mut kernel);
+    let greeter = install_greeter(&mut kernel);
+    let ids = activate(
+        &mut kernel,
+        vec![
+            InstanceSpec::new("greeter", greeter)
+                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
+            InstanceSpec::new("uppercase", uppercase),
+        ],
+    )
+    .unwrap();
+    let greeter_capability = kernel.capability(ids[0], "example:greeter").unwrap();
+    let call = kernel
+        .submit(&greeter_capability, "greet", b"Ada".to_vec())
+        .unwrap();
+    assert!(matches!(
+        wait(&mut kernel, call),
+        Err(Error::ResourceLimit(_))
+    ));
+    assert!(stop(&mut kernel, ids[0]).is_ok());
+    assert!(stop(&mut kernel, ids[1]).is_ok());
+    for id in ids {
+        let snapshot = kernel.snapshot(id).unwrap();
+        assert_eq!(snapshot.phase, Phase::Ended);
+        assert_eq!(snapshot.termination, Some(Termination::Clean));
+        assert_eq!(snapshot.resource_handles, 0);
+    }
+}
+
+#[test]
+fn greeter_unknown_method_is_guest_application_error() {
+    let mut kernel = Kernel::new(Limits::default()).unwrap();
+    let uppercase = install_uppercase(&mut kernel);
+    let greeter = install_greeter(&mut kernel);
+    let ids = activate(
+        &mut kernel,
+        vec![
+            InstanceSpec::new("greeter", greeter)
+                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
+            InstanceSpec::new("uppercase", uppercase),
+        ],
+    )
+    .unwrap();
+    let greeter_capability = kernel.capability(ids[0], "example:greeter").unwrap();
+    let call = kernel
+        .submit(&greeter_capability, "unknown", b"Ada".to_vec())
+        .unwrap();
+    assert!(matches!(
+        wait(&mut kernel, call),
+        Err(Error::Application(_))
+    ));
+    stop(&mut kernel, ids[0]).unwrap();
+    stop(&mut kernel, ids[1]).unwrap();
+}
