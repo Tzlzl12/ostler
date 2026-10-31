@@ -1,9 +1,9 @@
-//! Bind two plugins without teaching the kernel their business protocol.
+//! Assemble declared dependencies without hardcoding a provider binding.
 
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use futures::executor::block_on;
-use kernel::{BindingTarget, InstanceSpec, Kernel, Limits, Manifest};
+use kernel::{AssemblyRequest, InstanceSpec, Kernel, Limits, Manifest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -32,16 +32,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &fs::read(components.join("greeter.component.wasm"))?,
     )?;
 
-    // Deliberately list the consumer first: dependencies determine init order.
-    let activation = kernel.activate(vec![
-        InstanceSpec::new("greeter", greeter)
-            .bind("uppercase", BindingTarget::Batch("uppercase".into())),
-        InstanceSpec::new("uppercase", uppercase),
-    ])?;
+    // These are authorized candidates, not hand-written dependency edges. The
+    // manifests determine which capability greeter needs and who can provide it.
+    let plan = kernel.assemble(
+        AssemblyRequest::new(["greeter"])
+            .allow_start(InstanceSpec::new("greeter", greeter))
+            .allow_start(InstanceSpec::new("uppercase", uppercase)),
+    )?;
+    let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
+    let cleanup_order: Vec<_> = plan.initialization_order().iter().rev().cloned().collect();
+    let activation = kernel.activate(plan.into_specs())?;
     block_on(kernel.drive());
-    // IDs are returned in input order, not initialization order.
-    let ids = block_on(activation.wait())?;
-    let (greeter_id, uppercase_id) = (ids[0], ids[1]);
+    // Result IDs follow starts(), while cleanup reverses initialization order.
+    let instances: BTreeMap<_, _> = names
+        .into_iter()
+        .zip(block_on(activation.wait())?)
+        .collect();
+    let greeter_id = instances["greeter"];
 
     let response = (|| -> kernel::Result<Vec<u8>> {
         let capability = kernel.capability(greeter_id, "example:greeter")?;
@@ -53,7 +60,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Attempt both cleanups even after a failed call or a cleanup error.
     // Consumers must stop before providers; stop does not cascade.
     let mut cleanup_error = None;
-    for id in [greeter_id, uppercase_id] {
+    for name in cleanup_order {
+        let id = instances[&name];
         let stopped = match kernel.stop(id) {
             Ok(stop) => {
                 block_on(kernel.drive());

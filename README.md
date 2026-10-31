@@ -6,7 +6,7 @@
 
 ## 第一版范围
 
-已实现的代码路径包括组件注册、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果以 `records/pi/reports/` 中的报告为准。
+已实现的代码路径包括组件注册、声明驱动的运行时装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果以 `records/pi/reports/` 中的报告为准。
 
 - 每实例一个 Store；WIT capability resource 只代理当前实例已绑定的依赖。
 - 不提供 WASI、文件、网络、进程或任意宿主回调。
@@ -20,6 +20,7 @@
 src/
   lib.rs                 公共入口和概念说明
   manifest.rs            业务声明、配置及精确契约
+  assembly.rs            授权候选选择、依赖展开及无副作用装配计划
   kernel.rs              实例状态、准入、FIFO 队列、宿主驱动
   kernel/lifecycle.rs    依赖计划、批次提交、失败收尾及停止
   runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
@@ -64,7 +65,7 @@ cargo run --locked -j2 --example minimal
 | 示例 | 学习内容 |
 | --- | --- |
 | [`minimal`](examples/minimal.rs) | 单个真实插件的安装、激活、驱动、调用、停止 |
-| [`interaction`](examples/interaction.rs) | 两个独立插件的依赖声明、批次绑定、互调及停止顺序 |
+| [`interaction`](examples/interaction.rs) | 依据独立清单自动装配、互调及按计划逆序停止，不手写 bind |
 | [`componentize`](examples/componentize.rs) | 用已有编码器将 SDK core Wasm 包装为组件 |
 | [`plugins/`](examples/plugins/) | 可独立编译的 uppercase、greeter 两个 SDK 插件及清单 |
 
@@ -76,13 +77,43 @@ cargo run --locked -j2 --example minimal
 
 1. `Kernel::new(Limits)` 创建宿主。
 2. `install(manifest, component_bytes)` 校验声明、ABI 和 imports，并编译组件；不执行插件。
-3. `activate(Vec<InstanceSpec>)` 入队一批实例。用 `BindingTarget::Batch(name)` 或 `Existing(id)` 明确选提供者。
+3. `assemble(AssemblyRequest)` 按授权候选生成完整绑定计划，再 `activate(plan.into_specs())` 入队；也可直接 `activate(Vec<InstanceSpec>)` 显式指定全部绑定。
 4. 应用驱动 `kernel.drive().await` 或在自己的主循环中调用 `kernel.poll(cx)`，再读取操作的 `wait().await` 结果。
 5. `capability(id, name)` 获取宿主调用句柄，`submit(handle, method, bytes)` 入队普通请求，同样由宿主驱动执行。
 6. 显式停止消费者，再停止提供者。`stop` 不隐式级联。
 
 `Operation` 是观察者，不是工作本身。丢弃观察者或暂停 `drive` 不会丢弃已经入队的工作；之后可以继续驱动。不能在唯一推进线程上只阻塞等待 `Operation` 而不驱动 Kernel。Kernel 本身被丢弃则是非优雅终止，不会代替显式调用 guest stop。
 
+### 运行时装配
+
+启用根、候选实例及允许复用的 ID 都可以来自运行时输入；宿主无需在源码中预先知道两个插件之间的依赖边。以下是库调用片段，`allowed_new_instances` 是宿主允许启动的 `InstanceSpec` 集合，不是所有已安装制品的隐式授权：
+
+```rust
+use kernel::AssemblyRequest;
+
+let mut request = AssemblyRequest::new([requested_root]);
+for spec in allowed_new_instances {
+    request = request.allow_start(spec);
+}
+for id in allowed_running_providers {
+    request = request.allow_existing(id);
+}
+let plan = kernel.assemble(request)?;
+// 可先检查 plan.starts()、reused()、initialization_order()，再决定执行。
+let activation = kernel.activate(plan.into_specs())?;
+kernel.drive().await;
+let ids = activation.wait().await?;
+```
+
+- 选择只来自本次 allowlist；安装不等于授权。`allow_start` 的候选只有被根或依赖选中才启动，`allow_existing` 只复用 Running 实例。此授权是可信宿主的装配策略，不是 OS 沙箱或全局动态撤权系统。
+- 必需依赖按能力名及精确版本选择：唯一候选自动绑定；缺失返回 `AssemblyError::MissingProvider`；多个候选返回含名称和目标的 `AmbiguousProvider`。自动选择排除实例自身。
+- `InstanceSpec::bind` 仍可显式覆盖；目标必须在同一请求授权范围内，配置无效直接报错，不偷偷选另一个。未显式绑定的可选依赖保持缺席，不自动拉起其他插件。
+- `assemble` 不执行 guest、不创建实例或预约名字。所有候选身份与覆盖声明需有效；只有被选中的新实例会继续展开依赖、检查环及数量。
+- `starts()` 保持入选候选的 `allow_start` 插入顺序，`activate` 返回 ID 同序；`initialization_order()` 是依赖先行顺序。消费计划前按需保存名称映射和清理顺序；停止仍用原 `stop`，共享旧提供者不属于本批清理对象。
+- 计划已确定的绑定不会因后来安装插件而重选；执行前仍校验实时状态，提供者已停止、名字占用或额度不足会失败。它不是一次保证成功的资源预约。
+- `artifact_manifest(id)`、`instance_manifest(id)` 返回权威清单的拥有副本；修改副本不修改内核。Ended 实例清单仅在其历史尚保留时可查，查到不表示可用。
+
+内核不负责自动下载、扫描目录或实时改绑；完整配置选项另行设计。
 ### 异步基础设施
 
 内核使用 smol 生态的独立子库 `async-lock`、`event-listener` 和 `futures-lite`：异步锁管理执行槽，通知等待处理忙槽和停止预约，`yield_now` 只用于每条 root 完成后的主动让出。条件等待采用先监听再检查状态，槽解锁、预约释放和排队取消都会唤醒等待者，不靠反复自唤醒检查条件。
@@ -167,3 +198,5 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 - `records/pi/reports/2026-10-30-wasm-plugin-kernel-report.md`
 - `records/pi/discussions/2026-10-31-smol-async.md`
 - `records/pi/reports/2026-10-31-smol-async-report.md`
+- `records/pi/discussions/2026-10-31-runtime-assembly.md`
+- `records/pi/reports/2026-10-31-runtime-assembly-report.md`

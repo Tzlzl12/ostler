@@ -1,0 +1,1317 @@
+mod support;
+
+use kernel::{
+    AssemblyError, AssemblyPlan, AssemblyRequest, BindingTarget, Dependency, Error, InstanceSpec,
+    Kernel, Limits, Manifest, Phase, ProviderCandidate,
+};
+use support::*;
+
+fn kernel() -> Kernel {
+    Kernel::new(Limits::default()).unwrap()
+}
+
+fn names(plan: &AssemblyPlan) -> Vec<&str> {
+    plan.starts()
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect()
+}
+
+fn bound<'a>(plan: &'a AssemblyPlan, instance: &str, alias: &str) -> &'a BindingTarget {
+    &plan
+        .starts()
+        .iter()
+        .find(|spec| spec.name == instance)
+        .unwrap()
+        .bindings[alias]
+}
+
+fn versioned(name: &str, version: &str) -> Manifest {
+    Manifest {
+        id: name.into(),
+        version: semver::Version::new(1, 0, 0),
+        provides: vec![cap("echo", version)],
+        requires: vec![],
+    }
+}
+
+fn caller(name: &str, requires: &str) -> Manifest {
+    Manifest {
+        id: name.into(),
+        version: semver::Version::new(1, 0, 0),
+        // A distinct version keeps the instance callable without making it an echo 1.0.0 provider.
+        provides: vec![cap("echo", "9.9.9")],
+        requires: vec![Dependency {
+            alias: "dep".into(),
+            capability: cap(requires, "1.0.0"),
+            optional: false,
+        }],
+    }
+}
+
+fn bridge(name: &str) -> Manifest {
+    let mut manifest = caller(name, "echo");
+    manifest.provides.push(cap("bridge", "1.0.0"));
+    manifest
+}
+
+fn dual_manifest() -> Manifest {
+    Manifest {
+        id: "dual".into(),
+        version: semver::Version::new(1, 0, 0),
+        provides: vec![cap("echo", "1.0.0")],
+        requires: vec![
+            Dependency {
+                alias: "dep".into(),
+                capability: cap("echo", "1.0.0"),
+                optional: false,
+            },
+            Dependency {
+                alias: "other".into(),
+                capability: cap("echo", "1.0.0"),
+                optional: false,
+            },
+        ],
+    }
+}
+
+fn absent(k: &Kernel, name: &str) -> bool {
+    k.instances().iter().all(|item| item.name != name)
+}
+
+#[test]
+fn unique_candidate_call_updates_provider_log_and_count() {
+    let mut k = kernel();
+    let provider = k
+        .install(provider_manifest("provider"), &component(""))
+        .unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &component("forward"))
+        .unwrap();
+    let hidden = k
+        .install(provider_manifest("hidden"), &component(""))
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_start(spec("provider", provider)),
+        )
+        .unwrap();
+    assert_eq!(plan.roots(), ["consumer".to_string()].as_slice());
+    assert_eq!(names(&plan), vec!["consumer", "provider"]);
+    assert_eq!(
+        bound(&plan, "consumer", "dep"),
+        &BindingTarget::Batch("provider".into())
+    );
+    assert!(plan.reused().is_empty());
+    assert!(k.instances().is_empty());
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(k.snapshot(ids[0]).unwrap().name, "consumer");
+    assert_eq!(k.snapshot(ids[1]).unwrap().name, "provider");
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"via").unwrap(),
+        b"provider:1:via"
+    );
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"via\n");
+    assert_eq!(
+        call(&mut k, ids[1], "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert_eq!(call(&mut k, ids[0], "log", b"").unwrap(), b"");
+    assert!(absent(&k, "hidden"));
+    let _ = hidden;
+}
+
+#[test]
+fn multihop_stamp_reaches_middle_and_leaf_with_dependency_first_plan() {
+    let mut k = kernel();
+    let leaf = k
+        .install(provider_manifest("leaf"), &component(""))
+        .unwrap();
+    let mid = k.install(bridge("mid"), &component("stamp")).unwrap();
+    let root = k
+        .install(caller("root", "bridge"), &component("forward"))
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["root"])
+                .allow_start(spec("root", root))
+                .allow_start(spec("mid", mid))
+                .allow_start(spec("leaf", leaf)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["root", "mid", "leaf"]);
+    assert_eq!(
+        plan.initialization_order(),
+        ["leaf".to_string(), "mid".to_string(), "root".to_string()].as_slice()
+    );
+    assert_eq!(
+        bound(&plan, "root", "dep"),
+        &BindingTarget::Batch("mid".into())
+    );
+    assert_eq!(
+        bound(&plan, "mid", "dep"),
+        &BindingTarget::Batch("leaf".into())
+    );
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(
+        [ids[0], ids[1], ids[2]].map(|id| k.snapshot(id).unwrap().name),
+        ["root".to_string(), "mid".to_string(), "leaf".to_string()]
+    );
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"hop").unwrap(),
+        b"provider:1:hop"
+    );
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"stamp:hop\n");
+    assert_eq!(
+        call(&mut k, ids[1], "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert_eq!(call(&mut k, ids[2], "log", b"").unwrap(), b"hop\n");
+    assert_eq!(
+        call(&mut k, ids[2], "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert_eq!(call(&mut k, ids[0], "log", b"").unwrap(), b"");
+}
+
+#[test]
+fn shared_provider_starts_once_and_ids_follow_allow_start_not_topology() {
+    let mut k = kernel();
+    let shared = k
+        .install(provider_manifest("shared"), &component(""))
+        .unwrap();
+    let left = k
+        .install(caller("left", "echo"), &component("forward"))
+        .unwrap();
+    let right = k
+        .install(caller("right", "echo"), &component("forward"))
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["right", "left"])
+                .allow_start(spec("left", left))
+                .allow_start(spec("right", right))
+                .allow_start(spec("shared", shared)),
+        )
+        .unwrap();
+    assert_eq!(
+        plan.roots(),
+        ["right".to_string(), "left".to_string()].as_slice()
+    );
+    assert_eq!(names(&plan), vec!["left", "right", "shared"]);
+    assert_eq!(
+        plan.initialization_order(),
+        [
+            "shared".to_string(),
+            "left".to_string(),
+            "right".to_string()
+        ]
+        .as_slice()
+    );
+    assert_eq!(
+        bound(&plan, "left", "dep"),
+        &BindingTarget::Batch("shared".into())
+    );
+    assert_eq!(
+        bound(&plan, "right", "dep"),
+        &BindingTarget::Batch("shared".into())
+    );
+    let specs = plan.into_specs();
+    assert_eq!(
+        specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["left", "right", "shared"]
+    );
+    let ids = activate(&mut k, specs).unwrap();
+    assert_eq!(k.snapshot(ids[0]).unwrap().name, "left");
+    assert_eq!(k.snapshot(ids[1]).unwrap().name, "right");
+    assert_eq!(k.snapshot(ids[2]).unwrap().name, "shared");
+    assert_eq!(
+        k.instances()
+            .iter()
+            .filter(|item| item.name == "shared" && item.phase == Phase::Running)
+            .count(),
+        1
+    );
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"L").unwrap(),
+        b"provider:1:L"
+    );
+    assert_eq!(
+        call(&mut k, ids[1], "record", b"R").unwrap(),
+        b"provider:2:R"
+    );
+    assert_eq!(call(&mut k, ids[2], "log", b"").unwrap(), b"L\nR\n");
+    assert_eq!(
+        call(&mut k, ids[2], "count", b"").unwrap(),
+        2u32.to_le_bytes()
+    );
+    assert_eq!(call(&mut k, ids[0], "log", b"").unwrap(), b"");
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"");
+}
+
+#[test]
+fn existing_provider_keeps_state_and_later_provider_does_not_rebind() {
+    let mut k = kernel();
+    let bytes = component("");
+    let old = k.install(provider_manifest("old"), &bytes).unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &component("forward"))
+        .unwrap();
+    let old_id = activate(&mut k, vec![spec("old", old)]).unwrap()[0];
+    assert_eq!(
+        call(&mut k, old_id, "record", b"kept").unwrap(),
+        b"provider:1:kept"
+    );
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_existing(old_id),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["consumer"]);
+    assert_eq!(plan.reused(), &[old_id]);
+    assert_eq!(
+        plan.initialization_order(),
+        ["consumer".to_string()].as_slice()
+    );
+    assert_eq!(
+        bound(&plan, "consumer", "dep"),
+        &BindingTarget::Existing(old_id)
+    );
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"via").unwrap(),
+        b"provider:2:via"
+    );
+    assert_eq!(call(&mut k, old_id, "log", b"").unwrap(), b"kept\nvia\n");
+    assert_eq!(
+        call(&mut k, old_id, "count", b"").unwrap(),
+        2u32.to_le_bytes()
+    );
+    let late = k.install(provider_manifest("late"), &bytes).unwrap();
+    let late_id = activate(&mut k, vec![spec("late", late)]).unwrap()[0];
+    assert_eq!(call(&mut k, late_id, "log", b"").unwrap(), b"");
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"again").unwrap(),
+        b"provider:3:again"
+    );
+    assert_eq!(
+        call(&mut k, old_id, "log", b"").unwrap(),
+        b"kept\nvia\nagain\n"
+    );
+    assert_eq!(
+        call(&mut k, old_id, "count", b"").unwrap(),
+        3u32.to_le_bytes()
+    );
+    assert_eq!(call(&mut k, late_id, "log", b"").unwrap(), b"");
+    assert_eq!(
+        call(&mut k, late_id, "count", b"").unwrap(),
+        0u32.to_le_bytes()
+    );
+    assert_eq!(k.snapshot(old_id).unwrap().phase, Phase::Running);
+    assert_eq!(k.snapshot(ids[0]).unwrap().phase, Phase::Running);
+    assert_eq!(k.snapshot(late_id).unwrap().phase, Phase::Running);
+}
+
+#[test]
+fn missing_provider_ignores_installed_but_unlisted_artifacts() {
+    let mut k = kernel();
+    let bytes = component("");
+    let hidden = k.install(provider_manifest("hidden"), &bytes).unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &bytes)
+        .unwrap();
+    let error = k
+        .assemble(AssemblyRequest::new(["consumer"]).allow_start(spec("consumer", consumer)))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AssemblyError::MissingProvider {
+            instance: "consumer".into(),
+            alias: "dep".into(),
+            capability: Box::new(cap("echo", "1.0.0")),
+        }
+    );
+    assert!(k.instances().is_empty());
+    let _ = hidden;
+}
+
+#[test]
+fn ambiguous_provider_lists_only_authorized_choices_by_name() {
+    let mut k = kernel();
+    let bytes = component("");
+    let hidden = k.install(provider_manifest("hidden"), &bytes).unwrap();
+    let mid = k.install(provider_manifest("mid"), &bytes).unwrap();
+    let zeta = k.install(provider_manifest("zeta"), &bytes).unwrap();
+    let alpha = k.install(provider_manifest("alpha"), &bytes).unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &bytes)
+        .unwrap();
+    let mid_id = activate(&mut k, vec![spec("mid", mid)]).unwrap()[0];
+    let error = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_start(spec("zeta", zeta))
+                .allow_start(spec("alpha", alpha))
+                .allow_existing(mid_id),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AssemblyError::AmbiguousProvider {
+            instance: "consumer".into(),
+            alias: "dep".into(),
+            capability: Box::new(cap("echo", "1.0.0")),
+            candidates: vec![
+                ProviderCandidate {
+                    name: "alpha".into(),
+                    target: BindingTarget::Batch("alpha".into()),
+                },
+                ProviderCandidate {
+                    name: "mid".into(),
+                    target: BindingTarget::Existing(mid_id),
+                },
+                ProviderCandidate {
+                    name: "zeta".into(),
+                    target: BindingTarget::Batch("zeta".into()),
+                },
+            ],
+        }
+    );
+    assert!(absent(&k, "alpha"));
+    assert!(absent(&k, "zeta"));
+    assert!(absent(&k, "consumer"));
+    assert!(absent(&k, "hidden"));
+    let _ = hidden;
+}
+
+#[test]
+fn candidate_names_reject_duplicates_illegal_values_and_active_conflicts() {
+    let mut k = kernel();
+    let bytes = component("");
+    let artifact = k.install(provider_manifest("p"), &bytes).unwrap();
+    let duplicate = k
+        .assemble(
+            AssemblyRequest::new(["a"])
+                .allow_start(spec("a", artifact))
+                .allow_start(spec("a", artifact)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        duplicate,
+        AssemblyError::Kernel(Error::DuplicateInstance("a".into()))
+    );
+    let illegal = k
+        .assemble(AssemblyRequest::new(["bad name"]).allow_start(spec("bad name", artifact)))
+        .unwrap_err();
+    assert_eq!(
+        illegal,
+        AssemblyError::Kernel(Error::InvalidManifest(
+            "names must be 1..=128 visible ASCII bytes".into()
+        ))
+    );
+    let too_long = "n".repeat(129);
+    let long = k
+        .assemble(
+            AssemblyRequest::new(["ok"])
+                .allow_start(spec("ok", artifact))
+                .allow_start(spec(&too_long, artifact)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        long,
+        AssemblyError::Kernel(Error::InvalidManifest(
+            "names must be 1..=128 visible ASCII bytes".into()
+        ))
+    );
+    let live = activate(&mut k, vec![spec("live", artifact)]).unwrap()[0];
+    let conflict = k
+        .assemble(
+            AssemblyRequest::new(["fresh"])
+                .allow_start(spec("fresh", artifact))
+                .allow_start(spec("live", artifact)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        conflict,
+        AssemblyError::Kernel(Error::DuplicateInstance("live".into()))
+    );
+    assert_eq!(k.snapshot(live).unwrap().phase, Phase::Running);
+    assert!(absent(&k, "fresh"));
+}
+
+#[test]
+fn unknown_artifact_and_stopped_existing_fail_before_selection() {
+    let mut k = kernel();
+    let mut other = kernel();
+    let foreign_art = other
+        .install(provider_manifest("foreign"), &component(""))
+        .unwrap();
+    let local = k
+        .install(provider_manifest("local"), &component(""))
+        .unwrap();
+    let unknown_art = k
+        .assemble(AssemblyRequest::new(["x"]).allow_start(spec("x", foreign_art)))
+        .unwrap_err();
+    assert_eq!(unknown_art, AssemblyError::Kernel(Error::UnknownArtifact));
+    let id = activate(&mut k, vec![spec("local", local)]).unwrap()[0];
+    stop(&mut k, id).unwrap();
+    assert_eq!(k.snapshot(id).unwrap().phase, Phase::Ended);
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &component(""))
+        .unwrap();
+    let stopped = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_existing(id),
+        )
+        .unwrap_err();
+    assert_eq!(stopped, AssemblyError::Kernel(Error::Revoked));
+    assert!(absent(&k, "consumer"));
+}
+
+#[test]
+fn foreign_kernel_instance_is_not_an_authorized_provider() {
+    let mut other = kernel();
+    let foreign_art = other
+        .install(provider_manifest("foreign"), &component(""))
+        .unwrap();
+    let foreign_id = activate(&mut other, vec![spec("foreign", foreign_art)]).unwrap()[0];
+    let mut k = kernel();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &component(""))
+        .unwrap();
+    let error = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_existing(foreign_id),
+        )
+        .unwrap_err();
+    assert_eq!(error, AssemblyError::Kernel(Error::UnknownInstance));
+    assert!(k.instances().is_empty());
+    assert_eq!(other.snapshot(foreign_id).unwrap().phase, Phase::Running);
+}
+
+#[test]
+fn invalid_explicit_target_does_not_fall_back_to_the_eligible_candidate() {
+    let mut k = kernel();
+    let bytes = component("");
+    let real = k.install(provider_manifest("real"), &bytes).unwrap();
+    let newer = k.install(versioned("newer", "2.0.0"), &bytes).unwrap();
+    let live = k.install(provider_manifest("live"), &bytes).unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &bytes)
+        .unwrap();
+    let live_id = activate(&mut k, vec![spec("live", live)]).unwrap()[0];
+    let missing_target = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(
+                    InstanceSpec::new("consumer", consumer)
+                        .bind("dep", BindingTarget::Batch("ghost".into())),
+                )
+                .allow_start(spec("real", real)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        missing_target,
+        AssemblyError::TargetNotAllowed {
+            instance: "consumer".into(),
+            alias: "dep".into(),
+            target: BindingTarget::Batch("ghost".into()),
+        }
+    );
+    let unauthorized_existing = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(
+                    InstanceSpec::new("consumer", consumer)
+                        .bind("dep", BindingTarget::Existing(live_id)),
+                )
+                .allow_start(spec("real", real)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        unauthorized_existing,
+        AssemblyError::TargetNotAllowed {
+            instance: "consumer".into(),
+            alias: "dep".into(),
+            target: BindingTarget::Existing(live_id),
+        }
+    );
+    let incompatible = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(
+                    InstanceSpec::new("consumer", consumer)
+                        .bind("dep", BindingTarget::Batch("newer".into())),
+                )
+                .allow_start(spec("newer", newer))
+                .allow_start(spec("real", real)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        incompatible,
+        AssemblyError::Kernel(Error::Incompatible("echo".into()))
+    );
+    assert!(absent(&k, "consumer"));
+    assert!(absent(&k, "real"));
+    assert!(absent(&k, "newer"));
+    assert_eq!(k.snapshot(live_id).unwrap().phase, Phase::Running);
+    assert_eq!(call(&mut k, live_id, "log", b"").unwrap(), b"");
+}
+
+#[test]
+fn undeclared_override_on_an_unselected_candidate_rejects_the_request() {
+    let mut k = kernel();
+    let bytes = component("");
+    let root = k.install(provider_manifest("root"), &bytes).unwrap();
+    let spare = k
+        .install(consumer_manifest("spare", false), &bytes)
+        .unwrap();
+    let error = k
+        .assemble(
+            AssemblyRequest::new(["root"])
+                .allow_start(spec("root", root))
+                .allow_start(
+                    InstanceSpec::new("spare", spare)
+                        .bind("ghost", BindingTarget::Batch("root".into())),
+                ),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AssemblyError::Kernel(Error::NotBound("ghost".into()))
+    );
+    assert!(k.instances().is_empty());
+}
+
+#[test]
+fn optional_without_override_does_not_bind_or_start_provider() {
+    let mut k = kernel();
+    let consumer = k
+        .install(consumer_manifest("consumer", true), &component(""))
+        .unwrap();
+    let failing = component("init-fail");
+    let provider = k.install(provider_manifest("provider"), &failing).unwrap();
+    let other = k.install(provider_manifest("other"), &failing).unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_start(spec("provider", provider))
+                .allow_start(spec("other", other)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["consumer"]);
+    assert!(plan.starts()[0].bindings.is_empty());
+    assert!(plan.reused().is_empty());
+    let id = activate(&mut k, plan.into_specs()).unwrap()[0];
+    assert_eq!(call(&mut k, id, "resolve-alias", b"dep").unwrap(), b"none");
+    assert!(absent(&k, "provider"));
+    assert!(absent(&k, "other"));
+    let failed = activate(&mut k, vec![spec("provider", provider)]).unwrap_err();
+    assert_eq!(
+        failed,
+        Error::ActivationFailed {
+            cause: Box::new(Error::Application(b"init failed".to_vec())),
+            cleanup: vec![],
+        }
+    );
+    assert_eq!(k.snapshot(id).unwrap().phase, Phase::Running);
+    assert_eq!(
+        k.instances()
+            .into_iter()
+            .find(|item| item.name == "provider")
+            .unwrap()
+            .phase,
+        Phase::Ended
+    );
+    assert!(absent(&k, "other"));
+}
+
+#[test]
+fn explicit_optional_is_included_and_bad_override_does_not_fall_back() {
+    let mut k = kernel();
+    let consumer = k
+        .install(consumer_manifest("consumer", true), &component("forward"))
+        .unwrap();
+    let provider = k
+        .install(provider_manifest("provider"), &component(""))
+        .unwrap();
+    let unused = k
+        .install(provider_manifest("unused"), &component("init-fail"))
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(
+                    InstanceSpec::new("consumer", consumer)
+                        .bind("dep", BindingTarget::Batch("provider".into())),
+                )
+                .allow_start(spec("provider", provider))
+                .allow_start(spec("unused", unused)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["consumer", "provider"]);
+    assert_eq!(
+        plan.initialization_order(),
+        ["provider".to_string(), "consumer".to_string()].as_slice()
+    );
+    assert_eq!(
+        bound(&plan, "consumer", "dep"),
+        &BindingTarget::Batch("provider".into())
+    );
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"opt").unwrap(),
+        b"provider:1:opt"
+    );
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"opt\n");
+    assert_eq!(
+        call(&mut k, ids[1], "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert!(absent(&k, "unused"));
+    let rejected = k
+        .assemble(
+            AssemblyRequest::new(["again"])
+                .allow_start(
+                    InstanceSpec::new("again", consumer)
+                        .bind("dep", BindingTarget::Batch("ghost".into())),
+                )
+                .allow_start(spec("other", provider)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        rejected,
+        AssemblyError::TargetNotAllowed {
+            instance: "again".into(),
+            alias: "dep".into(),
+            target: BindingTarget::Batch("ghost".into()),
+        }
+    );
+    assert!(absent(&k, "again"));
+    assert!(absent(&k, "other"));
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"opt\n");
+    let wrong = k
+        .install(versioned("wrong", "2.0.0"), &component(""))
+        .unwrap();
+    let mismatch = k
+        .assemble(
+            AssemblyRequest::new(["mismatch"])
+                .allow_start(
+                    InstanceSpec::new("mismatch", consumer)
+                        .bind("dep", BindingTarget::Batch("wrong".into())),
+                )
+                .allow_start(spec("wrong", wrong))
+                .allow_start(spec("legal", provider)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        mismatch,
+        AssemblyError::Kernel(Error::Incompatible("echo".into()))
+    );
+    assert!(absent(&k, "mismatch"));
+    assert!(absent(&k, "wrong"));
+    assert!(absent(&k, "legal"));
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"opt\n");
+    assert_eq!(
+        call(&mut k, ids[1], "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn automatic_selection_excludes_self_and_explicit_self_bind_is_a_cycle() {
+    let mut k = kernel();
+    let bytes = component("");
+    let self_art = k
+        .install(consumer_manifest("selfish", false), &bytes)
+        .unwrap();
+    let missing = k
+        .assemble(AssemblyRequest::new(["selfish"]).allow_start(spec("selfish", self_art)))
+        .unwrap_err();
+    assert_eq!(
+        missing,
+        AssemblyError::MissingProvider {
+            instance: "selfish".into(),
+            alias: "dep".into(),
+            capability: Box::new(cap("echo", "1.0.0")),
+        }
+    );
+    let other = k.install(provider_manifest("other"), &bytes).unwrap();
+    let forward = k
+        .install(consumer_manifest("caller", false), &component("forward"))
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["caller"])
+                .allow_start(spec("caller", forward))
+                .allow_start(spec("other", other)),
+        )
+        .unwrap();
+    assert_eq!(
+        bound(&plan, "caller", "dep"),
+        &BindingTarget::Batch("other".into())
+    );
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"out").unwrap(),
+        b"provider:1:out"
+    );
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"out\n");
+    assert_eq!(call(&mut k, ids[0], "log", b"").unwrap(), b"");
+    let cycle = k
+        .assemble(AssemblyRequest::new(["loop"]).allow_start(
+            InstanceSpec::new("loop", self_art).bind("dep", BindingTarget::Batch("loop".into())),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        cycle,
+        AssemblyError::Kernel(Error::Cycle(vec!["loop".into()]))
+    );
+    assert!(absent(&k, "loop"));
+    assert!(absent(&k, "selfish"));
+}
+
+#[test]
+fn unselected_init_fail_missing_dependency_and_cycle_do_not_affect_planning() {
+    let mut k = kernel();
+    let bytes = component("");
+    let root = k.install(provider_manifest("root"), &bytes).unwrap();
+    let needy = k
+        .install(consumer_manifest("needy", false), &bytes)
+        .unwrap();
+    let boom = k
+        .install(provider_manifest("boom"), &component("init-fail"))
+        .unwrap();
+    let xart = k.install(consumer_manifest("x", false), &bytes).unwrap();
+    let yart = k.install(consumer_manifest("y", false), &bytes).unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["root"])
+                .allow_start(spec("root", root))
+                .allow_start(spec("needy", needy))
+                .allow_start(spec("boom", boom))
+                .allow_start(
+                    InstanceSpec::new("x", xart).bind("dep", BindingTarget::Batch("y".into())),
+                )
+                .allow_start(
+                    InstanceSpec::new("y", yart).bind("dep", BindingTarget::Batch("x".into())),
+                ),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["root"]);
+    assert_eq!(plan.initialization_order(), ["root".to_string()].as_slice());
+    let root_id = activate(&mut k, plan.into_specs()).unwrap()[0];
+    assert_eq!(k.snapshot(root_id).unwrap().phase, Phase::Running);
+    for name in ["needy", "boom", "x", "y"] {
+        assert!(absent(&k, name), "{name}");
+    }
+    let init_error = activate(&mut k, vec![spec("boom", boom)]).unwrap_err();
+    assert_eq!(
+        init_error,
+        Error::ActivationFailed {
+            cause: Box::new(Error::Application(b"init failed".to_vec())),
+            cleanup: vec![],
+        }
+    );
+    let before = k.instances().len();
+    let cycle = activate(
+        &mut k,
+        vec![
+            InstanceSpec::new("x", xart).bind("dep", BindingTarget::Batch("y".into())),
+            InstanceSpec::new("y", yart).bind("dep", BindingTarget::Batch("x".into())),
+        ],
+    )
+    .unwrap_err();
+    assert!(matches!(cycle, Error::Cycle(_)), "{cycle:?}");
+    assert_eq!(k.instances().len(), before);
+    assert_eq!(k.snapshot(root_id).unwrap().phase, Phase::Running);
+    assert_eq!(
+        call(&mut k, root_id, "count", b"").unwrap(),
+        0u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn assemble_does_not_run_init_or_reserve_a_name() {
+    let mut k = kernel();
+    let boom = k
+        .install(provider_manifest("boom"), &component("init-fail"))
+        .unwrap();
+    let side = k
+        .install(provider_manifest("side"), &component(""))
+        .unwrap();
+    let plan = k
+        .assemble(AssemblyRequest::new(["boom"]).allow_start(spec("boom", boom)))
+        .unwrap();
+    assert_eq!(names(&plan), vec!["boom"]);
+    assert!(
+        k.instances().is_empty(),
+        "assemble must not create instances"
+    );
+    let side_id = activate(&mut k, vec![spec("side", side)]).unwrap()[0];
+    assert_eq!(
+        call(&mut k, side_id, "record", b"alive").unwrap(),
+        b"provider:1:alive"
+    );
+    assert!(absent(&k, "boom"));
+    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    assert_eq!(
+        error,
+        Error::ActivationFailed {
+            cause: Box::new(Error::Application(b"init failed".to_vec())),
+            cleanup: vec![],
+        }
+    );
+    assert_eq!(k.snapshot(side_id).unwrap().phase, Phase::Running);
+    assert_eq!(call(&mut k, side_id, "log", b"").unwrap(), b"alive\n");
+    assert_eq!(
+        k.instances()
+            .into_iter()
+            .find(|item| item.name == "boom")
+            .unwrap()
+            .phase,
+        Phase::Ended
+    );
+}
+
+#[test]
+fn stopped_provider_fails_the_frozen_plan_without_reselection() {
+    let mut k = kernel();
+    let bytes = component("");
+    let first = k.install(provider_manifest("first"), &bytes).unwrap();
+    let second = k.install(provider_manifest("second"), &bytes).unwrap();
+    let alternate = k.install(provider_manifest("alternate"), &bytes).unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &component("forward"))
+        .unwrap();
+    let first_id = activate(&mut k, vec![spec("first", first)]).unwrap()[0];
+    let second_id = activate(&mut k, vec![spec("second", second)]).unwrap()[0];
+    assert_eq!(
+        call(&mut k, first_id, "record", b"f").unwrap(),
+        b"provider:1:f"
+    );
+    assert_eq!(
+        call(&mut k, second_id, "record", b"s").unwrap(),
+        b"provider:1:s"
+    );
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(
+                    InstanceSpec::new("consumer", consumer)
+                        .bind("dep", BindingTarget::Existing(first_id)),
+                )
+                .allow_existing(first_id)
+                .allow_existing(second_id)
+                .allow_start(spec("alternate", alternate)),
+        )
+        .unwrap();
+    assert_eq!(plan.reused(), &[first_id]);
+    assert_eq!(names(&plan), vec!["consumer"]);
+    stop(&mut k, first_id).unwrap();
+    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    assert_eq!(error, Error::Revoked);
+    assert_eq!(k.snapshot(first_id).unwrap().phase, Phase::Ended);
+    assert_eq!(k.snapshot(second_id).unwrap().phase, Phase::Running);
+    assert_eq!(call(&mut k, second_id, "log", b"").unwrap(), b"s\n");
+    assert_eq!(
+        call(&mut k, second_id, "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert!(absent(&k, "consumer"));
+    assert!(absent(&k, "alternate"));
+}
+
+#[test]
+fn occupied_name_fails_the_frozen_plan_without_reselection() {
+    let mut k = kernel();
+    let bytes = component("");
+    let taken = k.install(provider_manifest("taken"), &bytes).unwrap();
+    let alternate = k.install(provider_manifest("alternate"), &bytes).unwrap();
+    let occupant_art = k.install(provider_manifest("occupant"), &bytes).unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["taken"])
+                .allow_start(spec("taken", taken))
+                .allow_start(spec("alternate", alternate)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["taken"]);
+    let occupant = activate(&mut k, vec![spec("taken", occupant_art)]).unwrap()[0];
+    assert_eq!(
+        call(&mut k, occupant, "record", b"mine").unwrap(),
+        b"provider:1:mine"
+    );
+    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    assert_eq!(error, Error::DuplicateInstance("taken".into()));
+    assert_eq!(k.snapshot(occupant).unwrap().phase, Phase::Running);
+    assert_eq!(call(&mut k, occupant, "log", b"").unwrap(), b"mine\n");
+    assert_eq!(
+        call(&mut k, occupant, "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert!(absent(&k, "alternate"));
+    assert_eq!(
+        k.instances()
+            .iter()
+            .filter(|item| item.name == "taken")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn assembled_batch_rollback_preserves_the_old_provider() {
+    let mut k = kernel();
+    let shared = k
+        .install(provider_manifest("shared"), &component(""))
+        .unwrap();
+    let bridge = k
+        .install(
+            consumer_manifest("bridge", false),
+            &component("forward,cleanup-b"),
+        )
+        .unwrap();
+    let failing = k
+        .install(
+            consumer_manifest("failing", false),
+            &component("init-fail,cleanup-a"),
+        )
+        .unwrap();
+    let shared_id = activate(&mut k, vec![spec("shared", shared)]).unwrap()[0];
+    assert_eq!(
+        call(&mut k, shared_id, "record", b"keep").unwrap(),
+        b"provider:1:keep"
+    );
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["failing"])
+                .allow_start(
+                    InstanceSpec::new("failing", failing)
+                        .bind("dep", BindingTarget::Batch("bridge".into())),
+                )
+                .allow_start(
+                    InstanceSpec::new("bridge", bridge)
+                        .bind("dep", BindingTarget::Existing(shared_id)),
+                )
+                .allow_existing(shared_id),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["failing", "bridge"]);
+    assert_eq!(plan.reused(), &[shared_id]);
+    assert_eq!(
+        plan.initialization_order(),
+        ["bridge".to_string(), "failing".to_string()].as_slice()
+    );
+    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    assert_eq!(
+        error,
+        Error::ActivationFailed {
+            cause: Box::new(Error::Application(b"init failed".to_vec())),
+            cleanup: vec![],
+        }
+    );
+    assert_eq!(k.snapshot(shared_id).unwrap().phase, Phase::Running);
+    assert_eq!(
+        call(&mut k, shared_id, "log", b"").unwrap(),
+        b"keep\nA\nB\n"
+    );
+    assert_eq!(
+        call(&mut k, shared_id, "count", b"").unwrap(),
+        3u32.to_le_bytes()
+    );
+    for name in ["failing", "bridge"] {
+        let snap = k
+            .instances()
+            .into_iter()
+            .find(|item| item.name == name)
+            .unwrap();
+        assert_eq!(snap.phase, Phase::Ended, "{name}");
+    }
+    assert_eq!(
+        call(&mut k, shared_id, "record", b"after").unwrap(),
+        b"provider:4:after"
+    );
+}
+
+#[test]
+fn manifest_queries_return_clones_and_leave_authority_unchanged() {
+    let mut k = kernel();
+    let mut other = kernel();
+    let original = provider_manifest("kept");
+    let artifact = k.install(original.clone(), &component("")).unwrap();
+    let foreign_art = other.install(original.clone(), &component("")).unwrap();
+    let mut queried = k.artifact_manifest(artifact).unwrap();
+    assert_eq!(queried, original);
+    queried.id = "mutated".into();
+    queried.provides.clear();
+    assert_eq!(k.artifact_manifest(artifact).unwrap(), original);
+    assert_eq!(
+        k.artifact_manifest(foreign_art).unwrap_err(),
+        Error::UnknownArtifact
+    );
+    let id = activate(&mut k, vec![spec("kept", artifact)]).unwrap()[0];
+    let mut instance = k.instance_manifest(id).unwrap();
+    assert_eq!(instance, original);
+    instance.version = semver::Version::new(9, 9, 9);
+    assert_eq!(k.instance_manifest(id).unwrap(), original);
+    let foreign_id = activate(&mut other, vec![spec("kept", foreign_art)]).unwrap()[0];
+    assert_eq!(
+        k.instance_manifest(foreign_id).unwrap_err(),
+        Error::UnknownInstance
+    );
+    stop(&mut k, id).unwrap();
+    assert_eq!(k.snapshot(id).unwrap().phase, Phase::Ended);
+    assert_eq!(k.instance_manifest(id).unwrap(), original);
+    assert_eq!(k.artifact_manifest(artifact).unwrap(), original);
+}
+
+#[test]
+fn roots_must_be_nonempty_unique_new_instances() {
+    let mut k = kernel();
+    let artifact = k.install(provider_manifest("a"), &component("")).unwrap();
+    assert_eq!(
+        k.assemble(AssemblyRequest::new(Vec::<&str>::new()))
+            .unwrap_err(),
+        AssemblyError::EmptyRoots
+    );
+    assert_eq!(
+        k.assemble(AssemblyRequest::new(Vec::<&str>::new()).allow_start(spec("a", artifact)))
+            .unwrap_err(),
+        AssemblyError::EmptyRoots
+    );
+    assert_eq!(
+        k.assemble(AssemblyRequest::new(["a", "a"]).allow_start(spec("a", artifact)))
+            .unwrap_err(),
+        AssemblyError::DuplicateRoot("a".into())
+    );
+    assert_eq!(
+        k.assemble(AssemblyRequest::new(["missing"]).allow_start(spec("a", artifact)))
+            .unwrap_err(),
+        AssemblyError::RootNotAllowed("missing".into())
+    );
+    let live = activate(&mut k, vec![spec("live", artifact)]).unwrap()[0];
+    assert_eq!(
+        k.assemble(AssemblyRequest::new(["live"]).allow_existing(live))
+            .unwrap_err(),
+        AssemblyError::RootNotAllowed("live".into())
+    );
+    assert_eq!(k.snapshot(live).unwrap().phase, Phase::Running);
+    assert!(absent(&k, "a"));
+}
+
+#[test]
+fn reused_ids_are_deduped_and_only_referenced_providers_are_listed() {
+    let mut k = kernel();
+    let bytes = component("");
+    let a = k.install(provider_manifest("a"), &bytes).unwrap();
+    let b = k.install(provider_manifest("b"), &bytes).unwrap();
+    let c = k.install(provider_manifest("c"), &bytes).unwrap();
+    let dual = k.install(dual_manifest(), &bytes).unwrap();
+    let a_id = activate(&mut k, vec![spec("a", a)]).unwrap()[0];
+    let b_id = activate(&mut k, vec![spec("b", b)]).unwrap()[0];
+    let c_id = activate(&mut k, vec![spec("c", c)]).unwrap()[0];
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["dual"])
+                .allow_start(
+                    InstanceSpec::new("dual", dual)
+                        .bind("dep", BindingTarget::Existing(a_id))
+                        .bind("other", BindingTarget::Existing(b_id)),
+                )
+                .allow_existing(a_id)
+                .allow_existing(a_id)
+                .allow_existing(b_id)
+                .allow_existing(c_id),
+        )
+        .unwrap();
+    let mut expected = [a_id, b_id];
+    expected.sort();
+    assert_eq!(plan.reused(), expected.as_slice());
+    assert!(!plan.reused().contains(&c_id));
+    assert_eq!(names(&plan), vec!["dual"]);
+    let id = activate(&mut k, plan.into_specs()).unwrap()[0];
+    assert_eq!(
+        call(&mut k, id, "resolve-alias", b"dep").unwrap(),
+        b"provider:1:via-resolve"
+    );
+    assert_eq!(
+        call(&mut k, id, "resolve-alias", b"other").unwrap(),
+        b"provider:1:via-resolve"
+    );
+    assert_eq!(call(&mut k, a_id, "log", b"").unwrap(), b"via-resolve\n");
+    assert_eq!(call(&mut k, b_id, "log", b"").unwrap(), b"via-resolve\n");
+    assert_eq!(call(&mut k, c_id, "log", b"").unwrap(), b"");
+    assert_eq!(
+        call(&mut k, c_id, "count", b"").unwrap(),
+        0u32.to_le_bytes()
+    );
+}
+
+#[test]
+fn exact_version_does_not_select_a_newer_provider() {
+    let mut k = kernel();
+    let newer = k
+        .install(versioned("newer", "2.0.0"), &component("init-fail"))
+        .unwrap();
+    let consumer = k
+        .install(consumer_manifest("consumer", false), &component("forward"))
+        .unwrap();
+    let missing = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_start(spec("newer", newer)),
+        )
+        .unwrap_err();
+    assert_eq!(
+        missing,
+        AssemblyError::MissingProvider {
+            instance: "consumer".into(),
+            alias: "dep".into(),
+            capability: Box::new(cap("echo", "1.0.0")),
+        }
+    );
+    let current = k
+        .install(versioned("current", "1.0.0"), &component(""))
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_start(spec("newer", newer))
+                .allow_start(spec("current", current)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["consumer", "current"]);
+    assert_eq!(
+        bound(&plan, "consumer", "dep"),
+        &BindingTarget::Batch("current".into())
+    );
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(
+        call(&mut k, ids[0], "record", b"exact").unwrap(),
+        b"provider:1:exact"
+    );
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"exact\n");
+    assert!(absent(&k, "newer"));
+    let failed = activate(&mut k, vec![spec("newer", newer)]).unwrap_err();
+    assert_eq!(
+        failed,
+        Error::ActivationFailed {
+            cause: Box::new(Error::Application(b"init failed".to_vec())),
+            cleanup: vec![],
+        }
+    );
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"exact\n");
+    assert_eq!(k.snapshot(ids[0]).unwrap().phase, Phase::Running);
+}
+
+#[test]
+fn assemble_counts_selected_instances_and_activate_rechecks_remaining_quota() {
+    let mut k = Kernel::new(Limits {
+        max_instances: 2,
+        ..Limits::default()
+    })
+    .unwrap();
+    let bytes = component("");
+    let root = k.install(consumer_manifest("root", false), &bytes).unwrap();
+    let provider = k.install(provider_manifest("provider"), &bytes).unwrap();
+    let spare = k.install(provider_manifest("spare"), &bytes).unwrap();
+    let extra = k.install(provider_manifest("extra"), &bytes).unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["root"])
+                .allow_start(
+                    InstanceSpec::new("root", root)
+                        .bind("dep", BindingTarget::Batch("provider".into())),
+                )
+                .allow_start(spec("provider", provider))
+                .allow_start(spec("spare", spare))
+                .allow_start(spec("extra", extra)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["root", "provider"]);
+    assert_eq!(
+        bound(&plan, "root", "dep"),
+        &BindingTarget::Batch("provider".into())
+    );
+    assert!(plan.reused().is_empty());
+    assert!(k.instances().is_empty());
+    let placeholder = activate(&mut k, vec![spec("placeholder", spare)]).unwrap()[0];
+    assert_eq!(
+        call(&mut k, placeholder, "record", b"hold").unwrap(),
+        b"provider:1:hold"
+    );
+    assert_eq!(
+        activate(&mut k, plan.into_specs()).unwrap_err(),
+        Error::ResourceLimit("instances".into())
+    );
+    for name in ["root", "provider", "spare", "extra"] {
+        assert!(absent(&k, name), "{name}");
+    }
+    assert_eq!(k.snapshot(placeholder).unwrap().phase, Phase::Running);
+    assert_eq!(call(&mut k, placeholder, "log", b"").unwrap(), b"hold\n");
+    assert_eq!(
+        call(&mut k, placeholder, "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert_eq!(
+        k.instances()
+            .iter()
+            .filter(|item| item.phase != Phase::Ended)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn consumer_init_records_on_batch_ready_provider() {
+    let mut k = kernel();
+    let provider = k
+        .install(provider_manifest("provider"), &component(""))
+        .unwrap();
+    let consumer = k
+        .install(
+            consumer_manifest("consumer", false),
+            &component("init-record"),
+        )
+        .unwrap();
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(spec("consumer", consumer))
+                .allow_start(spec("provider", provider)),
+        )
+        .unwrap();
+    assert_eq!(names(&plan), vec!["consumer", "provider"]);
+    assert_eq!(
+        plan.initialization_order(),
+        ["provider".to_string(), "consumer".to_string()].as_slice()
+    );
+    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    assert_eq!(k.snapshot(ids[0]).unwrap().name, "consumer");
+    assert_eq!(k.snapshot(ids[1]).unwrap().name, "provider");
+    assert_eq!(k.snapshot(ids[0]).unwrap().phase, Phase::Running);
+    assert_eq!(k.snapshot(ids[1]).unwrap().phase, Phase::Running);
+    assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"init\n");
+    assert_eq!(
+        call(&mut k, ids[1], "count", b"").unwrap(),
+        1u32.to_le_bytes()
+    );
+    assert_eq!(call(&mut k, ids[0], "log", b"").unwrap(), b"");
+}

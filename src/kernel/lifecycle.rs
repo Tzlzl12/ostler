@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Artifact, CallContext, Entry, GuestSlot, Phase, Shared, Target};
+use super::{Artifact, CallContext, Entry, GuestSlot, Limits, Phase, Shared, State, Target};
 use crate::{
     BindingTarget, Error, InstanceId, InstanceSpec, Result,
     manifest::validate_name,
@@ -133,14 +133,24 @@ async fn rollback(shared: &Arc<Shared>, ids: &[InstanceId], cause: Error) -> Err
     }
 }
 
-fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>, Vec<InstanceId>)> {
-    let mut state = shared.state();
+pub(super) struct Validated {
+    artifacts: Vec<Artifact>,
+    pub(super) order: Vec<usize>,
+}
+
+/// Shared pure preflight for explicit activation and capability assembly.
+pub(super) fn validate(
+    state: &State, limits: &Limits, specs: &[InstanceSpec],
+) -> Result<Validated> {
+    if specs.is_empty() {
+        return Err(Error::InvalidManifest("empty activation plan".into()));
+    }
     let active = state
         .instances
         .values()
         .filter(|entry| entry.phase != Phase::Ended)
         .count();
-    if specs.len() > shared.limits.max_instances.saturating_sub(active) {
+    if specs.len() > limits.max_instances.saturating_sub(active) {
         return Err(Error::ResourceLimit("instances".into()));
     }
     let mut names = BTreeMap::new();
@@ -163,16 +173,7 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
                 .ok_or(Error::UnknownArtifact)?,
         );
     }
-    let batch = state.next()?;
-    let mut ids = Vec::new();
-    for _ in &specs {
-        ids.push(InstanceId {
-            kernel: state.kernel,
-            serial: state.next()?,
-        });
-    }
     let mut dependencies = vec![BTreeSet::new(); specs.len()];
-    let mut bindings = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
         let manifest = &artifacts[index].manifest;
         for alias in spec.bindings.keys() {
@@ -184,11 +185,9 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
                 return Err(Error::NotBound(alias.clone()));
             }
         }
-        let mut resolved = BTreeMap::new();
         for dependency in &manifest.requires {
             let Some(binding) = spec.bindings.get(&dependency.alias) else {
                 if dependency.optional {
-                    resolved.insert(dependency.alias.clone(), None);
                     continue;
                 }
                 return Err(Error::MissingDependency {
@@ -196,13 +195,13 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
                     alias: dependency.alias.clone(),
                 });
             };
-            let (provider, provides) = match binding {
+            let provides = match binding {
                 BindingTarget::Existing(id) => {
                     let entry = state.instances.get(id).ok_or(Error::Revoked)?;
                     if entry.phase != Phase::Running {
                         return Err(Error::Revoked);
                     }
-                    (*id, &entry.manifest.provides)
+                    &entry.manifest.provides
                 }
                 BindingTarget::Batch(name) => {
                     let provider = *names.get(name).ok_or_else(|| Error::MissingDependency {
@@ -210,21 +209,13 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
                         alias: dependency.alias.clone(),
                     })?;
                     dependencies[index].insert(provider);
-                    (ids[provider], &artifacts[provider].manifest.provides)
+                    &artifacts[provider].manifest.provides
                 }
             };
             if !provides.contains(&dependency.capability) {
                 return Err(Error::Incompatible(dependency.capability.name.clone()));
             }
-            resolved.insert(
-                dependency.alias.clone(),
-                Some(Target {
-                    instance: provider,
-                    capability: dependency.capability.name.clone(),
-                }),
-            );
         }
-        bindings.push(resolved);
     }
     let mut order = Vec::new();
     let mut remaining: BTreeSet<_> = (0..specs.len()).collect();
@@ -241,13 +232,52 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
             remaining.iter().map(|i| specs[*i].name.clone()).collect(),
         ));
     }
-    let plans = order
+    Ok(Validated { artifacts, order })
+}
+
+fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>, Vec<InstanceId>)> {
+    let mut state = shared.state();
+    let validated = validate(&state, &shared.limits, &specs)?;
+    let batch = state.next()?;
+    let mut ids = Vec::new();
+    for _ in &specs {
+        ids.push(InstanceId {
+            kernel: state.kernel,
+            serial: state.next()?,
+        });
+    }
+    let names: BTreeMap<_, _> = specs
+        .iter()
+        .zip(&ids)
+        .map(|(spec, id)| (spec.name.as_str(), *id))
+        .collect();
+    let plans = validated
+        .order
         .into_iter()
-        .map(|index| Planned {
-            id: ids[index],
-            name: specs[index].name.clone(),
-            artifact: artifacts[index].clone(),
-            bindings: bindings[index].clone(),
+        .map(|index| {
+            let spec = &specs[index];
+            let artifact = &validated.artifacts[index];
+            let bindings = artifact
+                .manifest
+                .requires
+                .iter()
+                .map(|dependency| {
+                    let target = spec.bindings.get(&dependency.alias).map(|binding| Target {
+                        instance: match binding {
+                            BindingTarget::Existing(id) => *id,
+                            BindingTarget::Batch(name) => names[name.as_str()],
+                        },
+                        capability: dependency.capability.name.clone(),
+                    });
+                    (dependency.alias.clone(), target)
+                })
+                .collect();
+            Planned {
+                id: ids[index],
+                name: spec.name.clone(),
+                artifact: artifact.clone(),
+                bindings,
+            }
         })
         .collect();
     Ok((batch, plans, ids))

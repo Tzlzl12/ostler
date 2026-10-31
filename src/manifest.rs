@@ -69,7 +69,7 @@ impl Manifest {
 }
 
 /// Binding never silently selects or migrates to another provider.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BindingTarget {
     Existing(InstanceId),
     Batch(String),

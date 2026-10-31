@@ -370,6 +370,32 @@ impl Kernel {
         Ok(id)
     }
 
+    /// Inspect the authoritative declaration without running or changing a component.
+    pub fn artifact_manifest(&self, artifact: ArtifactId) -> Result<Manifest> {
+        self.shared
+            .state()
+            .artifacts
+            .get(&artifact)
+            .map(|artifact| artifact.manifest.clone())
+            .ok_or(Error::UnknownArtifact)
+    }
+
+    /// Inspect a retained instance declaration, including an ended instance's history.
+    /// This does not imply that the instance is currently usable.
+    pub fn instance_manifest(&self, instance: InstanceId) -> Result<Manifest> {
+        self.shared
+            .state()
+            .instances
+            .get(&instance)
+            .map(|entry| entry.manifest.clone())
+            .ok_or(Error::UnknownInstance)
+    }
+
+    pub(crate) fn validate_activation(&self, specs: &[InstanceSpec]) -> Result<Vec<usize>> {
+        let state = self.shared.state();
+        Ok(lifecycle::validate(&state, &self.shared.limits, specs)?.order)
+    }
+
     /// Publish a batch only after every new instance has initialized. Errors
     /// occurring after admission are reported by the returned operation.
     pub fn activate(&mut self, specs: Vec<InstanceSpec>) -> Result<Operation<Vec<InstanceId>>> {

@@ -8,12 +8,14 @@
 //! Business identity and exact versions live in manifests. WIT describes only
 //! the fixed transport; the host does not decode unknown business payloads.
 
+mod assembly;
 mod error;
 mod kernel;
 mod manifest;
 mod operation;
 mod runtime;
 
+pub use assembly::{AssemblyError, AssemblyPlan, AssemblyRequest, ProviderCandidate};
 pub use error::{Error, FaultKind, Result};
 pub use kernel::{
     ArtifactId, CapabilityHandle, InstanceId, InstanceSnapshot, Kernel, Limits, Phase, Termination,

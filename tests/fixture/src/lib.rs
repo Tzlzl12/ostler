@@ -15,6 +15,12 @@ impl Plugin for Fixture {
         {
             return Err(CallError::Application(b"init failed".into()));
         }
+        #[cfg(all(feature = "init-record", not(feature = "init-fail")))]
+        {
+            Client::resolve("dep")?
+                .ok_or_else(|| CallError::NotBound("dep".into()))?
+                .call("record", b"init")?;
+        }
         #[cfg(not(feature = "init-fail"))]
         Ok(())
     }
@@ -68,6 +74,16 @@ impl Plugin for Fixture {
         }
         if method == "count" {
             return Ok(self.counter.to_le_bytes().to_vec());
+        }
+        #[cfg(feature = "stamp")]
+        if method == "record" {
+            self.counter += 1;
+            self.log.extend_from_slice(b"stamp:");
+            self.log.extend_from_slice(payload);
+            self.log.push(b'\n');
+            return Client::resolve("dep")?
+                .ok_or_else(|| CallError::NotBound("dep".into()))?
+                .call("record", payload);
         }
         #[cfg(feature = "forward")]
         if method == "record" {
