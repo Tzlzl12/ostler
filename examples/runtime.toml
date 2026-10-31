@@ -1,0 +1,21 @@
+# Trusted HOST policy, not plugin-provided metadata.
+# Paths are relative to this file, independent of the host process working directory.
+packages = [
+    "../target/example-packages/welcome",
+    "../target/example-packages/formatter",
+]
+roots = ["welcome"]
+
+# Candidates may be enabled if selected by a root or dependency. They are not all
+# started unconditionally. Package identity and instance name are separate concepts.
+[[instances]]
+name = "welcome"
+package = { id = "example.greeter", version = "1.0.0" }
+
+[[instances]]
+name = "formatter"
+package = { id = "example.uppercase", version = "1.0.0" }
+
+# The greeter's required uppercase capability selects formatter automatically.
+# An explicit choice would be [instances.bindings] on the consumer's table, with
+# uppercase = "formatter". An invalid choice fails; it never silently falls back.

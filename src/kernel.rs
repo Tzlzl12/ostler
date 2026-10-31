@@ -370,6 +370,10 @@ impl Kernel {
         Ok(id)
     }
 
+    pub(crate) fn component_size_limit(&self) -> usize {
+        self.shared.limits.max_component_bytes
+    }
+
     /// Inspect the authoritative declaration without running or changing a component.
     pub fn artifact_manifest(&self, artifact: ArtifactId) -> Result<Manifest> {
         self.shared

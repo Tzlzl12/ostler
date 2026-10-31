@@ -1,6 +1,10 @@
 # 库使用示例
 
-这里的示例是库的消费者，不是测试夹具。两个插件分别编译为独立 Wasm 组件，宿主只使用 `kernel` 公共 API，插件只使用 `kernel-sdk`。
+这里的宿主是库的消费者，不接管你的应用主循环。两个插件分别编译为独立 Wasm 组件，宿主只用 `kernel` 公共 API，插件只用 `kernel-sdk`。
+
+- `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
+- `interaction`：读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
+- `componentize`：复用 `wit-component` 将 SDK core module 编码为组件，不负责下载安装或生成业务声明。
 
 ## 从零构建并运行
 
@@ -13,37 +17,61 @@ rustup target add wasm32-unknown-unknown
 cargo build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked -j2
 ```
 
-`examples/plugins/` 有自己的 workspace 和 `Cargo.lock`，不参与宿主的默认目标构建。它包含两个不同的 `cdylib`，不是同一测试夹具的 feature 变体。
+`plugins/` 有自己的 workspace 和锁文件，包含两个独立 `cdylib`，不是测试夹具的 feature 变体。SDK 产出的是带 WIT 元数据的 **core module**，不能直接作为 component 安装。
 
-### 2. 包装为组件
+### 2. 最小宿主
 
 ```sh
 cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-plugins/uppercase.component.wasm
-cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-plugins/greeter.component.wasm
-```
-
-SDK 编译得到的是带 WIT 元数据的 **core module**，还不能直接传给 `Kernel::install`。`componentize` 复用现有 `wit-component::ComponentEncoder` 校验并编码，不需要另装 `cargo-component`、`wasm-tools` 或 WASI adapter。
-
-输出目录会自动创建，同名输出文件会被覆盖。这个入口用于可信的本地构建产物，不是带输入配额、签名或归档处理的生产分发工具。
-
-### 3. 最小宿主
-
-```sh
 cargo run --locked -j2 --example minimal
 ```
 
-stdout：
-
-```text
-HELLO
-```
-
-阅读 [`minimal.rs`](minimal.rs)：磁盘清单与组件 → `install` → `activate` → 应用驱动 → `submit` → 再次驱动 → `stop`。`Operation::wait` 不会自行推进工作。调用结果先保存，显式尝试停止后才传播错误；Drop 不是正常关闭。
-
-### 4. 插件互调
+stdout 为 `HELLO`。也可以将组件目录作为 minimal 的参数：
 
 ```sh
-cargo run --locked -j2 --example interaction
+cargo run --locked -j2 --example minimal -- /path/to/components
+```
+
+该低层入门示例仍从仓库读取 uppercase 清单，组件文件名为 `uppercase.component.wasm`，不是通用包管理入口。阅读 [`minimal.rs`](minimal.rs)：清单与组件 → install → activate → 应用驱动 → submit → 再次驱动 → 显式 stop。
+
+### 3. 准备目录插件包
+
+每个包目录固定使用 `plugin.toml` 和 `plugin.wasm`。目录名不代表插件身份：插件 id、精确版本、能力和依赖都来自静态清单。
+
+```sh
+mkdir -p target/example-packages/formatter target/example-packages/welcome
+cp examples/plugins/uppercase/plugin.toml target/example-packages/formatter/plugin.toml
+cp examples/plugins/greeter/plugin.toml target/example-packages/welcome/plugin.toml
+cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter/plugin.wasm
+cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-packages/welcome/plugin.wasm
+```
+
+`componentize` 自动创建输出目录，并覆盖同名输出；`cp` 也是这里显式的**本地打包步骤**。管理器运行时只读取已存在的目录，不复制、删除或修改包。编码入口仅用于可信的本地构建产物，没有分发签名或编译硬配额承诺。
+
+### 4. 配置并运行多插件宿主
+
+[`runtime.toml`](runtime.toml) 是可信宿主策略，不是插件自行提供的授权：
+
+```toml
+packages = [
+    "../target/example-packages/welcome",
+    "../target/example-packages/formatter",
+]
+roots = ["welcome"]
+
+[[instances]]
+name = "welcome"
+package = { id = "example.greeter", version = "1.0.0" }
+
+[[instances]]
+name = "formatter"
+package = { id = "example.uppercase", version = "1.0.0" }
+```
+
+相对包路径按**该配置文件所在目录**解析，与启动宿主的工作目录无关。实例名和包目录名可以独立修改；包身份按清单 id 和精确 version 匹配，不猜名字、不选最新。
+
+```sh
+cargo run --locked -j2 --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
 ```
 
 stdout：
@@ -52,57 +80,61 @@ stdout：
 Hello, ADA!
 ```
 
-阅读 [`interaction.rs`](interaction.rs) 和两个插件源码：
+完整参数格式为：
 
 ```text
-宿主 submit(example:greeter, greet, "Ada")
-  → greeter: Client::resolve("uppercase")
-  → uppercase: convert("Ada") → "ADA"
-  → greeter: 拼接 "Hello, ADA!"
-  → 宿主收到响应
+interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 ```
 
-greeter 在清单中声明必需依赖；宿主通过 `AssemblyRequest` 给出启用根和允许启动的候选，不再手写 `BindingTarget::Batch("uppercase")`。`Kernel::assemble` 依据能力名与精确版本选出唯一提供者，生成绑定和启动计划，再交给已有 `activate`。
+没有默认插件名单，也没有旧版“仅传组件目录”的回退路径。`instance` 必须是本次启用记录中的新实例。增加其他插件时，准备其目录包、修改配置和调用参数即可，宿主源码不需新增分支或重新编译。
 
-候选仍故意把消费者列在前面；`starts()` 和返回 ID 保持候选插入顺序，初始化按计划的依赖顺序进行。示例从计划保存名称映射及逆初始化清理顺序，只停止本次新实例；调用失败也尝试显式停止，不依赖自动级联。
+阅读 [`interaction.rs`](interaction.rs) 的链路：
 
-这里的两个本地候选由示例宿主明确授权，不代表安装任意插件后都会自动获得服务入口。实际应用可从运行时输入建立相同请求；多个合格提供者会报歧义，需显式选择，装配器不按文件名或安装顺序猜测。
-
-两个宿主默认读取仓库的 `target/example-plugins/`。也可以把组件放在其他目录：
-
-```sh
-cargo run --locked -j2 --example minimal -- /path/to/components
-cargo run --locked -j2 --example interaction -- /path/to/components
+```text
+RuntimeConfig::read
+  → PluginManager::load_packages（只登记，不执行 guest）
+  → enable（根据 roots 和授权候选装配，复用 Kernel 批次启动）
+  → submit（宿主参数指定的实例、能力、方法、载荷）
+  → stop（只清理本批新实例，逆依赖顺序逐项报告）
 ```
 
-目录内仍使用 `uppercase.component.wasm`／`greeter.component.wasm` 这两个名字；业务清单始终从仓库内对应插件目录读取，不编译进宿主。
+示例业务调用为：宿主 greet → greeter resolve("uppercase") → uppercase convert → greeter 拼接问候。它不是宿主自己执行大小写转换。
+
+## 授权、绑定与失败
+
+- `packages` 是显式包来源，不扫描父目录或旁边目录。登记和编译不会启动插件，也不意味着已授权。
+- `instances` 是本次允许按需启动的候选；`roots` 指定必须启用的新实例。未选中的候选不启动，未列入的已登记包不参与选择。
+- 必需依赖只有一个合格候选才自动绑定；没有候选报缺失，多个候选报歧义，不按目录顺序猜测。
+- 在消费者的 `[[instances]]` 表中加入 `bindings = { uppercase = "formatter" }` 可明确选择。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
+- 长期宿主可用 `allow_existing = ["keeper"]` 授权复用当前 Running 的实例名。复用实例不属于本批 stop 的对象。此示例是一次性进程，进程间没有可复用的内存实例或安装数据库。
+- 包身份重复登记拒绝、不同版本可并存。登记后磁盘改动不会更新已有制品；没有刷新或热替换 API。
+- 批量登记逐项报告成功和失败，**不是原子事务**。示例检查报告，只要有失败就不启用；已成功的内存登记仍存在到管理器被释放。
+- 启用失败使用既有回滚，仅清理新批。成功后无论调用失败还是本地准入失败，都尝试 stop；停止收集每项结果，不级联关闭外部消费者。持有失败的启用记录可以重试停止。
+- 管理器没有隐式 Drop 清理。`enable`／`stop` future 只在应用轮询时推进内核；丢弃已提交工作的 future 不取消工作。需要细粒度取消时用 `plan` 加低层 Kernel/Operation。
 
 ## 插件作者入口与业务约定
 
-- [`plugins/uppercase/src/lib.rs`](plugins/uppercase/src/lib.rs)：实现 `Plugin`，用 `register_plugin!` 导出；SDK 提供默认 init／stop，本例没有需要额外管理的资源。
-- [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：用 `Client` 调用已声明的依赖，不自行实现大小写转换。
-- [`plugins/uppercase/plugin.toml`](plugins/uppercase/plugin.toml)、[`plugins/greeter/plugin.toml`](plugins/greeter/plugin.toml)：能力名、精确版本和依赖声明。包版本是示例 crate 的版本，不替代业务能力版本。
+- [`plugins/uppercase/src/lib.rs`](plugins/uppercase/src/lib.rs)：实现 `Plugin` 并用 `register_plugin!` 导出。
+- [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：通过 `Client` 调用清单声明的依赖，不自行实现大写转换。
+- [`plugins/uppercase/plugin.toml`](plugins/uppercase/plugin.toml)、[`plugins/greeter/plugin.toml`](plugins/greeter/plugin.toml)：业务能力、精确版本及依赖的唯一声明来源。Rust trait 负责行为；不额外维护运行时 descriptor。
 
 | 能力 @ 版本 | 方法 | 输入 | 输出 |
 | --- | --- | --- | --- |
-| `example:uppercase@1.0.0` | `convert` | UTF-8 字节 | Unicode 大写后的 UTF-8 字节，例如 `Straße` → `STRASSE` |
+| `example:uppercase@1.0.0` | `convert` | UTF-8 字节 | Unicode 大写，例如 `Straße` → `STRASSE` |
 | `example:greeter@1.0.0` | `greet` | UTF-8 字节 | 委托 uppercase 后拼接 `Hello, …!` |
 
-非法 UTF-8 和不支持的方法返回业务错误，不用 panic 表达。业务字节协议由这些示例自己约定，不加入内核或固定 WIT。安装时检查 ABI 和清单，不代表宿主能证明任意业务实现遵守语义。
+非法 UTF-8 和未知方法返回业务错误，不用 panic 表达。字节协议由插件双方约定，不加入内核或固定 WIT；ABI 和声明检查不证明业务实现履约。
 
-这些示例使用本地可信插件，stdout 展示原始业务文本。接入不可信插件时仍需遵守根 README 的终端输出、资源配额和软截止时间边界。
+这些示例使用本地可信插件，stdout 原样输出业务字节；不要把不可信插件的原始响应直接显示到交互终端。包/配置各限 64 KiB，组件沿用 Kernel 大小限制，只读取普通文件；符号链接遵循操作系统规则，不承诺两文件原子快照或文件系统沙箱。IO 和编译同步，guest fuel 不限制编译开销。
 
 ## 检查
 
 ```sh
-cargo test --locked -j2 --test library_examples
+cargo test --locked -j2 --test management --test library_examples
 cargo clippy --workspace --all-targets --locked -j2 -- -D warnings
 cargo fmt --all --check
 cargo fmt --manifest-path examples/plugins/Cargo.toml --all --check
-```
-
-宿主和 guest 使用不同编译目标，因此根 workspace 的 fmt／clippy 不自动检查独立 guest workspace。单独检查 guest：
-
-```sh
 cargo clippy --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --workspace --all-targets --locked -j2 -- -D warnings
 ```
+
+宿主和 guest 编译目标不同，根 workspace 的检查不自动覆盖独立 guest workspace。测试的源码、夹具与断言全部由测试子代理维护。

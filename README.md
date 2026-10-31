@@ -6,12 +6,12 @@
 
 ## 第一版范围
 
-已实现的代码路径包括组件注册、声明驱动的运行时装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果以 `records/pi/reports/` 中的报告为准。
+已实现的代码路径包括目录插件包登记、运行时配置驱动管理、声明驱动装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果以 `records/pi/reports/` 中的报告为准。
 
 - 每实例一个 Store；WIT capability resource 只代理当前实例已绑定的依赖。
 - 不提供 WASI、文件、网络、进程或任意宿主回调。
 - 不实现插件市场、签名归档、事件、hook、通用后台任务、在线撤权、状态迁移或无停顿升级。
-- 安装入口接收清单和 **Wasm component 字节**，不是不可信的原生编译缓存。
+- 低层安装入口接收清单和 **Wasm component 字节**；可选管理层读取固定目录包，不接受不可信的原生编译缓存。
 - 这是内存内原型，不是完整的不可信插件分发或操作系统资源隔离方案。
 
 ## 代码归属
@@ -21,6 +21,9 @@ src/
   lib.rs                 公共入口和概念说明
   manifest.rs            业务声明、配置及精确契约
   assembly.rs            授权候选选择、依赖展开及无副作用装配计划
+  management.rs          已登记包目录、配置装配与批次启停便捷层
+  management/config.rs   宿主运行时配置解析、授权输入及路径解析
+  management/package.rs  目录包限长读取与不可变登记信息
   kernel.rs              实例状态、准入、FIFO 队列、宿主驱动
   kernel/lifecycle.rs    依赖计划、批次提交、失败收尾及停止
   runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
@@ -65,11 +68,11 @@ cargo run --locked -j2 --example minimal
 | 示例 | 学习内容 |
 | --- | --- |
 | [`minimal`](examples/minimal.rs) | 单个真实插件的安装、激活、驱动、调用、停止 |
-| [`interaction`](examples/interaction.rs) | 依据独立清单自动装配、互调及按计划逆序停止，不手写 bind |
+| [`interaction`](examples/interaction.rs) | 读取运行时配置及目录包，自动装配、互调并显式停止；源码不指定插件名单 |
 | [`componentize`](examples/componentize.rs) | 用已有编码器将 SDK core Wasm 包装为组件 |
 | [`plugins/`](examples/plugins/) | 可独立编译的 uppercase、greeter 两个 SDK 插件及清单 |
 
-互调示例需要再打包 greeter；完整命令、业务字节约定和默认目录见 [`examples/README.md`](examples/README.md)。
+互调示例还需准备 greeter 与目录包；完整构建和配置命令见 [`examples/README.md`](examples/README.md)。`minimal` 保留低层单组件入门用途。
 
 ## 嵌入宿主
 
@@ -113,7 +116,58 @@ let ids = activation.wait().await?;
 - 计划已确定的绑定不会因后来安装插件而重选；执行前仍校验实时状态，提供者已停止、名字占用或额度不足会失败。它不是一次保证成功的资源预约。
 - `artifact_manifest(id)`、`instance_manifest(id)` 返回权威清单的拥有副本；修改副本不修改内核。Ended 实例清单仅在其历史尚保留时可查，查到不表示可用。
 
-内核不负责自动下载、扫描目录或实时改绑；完整配置选项另行设计。
+内核不负责自动下载、扫描目录或实时改绑；可选管理层读取显式配置列出的目录包，其他通用配置选项不在本轮范围。
+
+### 目录包与运行时配置
+
+目录包固定使用 `plugin.toml` 和 `plugin.wasm`。静态清单描述插件身份、提供的能力及依赖；Rust trait 实现行为，不新增运行时 `describe()`。包目录名、插件身份、实例名和能力名是不同概念。
+
+宿主配置示例（路径相对于该配置文件）：
+
+```toml
+packages = ["./packages/greeter", "./packages/uppercase"]
+roots = ["welcome"]
+
+[[instances]]
+name = "welcome"
+package = { id = "example.greeter", version = "1.0.0" }
+
+[[instances]]
+name = "formatter"
+package = { id = "example.uppercase", version = "1.0.0" }
+```
+
+在应用自己的 async 流程中使用：
+
+```rust
+use kernel::{Kernel, Limits, PluginManager, RuntimeConfig};
+
+let config = RuntimeConfig::read("runtime.toml")?;
+let mut manager = PluginManager::new(Kernel::new(Limits::default())?);
+let loaded = manager.load_packages(&config)?;
+if !loaded.is_success() {
+    return Err(format!("package registration failures: {:?}", loaded.failures).into());
+}
+let enabled = manager.enable(&config).await?;
+// 用 enabled.instance(name) 找到本批 ID，通过 manager.kernel_mut() 提交调用。
+// 调用失败时也应显式尝试停止，完整写法见 examples/interaction.rs。
+let stopped = manager.stop(&enabled).await;
+if !stopped.is_success() {
+    return Err(format!("partial stop failures: {:?}", stopped.results).into());
+}
+```
+
+- `packages` 只是读取来源；`instances` 才是本次允许按需启动的新候选，未选候选不启动。登记包不意味着授权，插件自己的清单不能授予权限。
+- 包身份按 id 和精确版本匹配。同身份重复登记拒绝，不同版本可并存，不选择“最新”。`register` 后读取的是快照，修改磁盘文件不会更新已有制品。
+- `allow_existing = ["keeper"]` 按运行中实例名授权旧提供者；只有 Running 可以复用。`bindings = { uppercase = "formatter" }` 放在消费者的 `[[instances]]` 表中，显式选择范围内的新／旧实例；不合格直接失败，不回退。
+- `RuntimeConfig::read(path)` 把相对包路径解析到给定配置文件的父目录；`parse(text)` 保留原路径，后续相对 IO 按调用时工作目录解释。所有来源都是显式列表，不扫描相邻目录。
+- `register` 同步读盘、校验和编译，不运行 guest。`load_packages` 逐项尝试并返回成功／失败报告，**不是原子事务**，必须检查失败。两者不复制、修改或删除包，也不保存安装数据库。
+- 管理器拥有 Kernel，内核仍是唯一运行状态所有者。`kernel()`／`kernel_mut()` 保留低层接口；`plan()` 只产生现有 `AssemblyPlan`，宿主仍可自行 `activate`、取消和 `poll`／`drive`。
+- `enable`／`stop` 便捷 future 在宿主轮询时驱动底层 Kernel，也会推进其他已排队工作，不创建后台线程或绑定执行器。提交后丢 future 不取消工作；可继续驱动并通过实例快照恢复管理。
+- 启用记录只包含本批新实例和实际复用信息。停止按本批逆初始化顺序逐项尝试，报告每项结果；不停止复用提供者或外部消费者，不隐式级联。记录 Drop 不停止，失败可持记录重试。
+- 清单／配置文件各最多 64 KiB，组件按 Kernel 大小限制读取；只接受普通文件，符号链接遵循操作系统规则。宿主应提供可信、稳定的本地路径：没有两文件原子快照、签名验证、恶意文件替换防护或文件系统沙箱承诺。
+
+
 ### 异步基础设施
 
 内核使用 smol 生态的独立子库 `async-lock`、`event-listener` 和 `futures-lite`：异步锁管理执行槽，通知等待处理忙槽和停止预约，`yield_now` 只用于每条 root 完成后的主动让出。条件等待采用先监听再检查状态，槽解锁、预约释放和排队取消都会唤醒等待者，不靠反复自唤醒检查条件。
@@ -188,7 +242,7 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 
 ### 限额不是完整沙箱承诺
 
-实例数、制品数、组件大小、每实例 root 队列、消息、方法名、资源句柄、fuel、嵌套深度和累计委托次数都有界。`memory_bytes` 限制每块线性内存，适配器最多允许每 Store 16 块，不是整个 Store 的总内存上限。总成本仍受各项乘积影响；清单输入大小以及 activate／stop 管理命令的入口节流由宿主应用负责。
+实例数、制品数、组件大小、每实例 root 队列、消息、方法名、资源句柄、fuel、嵌套深度和累计委托次数都有界。`memory_bytes` 限制每块线性内存，适配器最多允许每 Store 16 块，不是整个 Store 的总内存上限。总成本仍受各项乘积影响；低层清单输入大小及 activate／stop 入口节流由宿主负责，目录包和运行时配置的文件入口另设 64 KiB 限长。
 
 组件编译是同步宿主工作，guest fuel 不约束编译期 CPU／内存；生成绑定的 lift 也可能先分配再进行业务长度检查。本版不承诺编译洪峰保护、完整宿主分配硬上限、强实时 deadline、任意宿主 panic／OOM 恢复或操作系统级进程隔离。
 
@@ -200,3 +254,5 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 - `records/pi/reports/2026-10-31-smol-async-report.md`
 - `records/pi/discussions/2026-10-31-runtime-assembly.md`
 - `records/pi/reports/2026-10-31-runtime-assembly-report.md`
+- `records/pi/discussions/2026-10-31-plugin-management.md`
+- `records/pi/reports/2026-10-31-plugin-management-report.md`

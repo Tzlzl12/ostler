@@ -28,7 +28,8 @@ fn artifacts() -> &'static ExampleArtifacts {
     static ARTIFACTS: OnceLock<ExampleArtifacts> = OnceLock::new();
     ARTIFACTS.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let target = target_dir(&root);
+        // Nested so this build does not take the outer `cargo test` target lock.
+        let target = target_dir(&root).join("library-examples-build");
         fs::create_dir_all(&target).expect("create target directory");
         let lock_path = target.join("library-examples.lock");
         let lock_file = OpenOptions::new()
@@ -201,16 +202,99 @@ fn examples_build_components_and_print_the_documented_stdout() {
         minimal.stderr
     );
 
-    let interaction = Command::new(&built.interaction)
+    let runtime =
+        target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-runtime-tests");
+    let _ = fs::remove_dir_all(&runtime);
+    let greeter = runtime.join("pkgs/greeter");
+    let upper = runtime.join("pkgs/upper");
+    fs::create_dir_all(&greeter).unwrap();
+    fs::create_dir_all(&upper).unwrap();
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::copy(
+        repo.join("examples/plugins/greeter/plugin.toml"),
+        greeter.join("plugin.toml"),
+    )
+    .unwrap();
+    fs::copy(
+        built.components.join("greeter.component.wasm"),
+        greeter.join("plugin.wasm"),
+    )
+    .unwrap();
+    fs::copy(
+        repo.join("examples/plugins/uppercase/plugin.toml"),
+        upper.join("plugin.toml"),
+    )
+    .unwrap();
+    fs::copy(
+        built.components.join("uppercase.component.wasm"),
+        upper.join("plugin.wasm"),
+    )
+    .unwrap();
+    let cfg = runtime.join("cfg");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("auto.toml"),
+        "packages = [\"../pkgs/greeter\", \"../pkgs/upper\"]\n\
+roots = [\"front-door\"]\n\
+\n\
+[[instances]]\n\
+name = \"front-door\"\n\
+package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
+\n\
+[[instances]]\n\
+name = \"case-fold\"\n\
+package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.join("explicit.toml"),
+        "packages = [\"../pkgs/greeter\", \"../pkgs/upper\"]\n\
+roots = [\"entry\"]\n\
+\n\
+[[instances]]\n\
+name = \"entry\"\n\
+package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
+bindings = { uppercase = \"shout\" }\n\
+\n\
+[[instances]]\n\
+name = \"shout\"\n\
+package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
+    )
+    .unwrap();
+    let cwd = runtime.join("unrelated-cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    for (config, instance) in [("auto.toml", "front-door"), ("explicit.toml", "entry")] {
+        let output = Command::new(&built.interaction)
+            .current_dir(&cwd)
+            .arg(Path::new("..").join("cfg").join(config))
+            .args([instance, "example:greeter", "greet", "ADA"])
+            .output()
+            .expect("run interaction");
+        assert!(
+            output.status.success(),
+            "interaction {instance} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Hello, ADA!\n");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let legacy = Command::new(&built.interaction)
         .arg(&built.components)
         .output()
-        .expect("run interaction");
+        .expect("run legacy interaction");
     assert!(
-        interaction.status.success(),
-        "interaction stderr: {}",
-        String::from_utf8_lossy(&interaction.stderr)
+        !legacy.status.success(),
+        "old single-directory argument must fail"
     );
-    assert_eq!(interaction.stdout, b"Hello, ADA!\n");
+    assert!(
+        !legacy.stdout.windows(5).any(|window| window == b"Hello"),
+        "legacy stdout {}",
+        String::from_utf8_lossy(&legacy.stdout)
+    );
 }
 
 #[test]

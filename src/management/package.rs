@@ -1,0 +1,87 @@
+//! Directory IO and immutable registered-package descriptions.
+
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+use super::ManagementError;
+use crate::{ArtifactId, Manifest};
+
+pub(super) const MAX_TEXT_BYTES: usize = 64 * 1024;
+
+/// A plugin artifact identity, not an instance name or a business capability.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageId {
+    pub id: String,
+    pub version: Version,
+}
+
+/// An immutable snapshot. The path records provenance, not a live file binding.
+#[derive(Clone, Debug)]
+pub struct PackageInfo {
+    pub(super) directory: PathBuf,
+    pub(super) manifest: Manifest,
+    pub(super) artifact: ArtifactId,
+}
+
+impl PackageInfo {
+    pub fn identity(&self) -> PackageId {
+        PackageId {
+            id: self.manifest.id.clone(),
+            version: self.manifest.version.clone(),
+        }
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn artifact(&self) -> ArtifactId {
+        self.artifact
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+}
+
+pub(super) fn read_text(path: &Path) -> Result<String, ManagementError> {
+    String::from_utf8(read_bytes(path, MAX_TEXT_BYTES)?).map_err(|source| ManagementError::Utf8 {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+pub(super) fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>, ManagementError> {
+    let io_error = |source| ManagementError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    // Reject special files before opening them (notably a FIFO). This is not a
+    // race-proof filesystem sandbox: the host must supply stable local paths.
+    if !fs::metadata(path).map_err(io_error)?.is_file() {
+        return Err(ManagementError::NotRegularFile(path.to_owned()));
+    }
+    let file = File::open(path).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(ManagementError::NotRegularFile(path.to_owned()));
+    }
+    let mut bytes = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() > limit {
+        return Err(ManagementError::TooLarge {
+            path: path.to_owned(),
+            limit,
+            actual: bytes.len(),
+        });
+    }
+    Ok(bytes)
+}
