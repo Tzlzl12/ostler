@@ -5,9 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use futures::lock::Mutex as AsyncMutex;
-
-use super::{Artifact, CallContext, Entry, Phase, Shared, Target, yield_once};
+use super::{Artifact, CallContext, Entry, GuestSlot, Phase, Shared, Target};
 use crate::{
     BindingTarget, Error, InstanceId, InstanceSpec, Result,
     manifest::validate_name,
@@ -35,7 +33,7 @@ pub(super) async fn activate(
                 Entry {
                     name: plan.name.clone(),
                     manifest: plan.artifact.manifest.clone(),
-                    slot: Arc::new(AsyncMutex::new(None)),
+                    slot: Arc::new(GuestSlot::new(shared.changed.clone())),
                     bindings: plan.bindings.clone(),
                     phase: Phase::Initializing,
                     batch,
@@ -292,20 +290,15 @@ async fn cleanup_one(shared: &Arc<Shared>, id: InstanceId) -> Result<()> {
     // Roots wait; unrelated nested callers receive Busy. In-flight guest work
     // drains under fuel, then teardown can call its retained dependencies.
     let reservation = Reservation::new(shared, id)?;
-    loop {
-        let slots: Vec<_> = {
-            let state = shared.state();
-            reservation
-                .ids
-                .iter()
-                .filter_map(|id| state.instances.get(id).map(|entry| entry.slot.clone()))
-                .collect()
-        };
-        if slots.iter().all(|slot| slot.try_lock().is_some()) {
-            break;
-        }
-        yield_once().await;
-    }
+    let slots: Vec<_> = {
+        let state = shared.state();
+        reservation
+            .ids
+            .iter()
+            .filter_map(|id| state.instances.get(id).map(|entry| entry.slot.clone()))
+            .collect()
+    };
+    shared.wait_idle(&slots).await;
     let mut guard = slot.lock().await;
     let result = if needs_stop && guard.is_some() {
         let context = CallContext {
@@ -336,14 +329,14 @@ async fn cleanup_one(shared: &Arc<Shared>, id: InstanceId) -> Result<()> {
     result
 }
 
-struct Reservation {
+pub(super) struct Reservation {
     shared: Arc<Shared>,
     token: u64,
     ids: BTreeSet<InstanceId>,
 }
 
 impl Reservation {
-    fn new(shared: &Arc<Shared>, root: InstanceId) -> Result<Self> {
+    pub(super) fn new(shared: &Arc<Shared>, root: InstanceId) -> Result<Self> {
         let mut state = shared.state();
         let token = state.next()?;
         let mut ids = BTreeSet::new();
@@ -385,5 +378,7 @@ impl Drop for Reservation {
                 entry.reservation = None;
             }
         }
+        drop(state);
+        self.shared.changed.notify(usize::MAX);
     }
 }

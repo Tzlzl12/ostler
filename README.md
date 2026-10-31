@@ -83,6 +83,14 @@ cargo run --locked -j2 --example minimal
 
 `Operation` 是观察者，不是工作本身。丢弃观察者或暂停 `drive` 不会丢弃已经入队的工作；之后可以继续驱动。不能在唯一推进线程上只阻塞等待 `Operation` 而不驱动 Kernel。Kernel 本身被丢弃则是非优雅终止，不会代替显式调用 guest stop。
 
+### 异步基础设施
+
+内核使用 smol 生态的独立子库 `async-lock`、`event-listener` 和 `futures-lite`：异步锁管理执行槽，通知等待处理忙槽和停止预约，`yield_now` 只用于每条 root 完成后的主动让出。条件等待采用先监听再检查状态，槽解锁、预约释放和排队取消都会唤醒等待者，不靠反复自唤醒检查条件。
+
+这些子库不要求使用 smol 执行器，也不改变应用驱动 `poll`／`drive` 的方式。现有 `futures` 通道和工作集合继续复用。`install` 仍同步编译，不会因内部使用异步锁而变成非阻塞操作；需要隔离编译时，应由宿主安排阻塞／CPU 执行资源。
+
+短时元数据访问仍用 `std::sync::Mutex`，临界区不跨 `await`；不为形式统一把所有锁都改成异步锁。
+
 ### 清单示例
 
 ```toml
@@ -157,3 +165,5 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 
 - `records/pi/discussions/2026-10-30-wasm-plugin-kernel.md`
 - `records/pi/reports/2026-10-30-wasm-plugin-kernel-report.md`
+- `records/pi/discussions/2026-10-31-smol-async.md`
+- `records/pi/reports/2026-10-31-smol-async-report.md`

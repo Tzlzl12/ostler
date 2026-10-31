@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+use event_listener::Event;
 use futures::channel::oneshot;
 
 use crate::{Error, Result};
@@ -29,7 +30,7 @@ pub struct Operation<T> {
 
 impl<T> std::fmt::Debug for Operation<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = match self.control.0.load(Ordering::Acquire) {
+        let state = match self.control.state.load(Ordering::Acquire) {
             QUEUED => "queued",
             STARTED => "started",
             CANCELLED => "cancellation requested",
@@ -45,13 +46,17 @@ impl<T> Operation<T> {
     /// Only queued work can be cancelled in this profile. Already-started work
     /// continues under its execution budget and retains its original ownership.
     pub fn cancel(&self) -> CancelResult {
-        match self.control.0.compare_exchange(
+        match self.control.state.compare_exchange(
             QUEUED,
             CANCELLED,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) | Err(CANCELLED) => CancelResult::QueuedCancelled,
+            Ok(_) => {
+                self.control.changed.notify(usize::MAX);
+                CancelResult::QueuedCancelled
+            }
+            Err(CANCELLED) => CancelResult::QueuedCancelled,
             Err(STARTED) => CancelResult::AlreadyStarted,
             Err(_) => CancelResult::Finished,
         }
@@ -68,11 +73,17 @@ pub(crate) struct Completion<T> {
     sender: Option<oneshot::Sender<Result<T>>>,
 }
 
-struct Control(AtomicU8);
+struct Control {
+    state: AtomicU8,
+    changed: Arc<Event>,
+}
 
 impl<T> Completion<T> {
-    pub(crate) fn pair() -> (Operation<T>, Self) {
-        let control = Arc::new(Control(AtomicU8::new(QUEUED)));
+    pub(crate) fn pair(changed: Arc<Event>) -> (Operation<T>, Self) {
+        let control = Arc::new(Control {
+            state: AtomicU8::new(QUEUED),
+            changed,
+        });
         let (sender, receiver) = oneshot::channel();
         (
             Operation {
@@ -87,18 +98,18 @@ impl<T> Completion<T> {
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.control.0.load(Ordering::Acquire) == CANCELLED
+        self.control.state.load(Ordering::Acquire) == CANCELLED
     }
 
     pub(crate) fn start(&self) -> bool {
         self.control
-            .0
+            .state
             .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
     pub(crate) fn finish(&mut self, result: Result<T>) {
-        self.control.0.store(FINISHED, Ordering::Release);
+        self.control.state.store(FINISHED, Ordering::Release);
         if let Some(sender) = self.sender.take() {
             let _ = sender.send(result);
         }
@@ -109,6 +120,6 @@ impl<T> Drop for Completion<T> {
     fn drop(&mut self) {
         // Closing the result channel reports DriverDropped; cancellation must
         // no longer claim that work whose owner vanished is still queued.
-        self.control.0.store(FINISHED, Ordering::Release);
+        self.control.state.store(FINISHED, Ordering::Release);
     }
 }

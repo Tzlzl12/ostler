@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::{Deref, DerefMut},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -10,11 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use async_lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use event_listener::Event;
 use futures::{
     future::{BoxFuture, FutureExt, poll_fn},
-    lock::Mutex as AsyncMutex,
     stream::{FuturesUnordered, Stream},
 };
+use futures_lite::future::yield_now;
 use wasmtime::{Config, Engine, component::Component};
 
 use crate::{
@@ -24,6 +27,9 @@ use crate::{
 };
 
 mod lifecycle;
+
+#[cfg(test)]
+mod tests;
 
 static NEXT_KERNEL: AtomicU64 = AtomicU64::new(1);
 
@@ -145,6 +151,7 @@ pub(crate) struct Shared {
     pub(crate) limits: Limits,
     state: Mutex<State>,
     lifecycle: AsyncMutex<()>,
+    changed: Arc<Event>,
 }
 
 struct State {
@@ -161,7 +168,68 @@ struct Artifact {
     component: Component,
 }
 
-type Slot = Arc<AsyncMutex<Option<Guest>>>;
+type Slot = Arc<GuestSlot>;
+
+/// Couples exclusive guest ownership to progress notification, not admission.
+/// Notify only after unlocking: an awakened waiter must be able to retry.
+struct GuestSlot {
+    guest: AsyncMutex<Option<Guest>>,
+    changed: Arc<Event>,
+}
+
+struct GuestGuard<'a> {
+    guard: Option<AsyncMutexGuard<'a, Option<Guest>>>,
+    changed: &'a Event,
+}
+
+impl GuestSlot {
+    fn new(changed: Arc<Event>) -> Self {
+        Self {
+            guest: AsyncMutex::new(None),
+            changed,
+        }
+    }
+
+    async fn lock(&self) -> GuestGuard<'_> {
+        GuestGuard {
+            guard: Some(self.guest.lock().await),
+            changed: &self.changed,
+        }
+    }
+
+    fn try_lock(&self) -> Option<GuestGuard<'_>> {
+        self.guest.try_lock().map(|guard| GuestGuard {
+            guard: Some(guard),
+            changed: &self.changed,
+        })
+    }
+
+    fn is_idle(&self) -> bool {
+        // A read-only drain probe must not notify its own progress listener.
+        self.guest.try_lock().is_some()
+    }
+}
+
+impl Deref for GuestGuard<'_> {
+    type Target = Option<Guest>;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("live guest guard")
+    }
+}
+
+impl DerefMut for GuestGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("live guest guard")
+    }
+}
+
+impl Drop for GuestGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.changed.notify(usize::MAX);
+    }
+}
 
 struct Entry {
     name: String,
@@ -260,6 +328,7 @@ impl Kernel {
             engine,
             limits,
             lifecycle: AsyncMutex::new(()),
+            changed: Arc::new(Event::new()),
             state: Mutex::new(State {
                 kernel: NEXT_KERNEL.fetch_add(1, Ordering::Relaxed),
                 serial: 0,
@@ -307,7 +376,7 @@ impl Kernel {
         if specs.is_empty() {
             return Err(Error::InvalidManifest("empty activation plan".into()));
         }
-        let (operation, mut completion) = Completion::pair();
+        let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
         let shared = self.shared.clone();
         self.work.push(
             async move {
@@ -361,7 +430,7 @@ impl Kernel {
         if entry.queue.len() >= self.shared.limits.queue_capacity {
             return Err(Error::QueueFull);
         }
-        let (operation, completion) = Completion::pair();
+        let (operation, completion) = Completion::pair(self.shared.changed.clone());
         let deadline = Instant::now()
             .checked_add(self.shared.limits.call_timeout)
             .ok_or_else(|| {
@@ -396,7 +465,7 @@ impl Kernel {
                 return Err(Error::HasConsumers(consumers));
             }
         }
-        let (operation, mut completion) = Completion::pair();
+        let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
         let shared = self.shared.clone();
         self.work.push(
             async move {
@@ -576,6 +645,8 @@ impl Shared {
 
     async fn run_queue(self: Arc<Self>, id: InstanceId) {
         loop {
+            // Notifications are not state: subscribe before checking either barrier.
+            let changed = self.changed.listen();
             let slot = {
                 let mut state = self.state();
                 let Some(entry) = state.instances.get_mut(&id) else {
@@ -600,13 +671,14 @@ impl Shared {
                 .get(&id)
                 .is_none_or(|e| e.reservation.is_some());
             if reserved {
-                yield_once().await;
+                changed.await;
                 continue;
             }
             let Some(mut guard) = slot.try_lock() else {
-                yield_once().await;
+                changed.await;
                 continue;
             };
+            drop(changed);
             let request = self
                 .state()
                 .instances
@@ -642,7 +714,17 @@ impl Shared {
                 .await;
             request.completion.finish(result);
             drop(guard);
-            yield_once().await;
+            yield_now().await;
+        }
+    }
+
+    async fn wait_idle(&self, slots: &[Slot]) {
+        loop {
+            let changed = self.changed.listen();
+            if slots.iter().all(|slot| slot.is_idle()) {
+                return;
+            }
+            changed.await;
         }
     }
 
@@ -712,18 +794,4 @@ fn prune_cancelled(queue: &mut VecDeque<Request>) {
             true
         }
     });
-}
-
-async fn yield_once() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await
 }
