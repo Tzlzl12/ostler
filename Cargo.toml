@@ -18,12 +18,12 @@ futures-lite = { version = "2.6.1", default-features = false, features = ["std"]
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-toml = "0.9"
+toml = "1"
 wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "async", "component-model"] }
 
 [dev-dependencies]
-wit-component = "=0.262.0"
-wat = "=1.262.0"
+wit-component = "=0.263.0"
+wat = "=1.263.0"
 
 [profile.dev]
 debug = 1
