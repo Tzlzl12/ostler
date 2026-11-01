@@ -59,6 +59,15 @@ packages = [
 ]
 roots = ["welcome"]
 
+[limits]
+max_instances = 8
+queue_capacity = 4
+call_timeout_ms = 5000
+max_payload_bytes = 16384
+memory_bytes = 4194304
+max_history = 16
+
+
 [[instances]]
 name = "welcome"
 package = { id = "example.greeter", version = "1.0.0" }
@@ -91,7 +100,9 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 阅读 [`interaction.rs`](interaction.rs) 的链路：
 
 ```text
-RuntimeConfig::read
+宿主选择路径 → RuntimeConfig::read
+  → config.resolve_limits(&defaults, &allowed)（只核准资源，不读包、不启动）
+  → Kernel::new(limits)（机制和许可由程序决定，不隐式读配置）
   → Kernel::load_packages(config.packages)（只登记，不需要 roots）
   → config.assembly_request(&kernel)（只查询及转换，不读包文件）
   → Kernel::enable(request)（装配后复用既有批次启动）
@@ -100,6 +111,21 @@ RuntimeConfig::read
 ```
 
 示例业务调用为：宿主 greet → greeter resolve("uppercase") → uppercase convert → greeter 拼接问候。它不是宿主自己执行大小写转换。
+
+## 程序负责许可，文件表达请求
+
+`interaction.rs` 在代码里提供 `Limits::default()` 及 `LimitAllowance`。文件的六项均须逐项获准；默认许可是全部关闭，不因文件能解析就自动获得授权。程序里的期限许可用 Duration，文件期限用毫秒；其他未开放运行选项始终来自程序。
+
+- 缺省字段保留程序默认值，不重复填写库常量；明确填写即使等于默认值，也必须获准。
+- 许可只限定文件请求的最大值，不把程序默认值夹到这个上限；程序本身的 defaults 是可信选择。越界报错，不静默截断。
+- max_instances / queue_capacity / max_payload_bytes / memory_bytes 必须为正。max_history=0 不保留终止历史；call_timeout_ms=0 是立即到期，不是无限。
+- memory_bytes 是每个线性内存上限，不是整个插件/进程内存；deadline 是软期限，消息检查也沿用现有 lift 后边界。
+- 读取只解析与验证值；程序核准后才创建 Kernel。核准资源无需根或有效包，装配也不暗中更新既有 Kernel 的资源选项。配置路径只由宿主传给 read，不保存进 Kernel，不自动搜索或重载。
+
+例如配置写 `max_instances = 129` 时，本示例程序许可最多 128，会在创建 Kernel、登记包和检查启用根之前报错；不会把 129 改成 128。所有许可值均是此示例应用的选择，不是库对所有嵌入者强制的常量。
+
+完整字段与错误规则见 [主 README](../README.md#程序与文件的配置职责)。本轮不传插件业务参数、不更改 WIT。
+
 
 ## 授权、绑定与失败
 

@@ -484,3 +484,33 @@ fn greeter_unknown_method_is_guest_application_error() {
     stop(&mut kernel, ids[0]).unwrap();
     stop(&mut kernel, ids[1]).unwrap();
 }
+
+#[test]
+fn interaction_rejects_a_resource_request_above_the_host_allowance() {
+    let built = artifacts();
+    let runtime =
+        target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-limit-rejection");
+    let _ = fs::remove_dir_all(&runtime);
+    let cfg = runtime.join("cfg");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(cfg.join("over.toml"), "[limits]\nmax_instances = 129\n").unwrap();
+    let output = Command::new(&built.interaction)
+        .arg(cfg.join("over.toml"))
+        .args(["unused", "unused", "unused"])
+        .output()
+        .expect("run interaction over limit");
+    assert!(
+        !output.status.success(),
+        "over-allowance request must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("max_instances") && stderr.contains("129") && stderr.contains("128"),
+        "stderr should report the typed limit rejection, got {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "rejected request must not print a guest response: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

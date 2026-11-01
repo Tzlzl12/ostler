@@ -3,10 +3,11 @@
 use std::{
     io::{self, Write},
     path::PathBuf,
+    time::Duration,
 };
 
 use futures::executor::block_on;
-use kernel::{Kernel, Limits, RuntimeConfig};
+use kernel::{Kernel, LimitAllowance, Limits, RuntimeConfig};
 
 const USAGE: &str =
     "usage: interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]";
@@ -41,7 +42,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = RuntimeConfig::read(config_path)?;
-    let mut kernel = Kernel::new(Limits::default())?;
+    // The host defines defaults and explicitly permits file requests. These maxima
+    // bound only file overrides, not trusted defaults or total process resources.
+    let defaults = Limits::default();
+    let allowed = LimitAllowance {
+        max_instances: Some(128),
+        queue_capacity: Some(64),
+        call_timeout: Some(Duration::from_secs(10)),
+        max_payload_bytes: Some(128 * 1024),
+        memory_bytes: Some(16 * 1024 * 1024),
+        max_history: Some(256),
+    };
+    let limits = config.resolve_limits(&defaults, &allowed)?;
+    let mut kernel = Kernel::new(limits)?;
     let loaded = kernel.load_packages(&config.packages);
     if !loaded.is_success() {
         for failure in loaded.failures {

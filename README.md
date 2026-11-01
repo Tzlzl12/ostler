@@ -24,6 +24,7 @@ src/
   kernel.rs                       制品/实例状态、准入、FIFO 队列和宿主驱动
   kernel/management.rs            同一 Kernel 的目录登记查询与批次操作
   kernel/management/config.rs     可选 TOML 文档解析、路径及授权输入转换
+  kernel/management/config/limits.rs  文件资源请求、程序许可及无副作用核准
   kernel/management/package.rs    目录包限长读取与不可变描述
   kernel/lifecycle.rs             依赖计划、批次提交、失败收尾及停止
   runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
@@ -38,7 +39,7 @@ tests/                   子代理编写的集成测试与真实 guest 夹具
 
 核心先保持一个宿主 crate；SDK 单独成包是因为它面向独立 guest 编译。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
-Kernel 是唯一公共运行时所有者，不另套 Manager。目录登记来源作为可选元数据随制品一次插入；`packages()` / `package(id)` 查询同一份制品状态，不维护可能失效的第二张包目录。RuntimeConfig 只是输入文档，AssemblyRequest 是启用请求，EnabledPlugins 是结果回执，均不拥有运行时。
+Kernel 是唯一公共运行时所有者，不另套 Manager。目录登记来源作为可选元数据随制品一次插入；包查询派生自同一份制品状态。RuntimeConfig 是输入文档，LimitOverrides 是文件资源请求，LimitAllowance 是程序许可，Limits 是有效运行选项；这些值和 AssemblyRequest／EnabledPlugins 输入与回执均不另建运行时。
 
 ## 构建
 
@@ -130,6 +131,15 @@ let ids = activation.wait().await?;
 packages = ["./packages/greeter", "./packages/uppercase"]
 roots = ["welcome"]
 
+[limits]
+max_instances = 8
+queue_capacity = 4
+call_timeout_ms = 5000
+max_payload_bytes = 16384
+memory_bytes = 4194304
+max_history = 16
+
+
 [[instances]]
 name = "welcome"
 package = { id = "example.greeter", version = "1.0.0" }
@@ -142,10 +152,21 @@ package = { id = "example.uppercase", version = "1.0.0" }
 在应用自己的 async 流程中使用；只有一个 Kernel：
 
 ```rust
-use kernel::{Kernel, Limits, RuntimeConfig};
+use std::time::Duration;
+use kernel::{Kernel, LimitAllowance, Limits, RuntimeConfig};
 
 let config = RuntimeConfig::read("runtime.toml")?;
-let mut kernel = Kernel::new(Limits::default())?;
+let defaults = Limits::default();
+let allowed = LimitAllowance {
+    max_instances: Some(128),
+    queue_capacity: Some(64),
+    call_timeout: Some(Duration::from_secs(10)),
+    max_payload_bytes: Some(128 * 1024),
+    memory_bytes: Some(16 * 1024 * 1024),
+    max_history: Some(256),
+};
+let limits = config.resolve_limits(&defaults, &allowed)?;
+let mut kernel = Kernel::new(limits)?;
 let loaded = kernel.load_packages(&config.packages);
 if !loaded.is_success() {
     return Err(format!("package registration failures: {:?}", loaded.failures).into());
@@ -173,6 +194,35 @@ if !stopped.is_success() {
 - 提交后丢 future 不取消工作；可继续驱动并通过实例快照恢复管理。停止 future 丢弃时尚未提交的后续停止不会自动补发，可持回执重试。
 - 启用回执只记录本批新实例和实际复用信息。`stop_batch` 按本批逆初始化顺序逐项尝试并报告结果，不停止复用提供者或外部消费者，不隐式级联。回执 Drop 不停止。
 - 清单／配置文件各最多 64 KiB，组件按 Kernel 大小限制读取；只接受普通文件，符号链接遵循操作系统规则。宿主应提供可信、稳定的本地路径：没有两文件原子快照、签名验证、恶意文件替换防护或文件系统沙箱承诺。
+
+### 程序与文件的配置职责
+
+程序定义支持的机制、默认值、合法性/生效规则和最终控制权；文件只表达允许的选择与参数。不按“底层/高层”机械划分。以后新增普通选项也遵循这条规则，而不是只往 TOML 塞一个字段。
+
+- 宿主决定配置来源和读取时机。库提供显式 `RuntimeConfig::read(path)` / `parse(text)`；Kernel 不保存配置路径，`new` 不读文件、不登记或自动启用插件。执行器、宿主能力实现和日志接收方式仍由应用掌握。
+- `LimitOverrides` 只有六个可选请求；文件不能给自己授权。`LimitAllowance` 不反序列化，`Default` 全部为 None，表示不允许覆盖；程序用 Some(最大值) 逐项开放。
+- `resolve_limits(&defaults, &allowed)` 返回新的有效 Limits，三个输入均不变；先检查 defaults、请求值和许可，再交 Kernel 构造。它不检查包/启用根，不读盘、创建 Engine、预约或启动。
+- 省略或空 `[limits]` 保留程序 defaults 的完整值（包括 Duration 亚毫秒精度）；明确填写即需要许可，即便与默认值相同。超过许可报错，不静默截断。
+- **许可只约束文件请求，不是对程序 defaults 的第二个全局上限。** 程序可选择比文件许可更大的可信默认值，省略时仍保留它。它也不是宿主进程的硬资源保障。
+- parse/read 检查已知非法值和文档结构，但不批准权限。`assembly_request` / `enable` 不暗中应用 limits；读取另一个文件也不更新已有 Kernel。
+
+| 文件 `[limits]` 字段 | 作用范围／单位 | `Limits::default()` 示例值 | 显式 0 |
+| --- | --- | --- | --- |
+| max_instances | 单 Kernel 的活实例额度 | 64 | 非法 |
+| queue_capacity | 每实例等待 root 数，不含执行中 root | 32 | 非法 |
+| call_timeout_ms | 从 root 提交计时的软期限／毫秒 | 5000 | 立即过期，不是无限 |
+| max_payload_bytes | 请求与响应大小／字节 | 65536 | 非法 |
+| memory_bytes | 每个线性内存／字节，不是 Store 或进程总量 | 8388608 | 非法 |
+| max_history | 额外保留的终止诊断条数 | 128 | 不保留 |
+
+缺省实际使用传入的 defaults，不会在文件解析层重复填上表常量。程序侧期限许可使用 `Duration`；`LimitExceeded` 的时间数值以 ns 报告，以免丢失许可中的亚毫秒精度。
+
+文件未知字段、负数、错误类型和超目标整数范围返回 ConfigSyntax；四项非法零返回 InvalidLimit；未许可返回 LimitNotAllowed；超许可返回 LimitExceeded（字段、请求、最大值及单位）。非法程序 defaults 返回 Kernel(InvalidLimits)。当前 toml 依赖可无损接受超过 i64 但仍适合目标 usize/u64 的正整数，不附加另一个隐含 i64 限额。任意 u64 毫秒都可表示为 Duration，实际 root 仍由 submit 检查 Instant 截止时间的可表示范围。
+
+其余八项（制品/组件/方法/句柄额度、fuel/让出间隔、嵌套/委托预算）继续由代码中的 Limits 决定，不能写入 `[limits]`。资源机制本身并未增强：消息检查仍有 lift 后检查边界，memory_bytes 不覆盖编译/宿主分配，deadline 不是硬抢占。
+
+程序化宿主可一直使用 `Kernel::new(Limits)`，不需要配置文档、许可对象或文件路径。手工构造 RuntimeConfig 时，新增 limits 字段可通过 `..RuntimeConfig::default()` 保持省略语义。
+
 
 ### 异步基础设施
 
@@ -264,3 +314,5 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 - `records/pi/reports/2026-10-31-plugin-management-report.md`
 - `records/pi/discussions/2026-11-01-kernel-boundaries.md`
 - `records/pi/reports/2026-11-01-kernel-boundaries-report.md`
+- `records/pi/discussions/2026-11-01-configuration-boundaries.md`
+- `records/pi/reports/2026-11-01-configuration-boundaries-report.md`

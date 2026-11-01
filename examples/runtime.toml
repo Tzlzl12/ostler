@@ -9,6 +9,17 @@ packages = [
 # A registration-only document may omit roots; loading paths never starts guests.
 roots = ["welcome"]
 
+# Optional requests, not permission grants. interaction.rs authorizes each override.
+# Omit a key to keep the host default. Counts are per Kernel unless stated otherwise.
+[limits]
+max_instances = 8
+queue_capacity = 4       # waiting roots per instance
+call_timeout_ms = 5000  # soft root deadline; zero is immediately expired
+max_payload_bytes = 16384
+memory_bytes = 4194304  # per linear memory, NOT total Store/process memory
+max_history = 16       # zero disables retention of ended diagnostics
+
+
 # Candidates may be enabled if selected by a root or dependency. They are not all
 # started unconditionally. Package identity and instance name are separate concepts.
 [[instances]]

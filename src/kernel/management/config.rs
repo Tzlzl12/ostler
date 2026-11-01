@@ -1,4 +1,4 @@
-//! Optional TOML input adaptation; execution consumes AssemblyRequest, not this document.
+//! Optional host input: resolve permitted resource requests before creating a Kernel.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{ManagementError, PackageId, package};
 use crate::{
-    AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, Phase,
+    AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, Limits, Phase,
     manifest::validate_name,
 };
+
+mod limits;
+
+pub use limits::{LimitAllowance, LimitOverrides};
 
 /// A new-instance candidate authorized by the host, not an instruction to start it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -24,17 +28,21 @@ pub struct RuntimeInstance {
     pub bindings: BTreeMap<String, String>,
 }
 
-/// An optional host input document, not the Kernel's runtime configuration.
+/// An optional host input document, not a runtime owner or authority to grant permissions.
 ///
 /// Parsing in memory leaves paths as supplied. `read` resolves relative package
 /// paths against the supplied configuration file's directory, not the current
 /// directory at a later registration call. This is host authority, not guest data.
 /// Roots may be absent for a registration-only document. Converting to an
 /// activation request requires them. Neither parsing nor conversion registers,
-/// drives or starts anything; applications may instead build AssemblyRequest directly.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// drives or starts anything. Resolve file limits with host permission before
+/// creating a Kernel. Assembly conversion never applies limits to an existing Kernel.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
+    /// Requests only: explicitly resolve with host permission before constructing a Kernel.
+    #[serde(default)]
+    pub limits: LimitOverrides,
     #[serde(default)]
     pub packages: Vec<PathBuf>,
     #[serde(default)]
@@ -55,6 +63,7 @@ impl RuntimeConfig {
         let config: Self =
             toml::from_str(text).map_err(|error| ManagementError::ConfigSyntax(Box::new(error)))?;
         config.validate()?;
+        config.limits.validate()?;
         Ok(config)
     }
 
@@ -82,11 +91,25 @@ impl RuntimeConfig {
         Ok(config)
     }
 
+    /// Resolve only resource requests; this performs no IO, assembly, or runtime creation.
+    ///
+    /// Missing requests preserve `defaults`. Each explicit request requires host
+    /// permission, even if equal to the default. Permission limits file values, not
+    /// trusted defaults. Inputs are unchanged; no value is silently clamped.
+    /// Assembly fields need not be resolvable and are not inspected here.
+    pub fn resolve_limits(
+        &self, defaults: &Limits, allowed: &LimitAllowance,
+    ) -> Result<Limits, ManagementError> {
+        self.limits.resolve(defaults, allowed)
+    }
+
     /// Translate this document's activation intent into the existing typed request.
     ///
     /// Reads registered package descriptions and instance snapshots only. The
     /// `packages` paths are not read or loaded here. Selection and activation
     /// revalidate the returned request; it is not a reservation.
+    /// This does not resolve or apply file limits. If those requests are intended
+    /// to take effect, use `resolve_limits` before constructing the Kernel.
     pub fn assembly_request(&self, kernel: &Kernel) -> Result<AssemblyRequest, ManagementError> {
         self.validate()?;
         if self.roots.is_empty() {

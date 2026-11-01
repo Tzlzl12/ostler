@@ -117,6 +117,18 @@ impl Plugin for Fixture {
         if method == "echo" {
             return Ok(payload.to_vec());
         }
+        if method == "memory-size" {
+            return Ok((wasm_memory_pages()? as u32).to_le_bytes().to_vec());
+        }
+        if method == "memory-grow" {
+            let pages = u32::from_le_bytes(
+                payload
+                    .try_into()
+                    .map_err(|_| CallError::Application(b"memory-grow pages".into()))?,
+            );
+            let previous = wasm_memory_grow(pages as usize)?;
+            return Ok((previous as u32).to_le_bytes().to_vec());
+        }
         let _ = capability;
         Err(CallError::NotBound(method.to_owned()))
     }
@@ -140,6 +152,34 @@ impl Plugin for Fixture {
         }
         #[cfg(not(feature = "stop-error"))]
         Ok(())
+    }
+}
+
+fn wasm_memory_pages() -> Result<usize, CallError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(core::arch::wasm32::memory_size::<0>())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(CallError::Application(b"wasm32 memory".into()))
+    }
+}
+
+fn wasm_memory_grow(pages: usize) -> Result<usize, CallError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let previous = core::arch::wasm32::memory_grow::<0>(pages);
+        if previous == usize::MAX {
+            Err(CallError::Application(b"memory.grow failed".into()))
+        } else {
+            Ok(previous)
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = pages;
+        Err(CallError::Application(b"wasm32 memory".into()))
     }
 }
 

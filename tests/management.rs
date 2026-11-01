@@ -81,6 +81,7 @@ fn config(
     packages: &[PathBuf], roots: &[&str], instances: Vec<RuntimeInstance>, allow_existing: &[&str],
 ) -> RuntimeConfig {
     RuntimeConfig {
+        limits: Default::default(),
         packages: packages.to_vec(),
         roots: roots.iter().map(|root| (*root).to_owned()).collect(),
         instances,

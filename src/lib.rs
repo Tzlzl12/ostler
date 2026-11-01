@@ -20,8 +20,9 @@ pub use assembly::{AssemblyError, AssemblyPlan, AssemblyRequest, ProviderCandida
 pub use error::{Error, FaultKind, Result};
 pub use kernel::{
     ArtifactId, CapabilityHandle, EnabledPlugins, InstanceId, InstanceSnapshot, InstanceStopResult,
-    Kernel, Limits, ManagementError, PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport,
-    Phase, RuntimeConfig, RuntimeInstance, StopReport, Termination,
+    Kernel, LimitAllowance, LimitOverrides, Limits, ManagementError, PackageId, PackageInfo,
+    PackageLoadFailure, PackageLoadReport, Phase, RuntimeConfig, RuntimeInstance, StopReport,
+    Termination,
 };
 pub use manifest::{BindingTarget, CapabilityDecl, Dependency, InstanceSpec, Manifest};
 pub use operation::{CancelResult, Operation};

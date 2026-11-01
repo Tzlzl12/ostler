@@ -31,8 +31,8 @@ mod lifecycle;
 mod management;
 
 pub use management::{
-    EnabledPlugins, InstanceStopResult, ManagementError, PackageId, PackageInfo,
-    PackageLoadFailure, PackageLoadReport, RuntimeConfig, RuntimeInstance, StopReport,
+    EnabledPlugins, InstanceStopResult, LimitAllowance, LimitOverrides, ManagementError, PackageId,
+    PackageInfo, PackageLoadFailure, PackageLoadReport, RuntimeConfig, RuntimeInstance, StopReport,
 };
 
 #[cfg(test)]
@@ -89,7 +89,7 @@ pub struct InstanceSnapshot {
 }
 
 /// Per-kernel limits. Store resource handles are bounded independently per instance.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub max_artifacts: usize,
     pub max_instances: usize,
@@ -130,6 +130,35 @@ impl Default for Limits {
             queue_capacity: 32,
             call_timeout: Duration::from_secs(5),
         }
+    }
+}
+
+impl Limits {
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (field, value) in [
+            ("max_artifacts", self.max_artifacts),
+            ("max_instances", self.max_instances),
+            ("queue_capacity", self.queue_capacity),
+            ("max_resource_handles", self.max_resource_handles),
+            ("memory_bytes", self.memory_bytes),
+            ("max_component_bytes", self.max_component_bytes),
+            ("max_payload_bytes", self.max_payload_bytes),
+            ("max_method_bytes", self.max_method_bytes),
+            ("max_nesting", self.max_nesting),
+        ] {
+            if value == 0 {
+                return Err(Error::InvalidLimits(format!("{field} must be positive")));
+            }
+        }
+        if self.fuel == 0 {
+            return Err(Error::InvalidLimits("fuel must be positive".into()));
+        }
+        if self.fuel_yield_interval == 0 || self.fuel_yield_interval > self.fuel {
+            return Err(Error::InvalidLimits(
+                "fuel_yield_interval must be within 1..=fuel".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -313,23 +342,7 @@ struct Request {
 
 impl Kernel {
     pub fn new(limits: Limits) -> Result<Self> {
-        if limits.max_artifacts == 0
-            || limits.max_instances == 0
-            || limits.queue_capacity == 0
-            || limits.max_resource_handles == 0
-            || limits.memory_bytes == 0
-            || limits.max_component_bytes == 0
-            || limits.max_payload_bytes == 0
-            || limits.max_method_bytes == 0
-            || limits.max_nesting == 0
-            || limits.fuel == 0
-            || limits.fuel_yield_interval == 0
-            || limits.fuel_yield_interval > limits.fuel
-        {
-            return Err(Error::InvalidLimits(
-                "all execution limits must be positive; yield interval must not exceed fuel".into(),
-            ));
-        }
+        limits.validate()?;
         let mut config = Config::new();
         config.wasm_component_model(true).consume_fuel(true);
         let engine = Engine::new(&config).map_err(|e| Error::Runtime(e.to_string()))?;

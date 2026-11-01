@@ -10,7 +10,7 @@ use crate::{AssemblyError, AssemblyRequest, Error, InstanceId, Kernel, Manifest}
 mod config;
 mod package;
 
-pub use config::{RuntimeConfig, RuntimeInstance};
+pub use config::{LimitAllowance, LimitOverrides, RuntimeConfig, RuntimeInstance};
 pub use package::{PackageId, PackageInfo};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +40,18 @@ pub enum ManagementError {
     ConfigSyntax(#[source] Box<toml::de::Error>),
     #[error("invalid runtime configuration: {0}")]
     InvalidConfig(String),
+    #[error("configuration limit {field} must be positive")]
+    InvalidLimit { field: &'static str },
+    #[error("host does not permit a file override for {field}")]
+    LimitNotAllowed { field: &'static str },
+    /// Values use `unit`; time is reported in nanoseconds to preserve host precision.
+    #[error("configuration limit {field} requests {requested} {unit}, maximum is {maximum} {unit}")]
+    LimitExceeded {
+        field: &'static str,
+        requested: u128,
+        maximum: u128,
+        unit: &'static str,
+    },
     #[error("package already registered: {0:?}")]
     DuplicatePackage(PackageId),
     #[error("package not registered for {instance}: {package:?}")]
