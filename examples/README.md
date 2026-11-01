@@ -46,11 +46,11 @@ cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-
 cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-packages/welcome/plugin.wasm
 ```
 
-`componentize` 自动创建输出目录，并覆盖同名输出；`cp` 也是这里显式的**本地打包步骤**。管理器运行时只读取已存在的目录，不复制、删除或修改包。编码入口仅用于可信的本地构建产物，没有分发签名或编译硬配额承诺。
+`componentize` 自动创建输出目录，并覆盖同名输出；`cp` 也是这里显式的**本地打包步骤**。Kernel 的目录登记入口只读取已存在的目录，不复制、删除或修改包。编码入口仅用于可信的本地构建产物，没有分发签名或编译硬配额承诺。
 
 ### 4. 配置并运行多插件宿主
 
-[`runtime.toml`](runtime.toml) 是可信宿主策略，不是插件自行提供的授权：
+[`runtime.toml`](runtime.toml) 是可选的可信宿主输入适配，不是插件自行提供的授权，也不是内核运行操作必须接受的配置。程序化宿主可直接构造 `AssemblyRequest`，不使用这个文件格式：
 
 ```toml
 packages = [
@@ -92,10 +92,11 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 
 ```text
 RuntimeConfig::read
-  → PluginManager::load_packages（只登记，不执行 guest）
-  → enable（根据 roots 和授权候选装配，复用 Kernel 批次启动）
-  → submit（宿主参数指定的实例、能力、方法、载荷）
-  → stop（只清理本批新实例，逆依赖顺序逐项报告）
+  → Kernel::load_packages(config.packages)（只登记，不需要 roots）
+  → config.assembly_request(&kernel)（只查询及转换，不读包文件）
+  → Kernel::enable(request)（装配后复用既有批次启动）
+  → Kernel::submit / drive（直接使用同一个 Kernel，无穿透访问）
+  → Kernel::stop_batch（只清理本批新实例，逆依赖顺序逐项报告）
 ```
 
 示例业务调用为：宿主 greet → greeter resolve("uppercase") → uppercase convert → greeter 拼接问候。它不是宿主自己执行大小写转换。
@@ -107,10 +108,33 @@ RuntimeConfig::read
 - 必需依赖只有一个合格候选才自动绑定；没有候选报缺失，多个候选报歧义，不按目录顺序猜测。
 - 在消费者的 `[[instances]]` 表中加入 `bindings = { uppercase = "formatter" }` 可明确选择。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
 - 长期宿主可用 `allow_existing = ["keeper"]` 授权复用当前 Running 的实例名。复用实例不属于本批 stop 的对象。此示例是一次性进程，进程间没有可复用的内存实例或安装数据库。
-- 包身份重复登记拒绝、不同版本可并存。登记后磁盘改动不会更新已有制品；没有刷新或热替换 API。
-- 批量登记逐项报告成功和失败，**不是原子事务**。示例检查报告，只要有失败就不启用；已成功的内存登记仍存在到管理器被释放。
-- 启用失败使用既有回滚，仅清理新批。成功后无论调用失败还是本地准入失败，都尝试 stop；停止收集每项结果，不级联关闭外部消费者。持有失败的启用记录可以重试停止。
-- 管理器没有隐式 Drop 清理。`enable`／`stop` future 只在应用轮询时推进内核；丢弃已提交工作的 future 不取消工作。需要细粒度取消时用 `plan` 加低层 Kernel/Operation。
+- 目录登记拒绝同身份重复、允许不同版本并存。裸字节 `install` 保留同身份可重复安装的行为，不占目录身份；包查询只列目录登记。登记后磁盘改动不会更新已有制品，没有刷新或热替换 API。
+- 批量登记只接收路径列表，不需要构造配置或启用根，逐项报告成功和失败，**不是原子事务**。示例检查报告，只要有失败就不启用；已成功的制品保留到 Kernel 被释放。
+- 文档允许 roots 缺少/为空，只登记来源时合法；请求转换时才拒绝空 roots。解析器仍检查整个输入文档的语法、未知字段和形状，不把这些文件约束加到内核运行 API 上。
+- 启用失败使用既有回滚，仅清理新批。成功后无论调用失败还是本地准入失败，都尝试 `stop_batch`；停止收集每项结果，不级联关闭外部消费者。持有失败的启用回执可以重试停止。
+- Kernel 和启用回执没有隐式 guest stop。`enable`／`stop_batch` future 只在应用轮询时推进内核；丢弃已提交工作的 future 不取消工作。需要细粒度取消时用 `assemble` 加低层 `activate` / Operation。
+
+## 不读配置文件也可以使用
+
+只有一个运行对象，不需要先建 Kernel 再套管理器。下面是单包调用片段，`package_path` 和 `instance_name` 由应用提供：
+
+```rust
+use kernel::{AssemblyRequest, InstanceSpec, Kernel, Limits};
+
+let mut kernel = Kernel::new(Limits::default())?;
+let registered = kernel.register(package_path)?; // 只登记时到这里即可
+let request = AssemblyRequest::new([instance_name])
+    .allow_start(InstanceSpec::new(instance_name, registered.artifact()));
+let enabled = kernel.enable(request).await?;
+// kernel.capability / submit / drive ...
+let stopped = kernel.stop_batch(&enabled).await;
+if !stopped.is_success() {
+    return Err(format!("partial stop failures: {:?}", stopped.results).into());
+}
+```
+
+实例、编译制品和来源元数据都由该 Kernel 管理；AssemblyRequest 是输入，EnabledPlugins 是回执，不是新的运行时包装。
+
 
 ## 插件作者入口与业务约定
 

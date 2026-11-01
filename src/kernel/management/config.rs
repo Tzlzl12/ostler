@@ -1,4 +1,4 @@
-//! Host policy documents. Plugin manifests cannot grant this authority.
+//! Optional TOML input adaptation; execution consumes AssemblyRequest, not this document.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,7 +8,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{ManagementError, PackageId, package};
-use crate::manifest::validate_name;
+use crate::{
+    AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, Phase,
+    manifest::validate_name,
+};
 
 /// A new-instance candidate authorized by the host, not an instruction to start it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -21,16 +24,20 @@ pub struct RuntimeInstance {
     pub bindings: BTreeMap<String, String>,
 }
 
-/// One enable request and its explicit package sources. No directory scanning.
+/// An optional host input document, not the Kernel's runtime configuration.
 ///
 /// Parsing in memory leaves paths as supplied. `read` resolves relative package
 /// paths against the supplied configuration file's directory, not the current
 /// directory at a later registration call. This is host authority, not guest data.
+/// Roots may be absent for a registration-only document. Converting to an
+/// activation request requires them. Neither parsing nor conversion registers,
+/// drives or starts anything; applications may instead build AssemblyRequest directly.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     #[serde(default)]
     pub packages: Vec<PathBuf>,
+    #[serde(default)]
     pub roots: Vec<String>,
     #[serde(default)]
     pub instances: Vec<RuntimeInstance>,
@@ -75,15 +82,68 @@ impl RuntimeConfig {
         Ok(config)
     }
 
-    pub(super) fn validate(&self) -> Result<(), ManagementError> {
+    /// Translate this document's activation intent into the existing typed request.
+    ///
+    /// Reads registered package descriptions and instance snapshots only. The
+    /// `packages` paths are not read or loaded here. Selection and activation
+    /// revalidate the returned request; it is not a reservation.
+    pub fn assembly_request(&self, kernel: &Kernel) -> Result<AssemblyRequest, ManagementError> {
+        self.validate()?;
+        if self.roots.is_empty() {
+            return Err(AssemblyError::EmptyRoots.into());
+        }
+        let snapshots = kernel.instances();
+        let mut existing = BTreeMap::new();
+        let mut request = AssemblyRequest::new(self.roots.clone());
+        for name in &self.allow_existing {
+            let running = snapshots
+                .iter()
+                .find(|entry| entry.name == *name && entry.phase == Phase::Running);
+            let entry = running.ok_or_else(|| {
+                if snapshots.iter().any(|entry| entry.name == *name) {
+                    ManagementError::ExistingNotRunning(name.clone())
+                } else {
+                    ManagementError::UnknownExisting(name.clone())
+                }
+            })?;
+            existing.insert(name, entry.id);
+            request = request.allow_existing(entry.id);
+        }
+        for instance in &self.instances {
+            let registered = kernel.package(&instance.package).ok_or_else(|| {
+                ManagementError::UnknownPackage {
+                    instance: instance.name.clone(),
+                    package: instance.package.clone(),
+                }
+            })?;
+            let mut spec = InstanceSpec::new(&instance.name, registered.artifact());
+            for (alias, target) in &instance.bindings {
+                let binding = if self
+                    .instances
+                    .iter()
+                    .any(|candidate| candidate.name == *target)
+                {
+                    BindingTarget::Batch(target.clone())
+                } else if let Some(id) = existing.get(target) {
+                    BindingTarget::Existing(*id)
+                } else {
+                    return Err(ManagementError::TargetNotAllowed {
+                        instance: instance.name.clone(),
+                        alias: alias.clone(),
+                        target: target.clone(),
+                    });
+                };
+                spec = spec.bind(alias, binding);
+            }
+            request = request.allow_start(spec);
+        }
+        Ok(request)
+    }
+
+    fn validate(&self) -> Result<(), ManagementError> {
         let check_name = |name: &str| {
             validate_name(name).map_err(|error| ManagementError::InvalidConfig(error.to_string()))
         };
-        if self.roots.is_empty() {
-            return Err(ManagementError::InvalidConfig(
-                "roots must not be empty".into(),
-            ));
-        }
         let mut roots = BTreeSet::new();
         for root in &self.roots {
             check_name(root)?;

@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::{Kernel, Limits, PluginManager, RuntimeConfig};
+use kernel::{Kernel, Limits, RuntimeConfig};
 
 const USAGE: &str =
     "usage: interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]";
@@ -41,8 +41,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = RuntimeConfig::read(config_path)?;
-    let mut manager = PluginManager::new(Kernel::new(Limits::default())?);
-    let loaded = manager.load_packages(&config)?;
+    let mut kernel = Kernel::new(Limits::default())?;
+    let loaded = kernel.load_packages(&config.packages);
     if !loaded.is_success() {
         for failure in loaded.failures {
             eprintln!(
@@ -56,20 +56,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     block_on(async {
-        let enabled = manager.enable(&config).await?;
+        let request = config.assembly_request(&kernel)?;
+        let enabled = kernel.enable(request).await?;
         // Save call errors until after all of this batch's cleanups were attempted.
         let response: Result<Vec<u8>, Box<dyn std::error::Error>> = async {
             let id = enabled
                 .instance(&instance)
                 .ok_or("call instance was not started by this request")?;
-            let kernel = manager.kernel_mut();
             let handle = kernel.capability(id, &capability)?;
             let operation = kernel.submit(&handle, &method, payload.into_bytes())?;
             kernel.drive().await;
             Ok(operation.wait().await?)
         }
         .await;
-        let stopped = manager.stop(&enabled).await;
+        let stopped = kernel.stop_batch(&enabled).await;
         for entry in &stopped.results {
             if let Err(error) = &entry.result {
                 eprintln!(

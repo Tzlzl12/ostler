@@ -1,14 +1,11 @@
-//! Static directory packages and host-configured orchestration over one kernel.
+//! Package registration and batch operations on the existing runtime owner.
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
-use crate::{
-    AssemblyError, AssemblyPlan, AssemblyRequest, BindingTarget, Error, InstanceId, InstanceSpec,
-    Kernel, Manifest, Phase,
-};
+use crate::{AssemblyError, AssemblyRequest, Error, InstanceId, Kernel, Manifest};
 
 mod config;
 mod package;
@@ -130,49 +127,52 @@ impl StopReport {
     }
 }
 
-/// An optional embedding layer. The Kernel remains the only runtime-state owner.
-///
-/// Register/config IO and component compilation are synchronous. This layer does
-/// not copy packages, persist an installation database, discover adjacent paths,
-/// run a background executor, or grant guest permissions. It has no Drop cleanup.
-#[derive(Debug)]
-pub struct PluginManager {
-    kernel: Kernel,
-    packages: BTreeMap<PackageId, PackageInfo>,
-}
-
-impl PluginManager {
-    pub fn new(kernel: Kernel) -> Self {
-        Self {
-            kernel,
-            packages: BTreeMap::new(),
-        }
-    }
-
-    pub fn kernel(&self) -> &Kernel {
-        &self.kernel
-    }
-
-    /// Low-level admission and host-driven poll/drive remain available. Mutations
-    /// are rechecked by planning/activation. Replacing this Kernel invalidates the
-    /// catalog's ArtifactIds; use `into_kernel` to intentionally leave this layer.
-    pub fn kernel_mut(&mut self) -> &mut Kernel {
-        &mut self.kernel
-    }
-
-    pub fn into_kernel(self) -> Kernel {
-        self.kernel
-    }
-
-    /// Registered descriptions, not active-instance or readiness information.
+impl Kernel {
+    /// Directory registrations, sorted by package identity, not running instances.
+    /// Raw byte installations do not appear in this view.
     pub fn packages(&self) -> Vec<PackageInfo> {
-        self.packages.values().cloned().collect()
+        let mut packages: Vec<_> = self
+            .shared
+            .state()
+            .artifacts
+            .iter()
+            .filter_map(|(id, artifact)| {
+                Some(PackageInfo {
+                    directory: artifact.directory.clone()?,
+                    manifest: artifact.manifest.clone(),
+                    artifact: *id,
+                })
+            })
+            .collect();
+        packages.sort_by_cached_key(PackageInfo::identity);
+        packages
+    }
+
+    /// Look up an exact directory-package identity without IO or guest execution.
+    pub fn package(&self, identity: &PackageId) -> Option<PackageInfo> {
+        self.shared
+            .state()
+            .artifacts
+            .iter()
+            .find_map(|(id, artifact)| {
+                if artifact.manifest.id != identity.id
+                    || artifact.manifest.version != identity.version
+                {
+                    return None;
+                }
+                Some(PackageInfo {
+                    directory: artifact.directory.clone()?,
+                    manifest: artifact.manifest.clone(),
+                    artifact: *id,
+                })
+            })
     }
 
     /// Read `plugin.toml` and `plugin.wasm`, validate/compile, then register.
     ///
-    /// Does not instantiate or call guest code. Names/versions come only from
-    /// the manifest; different versions coexist, identical identities are refused.
+    /// This is synchronous IO/compilation and does not instantiate guest code.
+    /// Identical directory-package identities are refused before reading/compiling
+    /// the component. Raw `install` artifacts do not occupy these identities.
     /// Files are snapshots, with no atomicity across the two filesystem reads.
     pub fn register(
         &mut self, directory: impl AsRef<Path>,
@@ -183,113 +183,62 @@ impl PluginManager {
             id: manifest.id.clone(),
             version: manifest.version.clone(),
         };
-        if self.packages.contains_key(&identity) {
+        if self.package(&identity).is_some() {
             return Err(ManagementError::DuplicatePackage(identity));
         }
         let bytes = package::read_bytes(
             &directory.join("plugin.wasm"),
-            self.kernel.component_size_limit(),
+            self.shared.limits.max_component_bytes,
         )?;
-        let artifact = self.kernel.install(manifest.clone(), &bytes)?;
-        let info = PackageInfo {
+        let artifact =
+            self.install_with_directory(manifest.clone(), &bytes, Some(directory.to_owned()))?;
+        Ok(PackageInfo {
             directory: directory.to_owned(),
             manifest,
             artifact,
-        };
-        self.packages.insert(identity, info.clone());
-        Ok(info)
+        })
     }
 
-    /// Validate the policy shape first, then attempt every listed path independently.
-    /// No successes are rolled back on failure, and no files are written.
+    /// Attempt every directory independently, retaining successes and failures.
+    ///
+    /// This operation has no activation preconditions and never starts instances.
+    /// It performs synchronous IO/compilation, not an atomic transaction; no files
+    /// are written. Inspect the report before deciding whether to enable anything.
     pub fn load_packages(
-        &mut self, config: &RuntimeConfig,
-    ) -> Result<PackageLoadReport, ManagementError> {
-        config.validate()?;
+        &mut self, directories: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> PackageLoadReport {
         let mut report = PackageLoadReport {
             registered: Vec::new(),
             failures: Vec::new(),
         };
-        for directory in &config.packages {
+        for directory in directories {
+            let directory = directory.as_ref();
             match self.register(directory) {
                 Ok(info) => report.registered.push(info),
                 Err(error) => report.failures.push(PackageLoadFailure {
-                    directory: directory.clone(),
+                    directory: directory.to_owned(),
                     error,
                 }),
             }
         }
-        Ok(report)
+        report
     }
 
-    /// Pure host-policy translation and existing assembler validation. Registered
-    /// but unlisted packages never become candidates. No ID allocation or guest IO.
-    /// The result is a snapshot, not an instance or provider reservation.
-    pub fn plan(&self, config: &RuntimeConfig) -> Result<AssemblyPlan, ManagementError> {
-        config.validate()?;
-        let snapshots = self.kernel.instances();
-        let mut existing = BTreeMap::new();
-        let mut request = AssemblyRequest::new(config.roots.clone());
-        for name in &config.allow_existing {
-            let running = snapshots
-                .iter()
-                .find(|entry| entry.name == *name && entry.phase == Phase::Running);
-            let entry = running.ok_or_else(|| {
-                if snapshots.iter().any(|entry| entry.name == *name) {
-                    ManagementError::ExistingNotRunning(name.clone())
-                } else {
-                    ManagementError::UnknownExisting(name.clone())
-                }
-            })?;
-            existing.insert(name, entry.id);
-            request = request.allow_existing(entry.id);
-        }
-        for instance in &config.instances {
-            let registered = self.packages.get(&instance.package).ok_or_else(|| {
-                ManagementError::UnknownPackage {
-                    instance: instance.name.clone(),
-                    package: instance.package.clone(),
-                }
-            })?;
-            let mut spec = InstanceSpec::new(&instance.name, registered.artifact);
-            for (alias, target) in &instance.bindings {
-                let binding = if config
-                    .instances
-                    .iter()
-                    .any(|candidate| candidate.name == *target)
-                {
-                    BindingTarget::Batch(target.clone())
-                } else if let Some(id) = existing.get(target) {
-                    BindingTarget::Existing(*id)
-                } else {
-                    return Err(ManagementError::TargetNotAllowed {
-                        instance: instance.name.clone(),
-                        alias: alias.clone(),
-                        target: target.clone(),
-                    });
-                };
-                spec = spec.bind(alias, binding);
-            }
-            request = request.allow_start(spec);
-        }
-        Ok(self.kernel.assemble(request)?)
-    }
-
-    /// Plan and activate, driving the underlying Kernel on this future's polls.
-    /// This also progresses other queued kernel work. No package IO happens here.
+    /// Assemble and activate an authorized request, driving on this future's polls.
+    /// This also progresses other queued work; it performs no package/config IO.
     ///
     /// Dropping this future after submission does not cancel activation. Continue
-    /// driving the Kernel and recover instance IDs through its snapshots; use
-    /// `plan` + low-level `activate` for an explicit Operation/cancellation handle.
+    /// driving this Kernel and recover IDs through snapshots; use `assemble` plus
+    /// low-level `activate` for an explicit Operation/cancellation handle.
     pub async fn enable(
-        &mut self, config: &RuntimeConfig,
+        &mut self, request: AssemblyRequest,
     ) -> Result<EnabledPlugins, ManagementError> {
-        let plan = self.plan(config)?;
+        let plan = self.assemble(request)?;
         let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
         let order = plan.initialization_order().to_vec();
         let reused = plan.reused().to_vec();
-        let operation = self.kernel.activate(plan.into_specs())?;
-        self.kernel.drive().await;
+        let operation = self.activate(plan.into_specs())?;
+        self.drive().await;
         let ids = operation.wait().await?;
         let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
         let stop_order = order
@@ -313,12 +262,12 @@ impl PluginManager {
     /// record yields UnknownInstance rather than a fabricated clean termination.
     /// Dropping this future leaves a submitted stop owned by the Kernel and does
     /// not submit the remaining stops; the receipt remains usable for retry.
-    pub async fn stop(&mut self, enabled: &EnabledPlugins) -> StopReport {
+    pub async fn stop_batch(&mut self, enabled: &EnabledPlugins) -> StopReport {
         let mut results = Vec::new();
         for (name, instance) in &enabled.stop_order {
-            let result = match self.kernel.stop(*instance) {
+            let result = match self.stop(*instance) {
                 Ok(operation) => {
-                    self.kernel.drive().await;
+                    self.drive().await;
                     operation.wait().await
                 }
                 Err(error) => Err(error),

@@ -11,7 +11,7 @@
 - 每实例一个 Store；WIT capability resource 只代理当前实例已绑定的依赖。
 - 不提供 WASI、文件、网络、进程或任意宿主回调。
 - 不实现插件市场、签名归档、事件、hook、通用后台任务、在线撤权、状态迁移或无停顿升级。
-- 低层安装入口接收清单和 **Wasm component 字节**；可选管理层读取固定目录包，不接受不可信的原生编译缓存。
+- 同一个 Kernel 接收清单和 **Wasm component 字节**，也提供可选目录包登记入口；不接受不可信的原生编译缓存。
 - 这是内存内原型，不是完整的不可信插件分发或操作系统资源隔离方案。
 
 ## 代码归属
@@ -21,11 +21,11 @@ src/
   lib.rs                 公共入口和概念说明
   manifest.rs            业务声明、配置及精确契约
   assembly.rs            授权候选选择、依赖展开及无副作用装配计划
-  management.rs          已登记包目录、配置装配与批次启停便捷层
-  management/config.rs   宿主运行时配置解析、授权输入及路径解析
-  management/package.rs  目录包限长读取与不可变登记信息
-  kernel.rs              实例状态、准入、FIFO 队列、宿主驱动
-  kernel/lifecycle.rs    依赖计划、批次提交、失败收尾及停止
+  kernel.rs                       制品/实例状态、准入、FIFO 队列和宿主驱动
+  kernel/management.rs            同一 Kernel 的目录登记查询与批次操作
+  kernel/management/config.rs     可选 TOML 文档解析、路径及授权输入转换
+  kernel/management/package.rs    目录包限长读取与不可变描述
+  kernel/lifecycle.rs             依赖计划、批次提交、失败收尾及停止
   runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
   operation.rs           操作观察者、结果及排队取消
   error.rs               调用方可区分的错误
@@ -37,6 +37,8 @@ tests/                   子代理编写的集成测试与真实 guest 夹具
 ```
 
 核心先保持一个宿主 crate；SDK 单独成包是因为它面向独立 guest 编译。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
+
+Kernel 是唯一公共运行时所有者，不另套 Manager。目录登记来源作为可选元数据随制品一次插入；`packages()` / `package(id)` 查询同一份制品状态，不维护可能失效的第二张包目录。RuntimeConfig 只是输入文档，AssemblyRequest 是启用请求，EnabledPlugins 是结果回执，均不拥有运行时。
 
 ## 构建
 
@@ -116,7 +118,7 @@ let ids = activation.wait().await?;
 - 计划已确定的绑定不会因后来安装插件而重选；执行前仍校验实时状态，提供者已停止、名字占用或额度不足会失败。它不是一次保证成功的资源预约。
 - `artifact_manifest(id)`、`instance_manifest(id)` 返回权威清单的拥有副本；修改副本不修改内核。Ended 实例清单仅在其历史尚保留时可查，查到不表示可用。
 
-内核不负责自动下载、扫描目录或实时改绑；可选管理层读取显式配置列出的目录包，其他通用配置选项不在本轮范围。
+内核不负责自动下载、扫描目录或实时改绑。目录登记、装配和启动可分别使用；宿主可以从自己的 UI、数据库或配置系统构造 `AssemblyRequest`，不必采用下面的 TOML 适配。
 
 ### 目录包与运行时配置
 
@@ -137,36 +139,40 @@ name = "formatter"
 package = { id = "example.uppercase", version = "1.0.0" }
 ```
 
-在应用自己的 async 流程中使用：
+在应用自己的 async 流程中使用；只有一个 Kernel：
 
 ```rust
-use kernel::{Kernel, Limits, PluginManager, RuntimeConfig};
+use kernel::{Kernel, Limits, RuntimeConfig};
 
 let config = RuntimeConfig::read("runtime.toml")?;
-let mut manager = PluginManager::new(Kernel::new(Limits::default())?);
-let loaded = manager.load_packages(&config)?;
+let mut kernel = Kernel::new(Limits::default())?;
+let loaded = kernel.load_packages(&config.packages);
 if !loaded.is_success() {
     return Err(format!("package registration failures: {:?}", loaded.failures).into());
 }
-let enabled = manager.enable(&config).await?;
-// 用 enabled.instance(name) 找到本批 ID，通过 manager.kernel_mut() 提交调用。
+let request = config.assembly_request(&kernel)?;
+let enabled = kernel.enable(request).await?;
+// 用 enabled.instance(name) 找到本批 ID，直接在 kernel 上 submit / drive。
 // 调用失败时也应显式尝试停止，完整写法见 examples/interaction.rs。
-let stopped = manager.stop(&enabled).await;
+let stopped = kernel.stop_batch(&enabled).await;
 if !stopped.is_success() {
     return Err(format!("partial stop failures: {:?}", stopped.results).into());
 }
 ```
 
+- **只登记无需根或配置对象**：直接 `kernel.load_packages(paths)` 即可。它逐项返回报告，没有外层 Result；`register(path)` 是单项可失败入口，均不启动实例。
+- `RuntimeConfig` 可只含 `packages`，允许 roots 缺少/为空；调用 `assembly_request(&kernel)` 表达启用意图时才要求根。语法、未知字段、重复名及非法名称仍严格检查。
+- 输入转换只查询现有登记和运行快照，不读取或登记文档里的 `packages`。需要检查计划时使用 `kernel.assemble(config.assembly_request(&kernel)?)`；也可完全不使用此文件格式，直接构造现有 `AssemblyRequest`。
 - `packages` 只是读取来源；`instances` 才是本次允许按需启动的新候选，未选候选不启动。登记包不意味着授权，插件自己的清单不能授予权限。
-- 包身份按 id 和精确版本匹配。同身份重复登记拒绝，不同版本可并存，不选择“最新”。`register` 后读取的是快照，修改磁盘文件不会更新已有制品。
+- **两种安装入口不混同**：目录 `register` 按 id 和精确版本拒绝重复，不同版本可并存，不选择“最新”；裸字节 `install` 保留可重复清单身份的原有行为，不占用目录身份，也不出现在包查询中。
+- `register` 后读取的是快照，修改磁盘文件不会更新已有制品。`packages()` 按包身份排序，`package(&PackageId)` 只查确切的目录登记，不表示实例已就绪。
 - `allow_existing = ["keeper"]` 按运行中实例名授权旧提供者；只有 Running 可以复用。`bindings = { uppercase = "formatter" }` 放在消费者的 `[[instances]]` 表中，显式选择范围内的新／旧实例；不合格直接失败，不回退。
 - `RuntimeConfig::read(path)` 把相对包路径解析到给定配置文件的父目录；`parse(text)` 保留原路径，后续相对 IO 按调用时工作目录解释。所有来源都是显式列表，不扫描相邻目录。
-- `register` 同步读盘、校验和编译，不运行 guest。`load_packages` 逐项尝试并返回成功／失败报告，**不是原子事务**，必须检查失败。两者不复制、修改或删除包，也不保存安装数据库。
-- 管理器拥有 Kernel，内核仍是唯一运行状态所有者。`kernel()`／`kernel_mut()` 保留低层接口；`plan()` 只产生现有 `AssemblyPlan`，宿主仍可自行 `activate`、取消和 `poll`／`drive`。
-- `enable`／`stop` 便捷 future 在宿主轮询时驱动底层 Kernel，也会推进其他已排队工作，不创建后台线程或绑定执行器。提交后丢 future 不取消工作；可继续驱动并通过实例快照恢复管理。
-- 启用记录只包含本批新实例和实际复用信息。停止按本批逆初始化顺序逐项尝试，报告每项结果；不停止复用提供者或外部消费者，不隐式级联。记录 Drop 不停止，失败可持记录重试。
+- 目录登记同步读盘、校验和编译，不运行 guest。批量登记**不是原子事务**，成功项保留，必须检查失败；不复制、修改或删除包，也不保存安装数据库。
+- `enable(AssemblyRequest)` / `stop_batch(&EnabledPlugins)` 便捷 future 在宿主轮询时驱动 Kernel，也会推进其他已排队工作，不创建后台线程或绑定执行器。低层 `assemble` / `activate` / `stop(id)` / `poll` / `drive` 保留，未强制经过文件文档。
+- 提交后丢 future 不取消工作；可继续驱动并通过实例快照恢复管理。停止 future 丢弃时尚未提交的后续停止不会自动补发，可持回执重试。
+- 启用回执只记录本批新实例和实际复用信息。`stop_batch` 按本批逆初始化顺序逐项尝试并报告结果，不停止复用提供者或外部消费者，不隐式级联。回执 Drop 不停止。
 - 清单／配置文件各最多 64 KiB，组件按 Kernel 大小限制读取；只接受普通文件，符号链接遵循操作系统规则。宿主应提供可信、稳定的本地路径：没有两文件原子快照、签名验证、恶意文件替换防护或文件系统沙箱承诺。
-
 
 ### 异步基础设施
 
@@ -256,3 +262,5 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 - `records/pi/reports/2026-10-31-runtime-assembly-report.md`
 - `records/pi/discussions/2026-10-31-plugin-management.md`
 - `records/pi/reports/2026-10-31-plugin-management-report.md`
+- `records/pi/discussions/2026-11-01-kernel-boundaries.md`
+- `records/pi/reports/2026-11-01-kernel-boundaries-report.md`

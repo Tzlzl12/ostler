@@ -1,9 +1,12 @@
-# Trusted HOST policy, not plugin-provided metadata.
+# Optional TOML input adapter for trusted HOST intent, not plugin metadata.
+# Programmatic hosts can build AssemblyRequest directly without this document.
 # Paths are relative to this file, independent of the host process working directory.
 packages = [
     "../target/example-packages/welcome",
     "../target/example-packages/formatter",
 ]
+# Roots are required only when converting this document to an activation request.
+# A registration-only document may omit roots; loading paths never starts guests.
 roots = ["welcome"]
 
 # Candidates may be enabled if selected by a root or dependency. They are not all

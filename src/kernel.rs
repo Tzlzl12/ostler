@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::{Deref, DerefMut},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -27,6 +28,12 @@ use crate::{
 };
 
 mod lifecycle;
+mod management;
+
+pub use management::{
+    EnabledPlugins, InstanceStopResult, ManagementError, PackageId, PackageInfo,
+    PackageLoadFailure, PackageLoadReport, RuntimeConfig, RuntimeInstance, StopReport,
+};
 
 #[cfg(test)]
 mod tests;
@@ -166,6 +173,8 @@ struct State {
 struct Artifact {
     manifest: Manifest,
     component: Component,
+    // Only explicit directory registration occupies a package identity.
+    directory: Option<PathBuf>,
 }
 
 type Slot = Arc<GuestSlot>;
@@ -346,6 +355,12 @@ impl Kernel {
     /// Validate and compile bytes, without executing the component. This is a
     /// synchronous admission boundary; compilation is not covered by guest fuel.
     pub fn install(&mut self, manifest: Manifest, bytes: &[u8]) -> Result<ArtifactId> {
+        self.install_with_directory(manifest, bytes, None)
+    }
+
+    fn install_with_directory(
+        &mut self, manifest: Manifest, bytes: &[u8], directory: Option<PathBuf>,
+    ) -> Result<ArtifactId> {
         manifest.validate()?;
         self.shared
             .check_size(bytes.len(), self.shared.limits.max_component_bytes)?;
@@ -365,13 +380,10 @@ impl Kernel {
             Artifact {
                 manifest,
                 component,
+                directory,
             },
         );
         Ok(id)
-    }
-
-    pub(crate) fn component_size_limit(&self) -> usize {
-        self.shared.limits.max_component_bytes
     }
 
     /// Inspect the authoritative declaration without running or changing a component.
