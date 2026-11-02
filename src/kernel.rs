@@ -31,8 +31,9 @@ mod lifecycle;
 mod management;
 
 pub use management::{
-    EnabledPlugins, InstanceStopResult, LimitAllowance, LimitOverrides, ManagementError, PackageId,
-    PackageInfo, PackageLoadFailure, PackageLoadReport, RuntimeConfig, RuntimeInstance, StopReport,
+    BehaviorPolicy, EnabledPlugins, InstanceStopResult, KernelBuilder, LimitAllowance,
+    LimitOverrides, ManagementError, PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport,
+    RuntimeConfig, RuntimeInstance, StopReport,
 };
 
 #[cfg(test)]
@@ -185,6 +186,8 @@ impl std::fmt::Debug for Kernel {
 pub(crate) struct Shared {
     pub(crate) engine: Engine,
     pub(crate) limits: Limits,
+    policy: Mutex<BehaviorPolicy>,
+    allowance: Option<LimitAllowance>,
     state: Mutex<State>,
     lifecycle: AsyncMutex<()>,
     changed: Arc<Event>,
@@ -341,14 +344,34 @@ struct Request {
 }
 
 impl Kernel {
+    /// A low-level host explicitly controls each operation, preserving its authority.
     pub fn new(limits: Limits) -> Result<Self> {
+        Self::construct(limits, BehaviorPolicy::unrestricted(), None)
+    }
+
+    /// Restrict this Kernel's directory loading, assembly and dependency reuse.
+    pub fn with_policy(limits: Limits, policy: BehaviorPolicy) -> Result<Self> {
+        Self::construct(limits, policy, None)
+    }
+
+    /// Prepare configuration-driven work with explicit program-side grants.
+    pub fn builder() -> KernelBuilder {
+        KernelBuilder::default()
+    }
+
+    fn construct(
+        limits: Limits, policy: BehaviorPolicy, allowance: Option<LimitAllowance>,
+    ) -> Result<Self> {
         limits.validate()?;
+        let policy = policy.freeze()?;
         let mut config = Config::new();
         config.wasm_component_model(true).consume_fuel(true);
         let engine = Engine::new(&config).map_err(|e| Error::Runtime(e.to_string()))?;
         let shared = Shared {
             engine,
             limits,
+            policy: Mutex::new(policy),
+            allowance,
             lifecycle: AsyncMutex::new(()),
             changed: Arc::new(Event::new()),
             state: Mutex::new(State {
@@ -363,6 +386,54 @@ impl Kernel {
             shared: Arc::new(shared),
             work: FuturesUnordered::new(),
         })
+    }
+
+    /// Effective execution values, not an override permission table.
+    pub fn limits(&self) -> &Limits {
+        &self.shared.limits
+    }
+
+    /// Authorize this running incarnation for subsequent reuse requests.
+    /// This host-only grant does not add it to a request or authorize another
+    /// incarnation with the same name. Ended or foreign IDs cannot be granted.
+    pub fn grant_existing(&mut self, instance: InstanceId) -> Result<()> {
+        let live = {
+            let state = self.shared.state();
+            let entry = state
+                .instances
+                .get(&instance)
+                .ok_or(Error::UnknownInstance)?;
+            if entry.phase != Phase::Running {
+                return Err(Error::NotReady);
+            }
+            state
+                .instances
+                .iter()
+                .filter(|(_, entry)| entry.phase == Phase::Running)
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        self.shared.policy().grant_existing(instance, &live);
+        Ok(())
+    }
+
+    pub(crate) fn authorize_existing(&self, instance: InstanceId) -> Result<()> {
+        self.shared.policy().check_existing(instance)
+    }
+
+    pub(crate) fn authorize_dependency_start(&self, name: &str) -> Result<()> {
+        self.shared.policy().check_dependency_start(name)
+    }
+
+    fn authorize_package_directory(
+        &self, directory: &std::path::Path,
+    ) -> std::result::Result<PathBuf, ManagementError> {
+        let absolute = std::path::absolute(directory).map_err(|source| ManagementError::Io {
+            path: directory.to_owned(),
+            source,
+        })?;
+        self.shared.policy().check_package(&absolute)?;
+        Ok(absolute)
     }
 
     /// Validate and compile bytes, without executing the component. This is a
@@ -431,7 +502,25 @@ impl Kernel {
         if specs.is_empty() {
             return Err(Error::InvalidManifest("empty activation plan".into()));
         }
+        self.enqueue_activation(specs, |ids| ids)
+    }
+
+    fn enqueue_activation<T: Send + 'static>(
+        &mut self, specs: Vec<InstanceSpec>,
+        publish: impl FnOnce(Vec<InstanceId>) -> T + Send + 'static,
+    ) -> Result<Operation<T>> {
+        for spec in &specs {
+            for target in spec.bindings.values() {
+                if let crate::BindingTarget::Existing(id) = target {
+                    self.authorize_existing(*id)?;
+                }
+            }
+        }
         let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
+        if specs.is_empty() {
+            completion.finish(Ok(publish(Vec::new())));
+            return Ok(operation);
+        }
         let shared = self.shared.clone();
         self.work.push(
             async move {
@@ -439,7 +528,7 @@ impl Kernel {
                     completion.finish(Err(Error::Cancelled));
                     return;
                 }
-                let result = lifecycle::activate(shared, specs).await;
+                let result = lifecycle::activate(shared, specs).await.map(publish);
                 completion.finish(result);
             }
             .boxed(),
@@ -584,6 +673,12 @@ impl Kernel {
 }
 
 impl Shared {
+    fn policy(&self) -> MutexGuard<'_, BehaviorPolicy> {
+        self.policy
+            .lock()
+            .expect("kernel policy poisoned by a host panic")
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()

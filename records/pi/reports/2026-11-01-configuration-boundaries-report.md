@@ -1,7 +1,8 @@
 # 程序配置与文件输入边界完成报告
 
 日期：2026-11-01
-状态：本轮实现、独立测试和主代理最终复核完成；本地提交整理后交付，不推送。
+状态：首轮及后续重整均已完成实现和独立验收；最新重整完成于 2026-11-03，本地提交 ID 见交付消息，不推送。
+以下首轮章节保留历史结果；已替换的签名及强制许可表不再是当前用法，当前接口见文末“行为策略与统一接入”增补。
 
 ## 实现与职责
 
@@ -83,3 +84,50 @@
 - 不新增格式版本迁移机制、路径自动发现、环境插值、多文件覆盖、热更新、业务参数或 OS 权限模型。
 
 本轮 change 为 `nrruytov`，最终 commit ID 在交付消息汇报。父层历史与依赖不变；只创建本地提交，不推送。
+
+## 2026-11-03 行为策略与统一接入
+
+### 实现与迁移
+
+- 程序用 `BehaviorPolicy` 限制配置文件读取、包目录加载、自动补充非根依赖及 Existing 复用。默认拒绝，不反序列化；目录授权捕获绝对路径，不 canonicalize，不是 OS 沙箱。
+- `RuntimeConfig` 是源中立运行值，可由 Rust/宿主配置系统或可选 TOML 提供。`resolve_limits()` 使用库默认，不强迫附加许可；高级入口改为 `resolve_limits_with(&defaults, Option<&LimitAllowance>)`。整个 None 与 Some(全拒绝) 有意不同。六项参数的合法性、零值、单位、实际执行限制均保留。
+- `KernelBuilder` 只是一次性准备输入：一个文件或原生来源、行为策略、可选默认/参数约束；同步 prepare 返回唯一 Kernel 与启动 Operation，不运行 guest、不创建后台执行器。来源冲突报错。
+- `Kernel::configure(value)` 为已存在 Kernel 统一核准、登记、装配、提交。省略保留当前 Limits，显式改变全局值在包 IO 前返回 RequiresNewKernel。空根只登记并返回完成的空回执；独立 assembly_request 仍要求根。
+- 同一绝对目录复用已登记编译快照，不重读/热替换；独立 register 仍拒绝目录身份重复，不同目录同身份仍错。包加载部分失败不提交激活，返回逐项报告；已有 Kernel 保留成功项，新建 prepare 失败释放临时 Kernel，报告 ID 随之失效。
+- `Kernel::grant_existing(id)` 解决构造时未知未来 ID：只有程序能为本 Kernel Running 实例追加精确复用权限，不自动加入请求，不传给同名新代际。也可在构造时授予复用行为。授权集合追加前清理非 Running 项；清理及在途调用不因启动授权被拦截。
+- interaction 已迁到 policy → config_file → prepare → drive/wait → call → stop_batch，无逐参数默认/许可硬编码。根及 examples README 已同步。低层 new/install/activate/assemble/enable 保留，不新增 Manager。
+
+文件归属：新增 `management/policy.rs` 与 `management/config/builder.rs`；扩展原 Kernel、装配及配置归属模块，不另建生命周期或长期配置 owner。新增 tests/behavior_policy.rs（15 项），旧 configuration 仅迁移可选许可签名，library_examples 保留非法值拒绝并新增旧示例额度以上的成功对照。未新增依赖，Cargo/锁文件、SDK/WIT、原 CLI 及夹具不变。产品由主代理编写，全部测试由子代理编写，主代理审查并独立复跑。
+
+### 接口与跨操作复核
+
+| 编号 | 契约及证据 |
+| --- | --- |
+| R01 行为与来源 | 缺许可的文件/目录在目标 IO 前拒绝；RuntimeConfig 不接受行为授权字段。独立 read 是显式宿主 IO，不谎称整个进程受策略沙箱约束。 |
+| R02 参数与可选约束 | 六项合法请求无需额外许可；显式 Some(default allowance) 仍逐项拒绝。旧 16 项配置回归保留，包括真实 memory.grow 对照及限额执行。 |
+| R03 准备与驱动 | prepare 后无实例，drive 才触发真实 init-fail；不是用假插件验收，也不声称 prepare 没有 IO/编译副作用。 |
+| R04 现有 Kernel | 不相容参数早于登记失败；自定义 fuel、实例数、亚毫秒期限在缺省配置后完整保留。 |
+| R05 目录快照 | 删除或修改磁盘组件后，同目录 configure 仍使用原快照；register 仍拒绝重复身份。 |
+| R06 失败归属 | 已有 Kernel 的 1 成功/1 失败报告保留成功制品，无实例；之后重新 configure 成功并真实 record/count。初始 prepare 失败的 ID 无法跨 Kernel 使用。 |
+| R07 自动依赖 | 非根即使显式绑定仍需许可；两个根与低层显式整批不算自动补充。开放后 record/count 证明跨组件委托。 |
+| R08 复用授权 | configure/assemble/activate 均拒绝未授权复用；grant 后只允许具体 Running ID，另一个 Running 实例仍拒绝，foreign/Ended/已逐出 ID 拒绝，同名新代际不继承。 |
+| R09 操作所有权 | 丢弃 startup 观察者后继续 drive 可运行真实 provider；排队取消返回 Cancelled、无实例，已编译制品保留。 |
+| R10 清理及旧入口 | 复用 provider 收到真实 teardown 标记且仍 Running；stop_batch 仅清理本批，原回滚、队列、取消及调度回归通过。 |
+
+### 主代理最终验证
+
+- `cargo test --workspace --locked -j2`：**5 单元、119 集成及 1 SDK doctest**，无失败/忽略（相对父提交新增 15 项集成）。
+- all-targets Clippy `-D warnings`、根/独立 guest fmt、rustdoc `-D warnings`、Rust 1.97.1 workspace all-targets check 均通过。
+- 独立 guest 的 wasm32 重建及 Clippy 通过；重新编码目录包并按文档运行 interaction 得到 **Hello, ADA!**，minimal 得到 **HELLO**。不依赖测试夹具或旧组件缓存。
+- 最新日志为 `/tmp/kernel-behavior-final-*.log`。环境 rustfmt 的 nightly 专属/弃用配置警告仍存在，最终检查退出 0。
+
+### 联调修正及未覆盖边界
+
+- 初稿测试将 roots 写在 [limits] 后，误成非法嵌套字段；仅修测试 TOML 位置，未为错误测试放宽解析器。Clippy 三处临时 clone 改为 from_ref，不删除断言。
+- 部分加载恢复测试原先对真实 guest 使用 400μs 墙钟期限，复核改为 5 秒加 400μs，避免把调度抖动变成测试失败；亚毫秒省略精度仍由独立纯配置测试覆盖。修改后主代理再次全库复跑通过。
+- 发现构造期精确 ID 授权没有同 Kernel 的正常使用入口，未保留这个无用公开方法；改为就绪后的 host grant，并用真实请求验证，不把低层支持误当可用接口。
+- 仅 Linux 实跑；未做多平台、压力/安全审计，未专门测试授权集合容量、Initializing/Stopping 时 grant 的所有分支、多个目录别名指向同一文件、全局 cwd 并发改变。
+- 字符串路径授权不是文件系统隔离，授权只追加、不提供动态撤权。低层 new 保留原权限，不构成对同进程 Rust 宿主的安全限制。
+- 保留既有 packages/roots/instances 文档结构，并未宣称解决其全部使用成本；未增加目录发现、业务参数、下载、环境插值、多源合并或热重载。后续装配失败可能留下本次已登记制品，取消启动同样不卸载制品；同步编译不受 guest fuel 限制。
+
+本轮只整理工作 change `tvnknxlo`，父提交为 8794e730；不改写此前提交、不推送。

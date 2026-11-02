@@ -61,7 +61,7 @@ fn assert_invalid_limit(result: Result<impl std::fmt::Debug, ManagementError>, f
 
 fn kernel_from_resolved(text: &str, defaults: &Limits, allowed: &LimitAllowance) -> Kernel {
     let limits = parse(text)
-        .resolve_limits(defaults, allowed)
+        .resolve_limits_with(defaults, Some(allowed))
         .unwrap_or_else(|error| panic!("resolve failed: {error}"));
     Kernel::new(limits).unwrap_or_else(|error| panic!("kernel from resolved limits: {error}"))
 }
@@ -106,13 +106,13 @@ fn resolved_open_fields_keep_closed_defaults_and_submillisecond_precision() {
     assert_eq!(empty.limits, LimitOverrides::default());
     assert_eq!(
         absent
-            .resolve_limits(&defaults, &LimitAllowance::default())
+            .resolve_limits_with(&defaults, Some(&LimitAllowance::default()))
             .unwrap(),
         defaults
     );
     assert_eq!(
         empty
-            .resolve_limits(&defaults, &LimitAllowance::default())
+            .resolve_limits_with(&defaults, Some(&LimitAllowance::default()))
             .unwrap(),
         defaults,
         "an empty table must preserve sub-millisecond timeout precision"
@@ -127,7 +127,7 @@ fn resolved_open_fields_keep_closed_defaults_and_submillisecond_precision() {
          memory_bytes = 65536\n\
          max_history = 2\n",
     )
-    .resolve_limits(&defaults, &allowed)
+    .resolve_limits_with(&defaults, Some(&allowed))
     .unwrap();
     assert_eq!(
         resolved,
@@ -158,7 +158,7 @@ fn zero_history_and_timeout_are_legal_but_omission_keeps_defaults() {
         ..LimitAllowance::default()
     };
     let omitted = parse("[limits]\nmax_instances = 9\n")
-        .resolve_limits(&defaults, &allowed)
+        .resolve_limits_with(&defaults, Some(&allowed))
         .unwrap();
     assert_eq!(omitted.max_history, 11);
     assert_eq!(omitted.call_timeout, Duration::new(1, 250_000));
@@ -172,19 +172,22 @@ fn zero_history_and_timeout_are_legal_but_omission_keeps_defaults() {
     );
     assert_eq!(explicit.limits.max_history, Some(0));
     assert_eq!(explicit.limits.call_timeout_ms, Some(0));
-    let resolved = explicit.resolve_limits(&defaults, &allowed).unwrap();
+    let resolved = explicit
+        .resolve_limits_with(&defaults, Some(&allowed))
+        .unwrap();
     assert_eq!(resolved.max_history, 0);
     assert_eq!(resolved.call_timeout, Duration::ZERO);
     assert_eq!(resolved.max_instances, defaults.max_instances);
     assert_eq!(resolved.fuel, defaults.fuel);
 
     assert_not_allowed(
-        parse("[limits]\nmax_history = 0\n").resolve_limits(&defaults, &LimitAllowance::default()),
+        parse("[limits]\nmax_history = 0\n")
+            .resolve_limits_with(&defaults, Some(&LimitAllowance::default())),
         "max_history",
     );
     assert_not_allowed(
         parse("[limits]\ncall_timeout_ms = 0\n")
-            .resolve_limits(&defaults, &LimitAllowance::default()),
+            .resolve_limits_with(&defaults, Some(&LimitAllowance::default())),
         "call_timeout_ms",
     );
 }
@@ -224,7 +227,7 @@ fn unpermitted_explicit_requests_are_rejected_even_at_the_default() {
     for (body, field) in requests {
         let config = parse(&format!("[limits]\n{body}\n"));
         assert_not_allowed(
-            config.resolve_limits(&defaults, &LimitAllowance::default()),
+            config.resolve_limits_with(&defaults, Some(&LimitAllowance::default())),
             field,
         );
     }
@@ -235,12 +238,12 @@ fn unpermitted_explicit_requests_are_rejected_even_at_the_default() {
     };
     assert_not_allowed(
         parse("[limits]\ncall_timeout_ms = 1500\n")
-            .resolve_limits(&sub_ms, &LimitAllowance::default()),
+            .resolve_limits_with(&sub_ms, Some(&LimitAllowance::default())),
         "call_timeout_ms",
     );
     assert_eq!(
         parse("")
-            .resolve_limits(&sub_ms, &LimitAllowance::default())
+            .resolve_limits_with(&sub_ms, Some(&LimitAllowance::default()))
             .unwrap()
             .call_timeout,
         sub_ms.call_timeout
@@ -269,7 +272,7 @@ fn file_allowance_does_not_lower_omitted_trusted_defaults() {
     };
     assert_eq!(
         parse("[limits]\n")
-            .resolve_limits(&defaults, &allowed)
+            .resolve_limits_with(&defaults, Some(&allowed))
             .unwrap(),
         defaults,
         "omitted fields stay at trusted defaults above the file allowance"
@@ -284,7 +287,7 @@ fn file_allowance_does_not_lower_omitted_trusted_defaults() {
          memory_bytes = 4096\n\
          max_history = 0\n",
     )
-    .resolve_limits(&defaults, &allowed)
+    .resolve_limits_with(&defaults, Some(&allowed))
     .unwrap();
     assert_eq!(
         lowered,
@@ -346,7 +349,9 @@ fn exact_allowance_succeeds_and_one_past_reports_typed_units() {
         ),
     ];
     for (text, allowed, field) in exact {
-        let resolved = parse(text).resolve_limits(&defaults, &allowed).unwrap();
+        let resolved = parse(text)
+            .resolve_limits_with(&defaults, Some(&allowed))
+            .unwrap();
         let value = match field {
             "max_instances" => resolved.max_instances,
             "queue_capacity" => resolved.queue_capacity,
@@ -358,12 +363,12 @@ fn exact_allowance_succeeds_and_one_past_reports_typed_units() {
         assert_eq!(value, 4, "{field}");
     }
     let timeout = parse("[limits]\ncall_timeout_ms = 5\n")
-        .resolve_limits(
+        .resolve_limits_with(
             &defaults,
-            &LimitAllowance {
+            Some(&LimitAllowance {
                 call_timeout: Some(Duration::from_millis(5)),
                 ..LimitAllowance::default()
-            },
+            }),
         )
         .unwrap();
     assert_eq!(timeout.call_timeout, Duration::from_millis(5));
@@ -427,7 +432,7 @@ fn exact_allowance_succeeds_and_one_past_reports_typed_units() {
     ];
     for (text, allowed, field, requested, maximum, unit) in exceeded {
         assert_exceeded(
-            parse(text).resolve_limits(&defaults, &allowed),
+            parse(text).resolve_limits_with(&defaults, Some(&allowed)),
             field,
             requested,
             maximum,
@@ -435,15 +440,15 @@ fn exact_allowance_succeeds_and_one_past_reports_typed_units() {
         );
     }
     assert_exceeded(
-        parse("[limits]\ncall_timeout_ms = 2\n").resolve_limits(
+        parse("[limits]\ncall_timeout_ms = 2\n").resolve_limits_with(
             &Limits {
                 call_timeout: Duration::from_secs(30),
                 ..defaults.clone()
             },
-            &LimitAllowance {
+            Some(&LimitAllowance {
                 call_timeout: Some(Duration::from_nanos(1_500_000)),
                 ..LimitAllowance::default()
-            },
+            }),
         ),
         "call_timeout_ms",
         2_000_000,
@@ -477,7 +482,7 @@ fn parse_read_and_public_mutation_reject_nonpositive_open_fields() {
             other => panic!("unexpected field {other}"),
         }
         assert_invalid_limit(
-            edited.resolve_limits(&Limits::default(), &LimitAllowance::default()),
+            edited.resolve_limits_with(&Limits::default(), Some(&LimitAllowance::default())),
             field,
         );
     }
@@ -607,7 +612,7 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
     let existing_before = config.allow_existing.clone();
     let instance_before = config.instances[0].name.clone();
     assert_exceeded(
-        config.resolve_limits(&defaults, &allowed),
+        config.resolve_limits_with(&defaults, Some(&allowed)),
         "queue_capacity",
         9,
         1,
@@ -625,7 +630,9 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
 
     config.limits.queue_capacity = None;
     config.limits.max_instances = Some(1);
-    let resolved = config.resolve_limits(&defaults, &allowed).unwrap();
+    let resolved = config
+        .resolve_limits_with(&defaults, Some(&allowed))
+        .unwrap();
     assert_eq!(resolved.max_instances, 1);
     assert_eq!(resolved.queue_capacity, defaults.queue_capacity);
     assert_eq!(defaults.queue_capacity, 2);
@@ -664,7 +671,7 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
     let read = RuntimeConfig::read(&path).unwrap();
     assert_eq!(read.limits.max_payload_bytes, Some(999_999));
     assert_not_allowed(
-        read.resolve_limits(&Limits::default(), &LimitAllowance::default()),
+        read.resolve_limits_with(&Limits::default(), Some(&LimitAllowance::default())),
         "max_payload_bytes",
     );
 }
@@ -706,12 +713,12 @@ fn invalid_defaults_use_the_same_rules_as_kernel_new() {
         };
         let mut config = parse("[limits]\nmax_instances = 1\n");
         config.limits.max_instances = Some(0);
-        match config.resolve_limits(
+        match config.resolve_limits_with(
             &limits,
-            &LimitAllowance {
+            Some(&LimitAllowance {
                 max_instances: Some(1),
                 ..LimitAllowance::default()
-            },
+            }),
         ) {
             Err(ManagementError::Kernel(Error::InvalidLimits(message))) => {
                 assert_eq!(message, from_new, "{limits:?}");
@@ -729,7 +736,7 @@ fn invalid_defaults_use_the_same_rules_as_kernel_new() {
     assert!(Kernel::new(legal.clone()).is_ok());
     assert_eq!(
         parse("")
-            .resolve_limits(&legal, &LimitAllowance::default())
+            .resolve_limits_with(&legal, Some(&LimitAllowance::default()))
             .unwrap(),
         legal
     );
@@ -893,7 +900,7 @@ fn resolved_memory_limit_traps_an_actual_memory_grow() {
         ..LimitAllowance::default()
     };
     let wide_limits = parse(&format!("[limits]\nmemory_bytes = {EIGHT_MIB}\n"))
-        .resolve_limits(&defaults, &allowed)
+        .resolve_limits_with(&defaults, Some(&allowed))
         .unwrap();
     assert_eq!(wide_limits.memory_bytes, EIGHT_MIB);
     assert_eq!(wide_limits.fuel, defaults.fuel);
@@ -918,7 +925,7 @@ fn resolved_memory_limit_traps_an_actual_memory_grow() {
     assert_eq!(memory_pages(&mut wide, wide_id), target_pages);
 
     let narrow_limits = parse(&format!("[limits]\nmemory_bytes = {FOUR_MIB}\n"))
-        .resolve_limits(&defaults, &allowed)
+        .resolve_limits_with(&defaults, Some(&allowed))
         .unwrap();
     assert_eq!(narrow_limits.memory_bytes, FOUR_MIB);
     assert_eq!(narrow_limits.fuel, defaults.fuel);
@@ -961,7 +968,7 @@ fn every_millisecond_timeout_resolves_and_submit_checks_the_clock() {
         ..LimitAllowance::default()
     };
     let resolved = config
-        .resolve_limits(&Limits::default(), &allowed)
+        .resolve_limits_with(&Limits::default(), Some(&allowed))
         .unwrap_or_else(|error| panic!("u64::MAX milliseconds must resolve: {error}"));
     assert_eq!(resolved.call_timeout, Duration::from_millis(u64::MAX));
     let timeout = resolved.call_timeout;

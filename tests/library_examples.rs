@@ -263,7 +263,33 @@ package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
     .unwrap();
     let cwd = runtime.join("unrelated-cwd");
     fs::create_dir_all(&cwd).unwrap();
-    for (config, instance) in [("auto.toml", "front-door"), ("explicit.toml", "entry")] {
+    fs::write(
+        cfg.join("above-old-cap.toml"),
+        "packages = [\"../pkgs/greeter\", \"../pkgs/upper\"]\n\
+roots = [\"entry\"]\n\
+[limits]\n\
+max_instances = 129\n\
+queue_capacity = 65\n\
+call_timeout_ms = 10001\n\
+max_payload_bytes = 131073\n\
+memory_bytes = 16777217\n\
+max_history = 257\n\
+\n\
+[[instances]]\n\
+name = \"entry\"\n\
+package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
+bindings = { uppercase = \"shout\" }\n\
+\n\
+[[instances]]\n\
+name = \"shout\"\n\
+package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
+    )
+    .unwrap();
+    for (config, instance) in [
+        ("auto.toml", "front-door"),
+        ("explicit.toml", "entry"),
+        ("above-old-cap.toml", "entry"),
+    ] {
         let output = Command::new(&built.interaction)
             .current_dir(&cwd)
             .arg(Path::new("..").join("cfg").join(config))
@@ -486,31 +512,53 @@ fn greeter_unknown_method_is_guest_application_error() {
 }
 
 #[test]
-fn interaction_rejects_a_resource_request_above_the_host_allowance() {
+fn interaction_rejects_illegal_limit_documents_without_a_guest_response() {
     let built = artifacts();
     let runtime =
         target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-limit-rejection");
     let _ = fs::remove_dir_all(&runtime);
     let cfg = runtime.join("cfg");
     fs::create_dir_all(&cfg).unwrap();
-    fs::write(cfg.join("over.toml"), "[limits]\nmax_instances = 129\n").unwrap();
-    let output = Command::new(&built.interaction)
-        .arg(cfg.join("over.toml"))
-        .args(["unused", "unused", "unused"])
-        .output()
-        .expect("run interaction over limit");
-    assert!(
-        !output.status.success(),
-        "over-allowance request must be rejected"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("max_instances") && stderr.contains("129") && stderr.contains("128"),
-        "stderr should report the typed limit rejection, got {stderr}"
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "rejected request must not print a guest response: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let cases = [
+        (
+            "zero.toml",
+            "[limits]\nmax_instances = 0\n",
+            "max_instances",
+        ),
+        (
+            "unknown.toml",
+            "[limits]\nnot_a_limit = 1\n",
+            "unknown field",
+        ),
+        (
+            "type.toml",
+            "[limits]\nmax_instances = \"129\"\n",
+            "invalid type",
+        ),
+        (
+            "overflow.toml",
+            "[limits]\nmax_instances = 18446744073709551616\n",
+            "18446744073709551616",
+        ),
+    ];
+    for (name, text, marker) in cases {
+        let path = cfg.join(name);
+        fs::write(&path, text).unwrap();
+        let output = Command::new(&built.interaction)
+            .arg(&path)
+            .args(["unused", "unused", "unused"])
+            .output()
+            .unwrap_or_else(|error| panic!("run interaction {name}: {error}"));
+        assert!(!output.status.success(), "{name} must be rejected");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(marker),
+            "{name} stderr should mention {marker}, got {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{name} must not print a guest response: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }

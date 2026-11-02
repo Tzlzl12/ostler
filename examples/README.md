@@ -100,31 +100,30 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 阅读 [`interaction.rs`](interaction.rs) 的链路：
 
 ```text
-宿主选择路径 → RuntimeConfig::read
-  → config.resolve_limits(&defaults, &allowed)（只核准资源，不读包、不启动）
-  → Kernel::new(limits)（机制和许可由程序决定，不隐式读配置）
-  → Kernel::load_packages(config.packages)（只登记，不需要 roots）
-  → config.assembly_request(&kernel)（只查询及转换，不读包文件）
-  → Kernel::enable(request)（装配后复用既有批次启动）
+程序授予读取/包加载/依赖启动行为
+  → Kernel::builder().policy(policy).config_file(path).prepare()
+    （同步读取参数、登记、装配，仅提交 guest 操作）
+  → 得到唯一 Kernel 和 startup Operation
+  → 宿主 drive → startup.wait 得到启用回执
   → Kernel::submit / drive（直接使用同一个 Kernel，无穿透访问）
   → Kernel::stop_batch（只清理本批新实例，逆依赖顺序逐项报告）
 ```
 
 示例业务调用为：宿主 greet → greeter resolve("uppercase") → uppercase convert → greeter 拼接问候。它不是宿主自己执行大小写转换。
 
-## 程序负责许可，文件表达请求
+## 程序限制行为，运行配置填写参数
 
-`interaction.rs` 在代码里提供 `Limits::default()` 及 `LimitAllowance`。文件的六项均须逐项获准；默认许可是全部关闭，不因文件能解析就自动获得授权。程序里的期限许可用 Duration，文件期限用毫秒；其他未开放运行选项始终来自程序。
+`interaction.rs` 只授予配置文件读取、显式包目录加载和额外依赖启动，不再填写同名参数默认表及六项许可表。运行值来自文档，省略使用库默认。授权不来自运行文档，未知的行为授权字段会被拒绝。
 
-- 缺省字段保留程序默认值，不重复填写库常量；明确填写即使等于默认值，也必须获准。
-- 许可只限定文件请求的最大值，不把程序默认值夹到这个上限；程序本身的 defaults 是可信选择。越界报错，不静默截断。
-- max_instances / queue_capacity / max_payload_bytes / memory_bytes 必须为正。max_history=0 不保留终止历史；call_timeout_ms=0 是立即到期，不是无限。
-- memory_bytes 是每个线性内存上限，不是整个插件/进程内存；deadline 是软期限，消息检查也沿用现有 lift 后边界。
-- 读取只解析与验证值；程序核准后才创建 Kernel。核准资源无需根或有效包，装配也不暗中更新既有 Kernel 的资源选项。配置路径只由宿主传给 read，不保存进 Kernel，不自动搜索或重载。
+- Builder 默认拒绝未授权行为；文件请求不能打开这些权限。示例允许所有显式包路径，不扫描、不下载，也不授予 Existing 复用。需要更窄范围时可用 `allow_package_directory(path)`。
+- 文件与 `.config(RuntimeConfig)` 使用同一参数规则；后者接受宿主已有配置系统的值，不另读配置文件。
+- max_instances / queue_capacity / max_payload_bytes / memory_bytes 必须为正；max_history=0 不保留终止历史，call_timeout_ms=0 立即过期，不是无限。
+- 如确需另设参数调整范围，宿主才选择 `.limit_allowance(...)`；未提供时合法值直接生效。例如 max_instances=129 不再被此示例的硬编码 128 拒绝。可选策略仍是请求限制，不是全局硬资源上限。
+- prepare 含同步 IO/编译，但不执行 guest；启动结果在宿主 drive 后取得。来源冲突报错，没有缺文件回退。
+- 已有 Kernel 可 `configure(value)`；省略参数保留当前值，显式改变全局值要求新 Kernel，并在包 IO 前报错。没有配置自动重载。
+- memory_bytes 仍按每个线性内存计，期限仍是软期限，消息检查仍有 lift 后边界。
 
-例如配置写 `max_instances = 129` 时，本示例程序许可最多 128，会在创建 Kernel、登记包和检查启用根之前报错；不会把 129 改成 128。所有许可值均是此示例应用的选择，不是库对所有嵌入者强制的常量。
-
-完整字段与错误规则见 [主 README](../README.md#程序与文件的配置职责)。本轮不传插件业务参数、不更改 WIT。
+完整字段、可选策略及低层入口见 [主 README](../README.md#程序与文件的配置职责)。本轮保留已有文档结构，不传业务参数，不改 WIT，不添加目录发现。
 
 
 ## 授权、绑定与失败
@@ -133,12 +132,12 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 - `instances` 是本次允许按需启动的候选；`roots` 指定必须启用的新实例。未选中的候选不启动，未列入的已登记包不参与选择。
 - 必需依赖只有一个合格候选才自动绑定；没有候选报缺失，多个候选报歧义，不按目录顺序猜测。
 - 在消费者的 `[[instances]]` 表中加入 `bindings = { uppercase = "formatter" }` 可明确选择。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
-- 长期宿主可用 `allow_existing = ["keeper"]` 授权复用当前 Running 的实例名。复用实例不属于本批 stop 的对象。此示例是一次性进程，进程间没有可复用的内存实例或安装数据库。
-- 目录登记拒绝同身份重复、允许不同版本并存。裸字节 `install` 保留同身份可重复安装的行为，不占目录身份；包查询只列目录登记。登记后磁盘改动不会更新已有制品，没有刷新或热替换 API。
-- 批量登记只接收路径列表，不需要构造配置或启用根，逐项报告成功和失败，**不是原子事务**。示例检查报告，只要有失败就不启用；已成功的制品保留到 Kernel 被释放。
-- 文档允许 roots 缺少/为空，只登记来源时合法；请求转换时才拒绝空 roots。解析器仍检查整个输入文档的语法、未知字段和形状，不把这些文件约束加到内核运行 API 上。
+- 长期宿主的 `allow_existing = ["keeper"]` 只是请求；还要程序在构造时允许复用，或在实例就绪后调用 `kernel.grant_existing(id)` 授予具体代际。授权不会传给同名新实例。复用者不属于本批 stop，本示例没有授予复用，也没有跨进程安装数据库。
+- 独立 `register` 拒绝同身份重复、允许不同版本并存。`configure` 对同一绝对目录复用已登记快照，不再读取已改/已删文件；不同目录的同身份不会偷偷替换。裸字节 install 保留同身份可重复安装，不占目录身份。
+- 批量登记逐项报告，**不是原子事务**。现有 Kernel 配置加载失败保留成功项但不提交激活；prepare 失败释放临时 Kernel，报告中的 ID 随之失效。错误包含失败路径和原因。
+- 文档允许 roots 缺少/为空；prepare/configure 此时只登记，返回完成的空回执，不执行插件。独立 assembly_request 仍拒绝空 roots。
 - 启用失败使用既有回滚，仅清理新批。成功后无论调用失败还是本地准入失败，都尝试 `stop_batch`；停止收集每项结果，不级联关闭外部消费者。持有失败的启用回执可以重试停止。
-- Kernel 和启用回执没有隐式 guest stop。`enable`／`stop_batch` future 只在应用轮询时推进内核；丢弃已提交工作的 future 不取消工作。需要细粒度取消时用 `assemble` 加低层 `activate` / Operation。
+- Kernel 和回执没有隐式 guest stop。prepare/configure 返回的 Operation 可在未开始时 cancel；丢等待观察者不取消，需继续驱动 Kernel。enable/stop_batch 仍是宿主轮询时推进的便利 future，不是后台执行器。
 
 ## 不读配置文件也可以使用
 

@@ -1,4 +1,4 @@
-//! Optional host input: resolve permitted resource requests before creating a Kernel.
+//! Source-neutral runtime choices and values, independent of host behavior grants.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,11 +13,14 @@ use crate::{
     manifest::validate_name,
 };
 
+mod builder;
 mod limits;
+
+pub use builder::KernelBuilder;
 
 pub use limits::{LimitAllowance, LimitOverrides};
 
-/// A new-instance candidate authorized by the host, not an instruction to start it.
+/// A candidate for this request, not an instruction to start or a behavior grant.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeInstance {
@@ -28,19 +31,18 @@ pub struct RuntimeInstance {
     pub bindings: BTreeMap<String, String>,
 }
 
-/// An optional host input document, not a runtime owner or authority to grant permissions.
+/// Runtime choices constructed in Rust or deserialized from a document.
 ///
 /// Parsing in memory leaves paths as supplied. `read` resolves relative package
-/// paths against the supplied configuration file's directory, not the current
-/// directory at a later registration call. This is host authority, not guest data.
-/// Roots may be absent for a registration-only document. Converting to an
-/// activation request requires them. Neither parsing nor conversion registers,
-/// drives or starts anything. Resolve file limits with host permission before
-/// creating a Kernel. Assembly conversion never applies limits to an existing Kernel.
+/// paths against that file's directory. The standalone read is explicit host IO;
+/// a KernelBuilder additionally checks its program-side behavior policy.
+/// Roots may be absent for registration only. Parsing and assembly conversion
+/// never register, drive, or start anything. Use the unified preparation/configure
+/// entry points to apply parameters; assembly conversion alone does not apply them.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
-    /// Requests only: explicitly resolve with host permission before constructing a Kernel.
+    /// Optional runtime values. Absent values use the entry point's defaults.
     #[serde(default)]
     pub limits: LimitOverrides,
     #[serde(default)]
@@ -91,14 +93,19 @@ impl RuntimeConfig {
         Ok(config)
     }
 
-    /// Resolve only resource requests; this performs no IO, assembly, or runtime creation.
+    /// Resolve legal runtime values using library defaults, with no extra policy.
+    /// This performs no IO, assembly, or runtime creation.
+    pub fn resolve_limits(&self) -> Result<Limits, ManagementError> {
+        self.resolve_limits_with(&Limits::default(), None)
+    }
+
+    /// Resolve with optional host defaults and request restrictions.
     ///
-    /// Missing requests preserve `defaults`. Each explicit request requires host
-    /// permission, even if equal to the default. Permission limits file values, not
-    /// trusted defaults. Inputs are unchanged; no value is silently clamped.
-    /// Assembly fields need not be resolvable and are not inspected here.
-    pub fn resolve_limits(
-        &self, defaults: &Limits, allowed: &LimitAllowance,
+    /// Absence of an allowance accepts legal values. `Some(Default::default())`
+    /// instead rejects every explicit override, even one equal to the default.
+    /// Neither mode changes the inputs or silently clamps requests.
+    pub fn resolve_limits_with(
+        &self, defaults: &Limits, allowed: Option<&LimitAllowance>,
     ) -> Result<Limits, ManagementError> {
         self.limits.resolve(defaults, allowed)
     }
@@ -108,8 +115,8 @@ impl RuntimeConfig {
     /// Reads registered package descriptions and instance snapshots only. The
     /// `packages` paths are not read or loaded here. Selection and activation
     /// revalidate the returned request; it is not a reservation.
-    /// This does not resolve or apply file limits. If those requests are intended
-    /// to take effect, use `resolve_limits` before constructing the Kernel.
+    /// This does not resolve or apply runtime parameters. Use builder preparation
+    /// or `Kernel::configure` when those requests must be applied as well.
     pub fn assembly_request(&self, kernel: &Kernel) -> Result<AssemblyRequest, ManagementError> {
         self.validate()?;
         if self.roots.is_empty() {
@@ -129,6 +136,7 @@ impl RuntimeConfig {
                     ManagementError::UnknownExisting(name.clone())
                 }
             })?;
+            kernel.authorize_existing(entry.id)?;
             existing.insert(name, entry.id);
             request = request.allow_existing(entry.id);
         }
@@ -163,7 +171,7 @@ impl RuntimeConfig {
         Ok(request)
     }
 
-    fn validate(&self) -> Result<(), ManagementError> {
+    pub(super) fn validate(&self) -> Result<(), ManagementError> {
         let check_name = |name: &str| {
             validate_name(name).map_err(|error| ManagementError::InvalidConfig(error.to_string()))
         };

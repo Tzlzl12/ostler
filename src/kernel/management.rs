@@ -5,13 +5,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{AssemblyError, AssemblyRequest, Error, InstanceId, Kernel, Manifest};
+use crate::{AssemblyError, AssemblyRequest, Error, InstanceId, Kernel, Manifest, Operation};
 
 mod config;
 mod package;
+mod policy;
 
-pub use config::{LimitAllowance, LimitOverrides, RuntimeConfig, RuntimeInstance};
+pub use config::{KernelBuilder, LimitAllowance, LimitOverrides, RuntimeConfig, RuntimeInstance};
 pub use package::{PackageId, PackageInfo};
+pub use policy::BehaviorPolicy;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManagementError {
@@ -40,9 +42,15 @@ pub enum ManagementError {
     ConfigSyntax(#[source] Box<toml::de::Error>),
     #[error("invalid runtime configuration: {0}")]
     InvalidConfig(String),
+    #[error("requested runtime values differ from this Kernel; construct a new Kernel")]
+    RequiresNewKernel,
+    /// Successful registrations remain in an existing Kernel. On failed initial
+    /// preparation the temporary Kernel is dropped, so reported IDs are unusable.
+    #[error("package loading failed: {0}")]
+    PackageLoadingFailed(Box<PackageLoadReport>),
     #[error("configuration limit {field} must be positive")]
     InvalidLimit { field: &'static str },
-    #[error("host does not permit a file override for {field}")]
+    #[error("host does not permit an override for {field}")]
     LimitNotAllowed { field: &'static str },
     /// Values use `unit`; time is reported in nanoseconds to preserve host precision.
     #[error("configuration limit {field} requests {requested} {unit}, maximum is {maximum} {unit}")]
@@ -92,6 +100,21 @@ pub struct PackageLoadReport {
 impl PackageLoadReport {
     pub fn is_success(&self) -> bool {
         self.failures.is_empty()
+    }
+}
+
+impl std::fmt::Display for PackageLoadReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} registered, {} failed",
+            self.registered.len(),
+            self.failures.len(),
+        )?;
+        for failure in &self.failures {
+            write!(f, "; {}: {}", failure.directory.display(), failure.error)?;
+        }
+        Ok(())
     }
 }
 
@@ -189,7 +212,7 @@ impl Kernel {
     pub fn register(
         &mut self, directory: impl AsRef<Path>,
     ) -> Result<PackageInfo, ManagementError> {
-        let directory = directory.as_ref();
+        let directory = self.authorize_package_directory(directory.as_ref())?;
         let manifest = Manifest::parse(&package::read_text(&directory.join("plugin.toml"))?)?;
         let identity = PackageId {
             id: manifest.id.clone(),
@@ -203,9 +226,9 @@ impl Kernel {
             self.shared.limits.max_component_bytes,
         )?;
         let artifact =
-            self.install_with_directory(manifest.clone(), &bytes, Some(directory.to_owned()))?;
+            self.install_with_directory(manifest.clone(), &bytes, Some(directory.clone()))?;
         Ok(PackageInfo {
-            directory: directory.to_owned(),
+            directory,
             manifest,
             artifact,
         })
@@ -236,6 +259,97 @@ impl Kernel {
         report
     }
 
+    /// Apply runtime choices to this existing owner and submit, but do not drive.
+    ///
+    /// Explicit parameter changes require a new Kernel and fail before package IO.
+    /// Omitted parameters keep this Kernel's values. Registrations can partially
+    /// succeed; a load report is returned on failure and no activation is submitted.
+    /// The same directory reuses its registered snapshot, never hot-reloads it.
+    pub fn configure(
+        &mut self, config: RuntimeConfig,
+    ) -> Result<Operation<EnabledPlugins>, ManagementError> {
+        config.validate()?;
+        let effective =
+            config.resolve_limits_with(&self.shared.limits, self.shared.allowance.as_ref())?;
+        if effective != self.shared.limits {
+            return Err(ManagementError::RequiresNewKernel);
+        }
+        let loaded = self.load_configuration_packages(&config.packages);
+        if !loaded.is_success() {
+            return Err(ManagementError::PackageLoadingFailed(Box::new(loaded)));
+        }
+        if config.roots.is_empty() {
+            return Ok(self.enqueue_activation(Vec::new(), |_| EnabledPlugins {
+                instances: BTreeMap::new(),
+                stop_order: Vec::new(),
+                reused: Vec::new(),
+            })?);
+        }
+        let request = config.assembly_request(self)?;
+        self.enqueue_assembly(request)
+    }
+
+    fn load_configuration_packages(&mut self, directories: &[PathBuf]) -> PackageLoadReport {
+        let mut report = PackageLoadReport {
+            registered: Vec::new(),
+            failures: Vec::new(),
+        };
+        for directory in directories {
+            let result = (|| {
+                let absolute = self.authorize_package_directory(directory)?;
+                let registered = self
+                    .shared
+                    .state()
+                    .artifacts
+                    .iter()
+                    .find_map(|(id, artifact)| {
+                        (artifact.directory.as_ref() == Some(&absolute)).then(|| PackageInfo {
+                            directory: absolute.clone(),
+                            manifest: artifact.manifest.clone(),
+                            artifact: *id,
+                        })
+                    });
+                match registered {
+                    Some(registered) => Ok(registered),
+                    None => self.register(&absolute),
+                }
+            })();
+            match result {
+                Ok(package) => report.registered.push(package),
+                Err(error) => report.failures.push(PackageLoadFailure {
+                    directory: directory.clone(),
+                    error,
+                }),
+            }
+        }
+        report
+    }
+
+    fn enqueue_assembly(
+        &mut self, request: AssemblyRequest,
+    ) -> Result<Operation<EnabledPlugins>, ManagementError> {
+        let plan = self.assemble(request)?;
+        let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
+        let order = plan.initialization_order().to_vec();
+        let reused = plan.reused().to_vec();
+        Ok(self.enqueue_activation(plan.into_specs(), move |ids| {
+            let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
+            let stop_order = order
+                .into_iter()
+                .rev()
+                .map(|name| {
+                    let id = instances[&name];
+                    (name, id)
+                })
+                .collect();
+            EnabledPlugins {
+                instances,
+                stop_order,
+                reused,
+            }
+        })?)
+    }
+
     /// Assemble and activate an authorized request, driving on this future's polls.
     /// This also progresses other queued work; it performs no package/config IO.
     ///
@@ -245,27 +359,9 @@ impl Kernel {
     pub async fn enable(
         &mut self, request: AssemblyRequest,
     ) -> Result<EnabledPlugins, ManagementError> {
-        let plan = self.assemble(request)?;
-        let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
-        let order = plan.initialization_order().to_vec();
-        let reused = plan.reused().to_vec();
-        let operation = self.activate(plan.into_specs())?;
+        let operation = self.enqueue_assembly(request)?;
         self.drive().await;
-        let ids = operation.wait().await?;
-        let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
-        let stop_order = order
-            .into_iter()
-            .rev()
-            .map(|name| {
-                let id = instances[&name];
-                (name, id)
-            })
-            .collect();
-        Ok(EnabledPlugins {
-            instances,
-            stop_order,
-            reused,
-        })
+        Ok(operation.wait().await?)
     }
 
     /// Attempt only this receipt's new IDs, in reverse initialization order.

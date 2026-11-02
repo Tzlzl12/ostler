@@ -168,6 +168,7 @@ impl Kernel {
             });
         }
         for id in existing {
+            self.authorize_existing(id)?;
             let snapshot = self.snapshot(id)?;
             if snapshot.phase != Phase::Running {
                 return Err(Error::Revoked.into());
@@ -267,6 +268,7 @@ impl Kernel {
                     .insert(dependency.alias.clone(), provider.identity.target.clone());
                 if let Some(next) = provider.start {
                     if !selected[next] {
+                        self.authorize_dependency_start(&candidates[next].name)?;
                         selected[next] = true;
                         pending.push_back(next);
                     }

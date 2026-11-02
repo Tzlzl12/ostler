@@ -3,11 +3,10 @@
 use std::{
     io::{self, Write},
     path::PathBuf,
-    time::Duration,
 };
 
 use futures::executor::block_on;
-use kernel::{Kernel, LimitAllowance, Limits, RuntimeConfig};
+use kernel::{BehaviorPolicy, Kernel};
 
 const USAGE: &str =
     "usage: interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]";
@@ -41,36 +40,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     }
 
-    let config = RuntimeConfig::read(config_path)?;
-    // The host defines defaults and explicitly permits file requests. These maxima
-    // bound only file overrides, not trusted defaults or total process resources.
-    let defaults = Limits::default();
-    let allowed = LimitAllowance {
-        max_instances: Some(128),
-        queue_capacity: Some(64),
-        call_timeout: Some(Duration::from_secs(10)),
-        max_payload_bytes: Some(128 * 1024),
-        memory_bytes: Some(16 * 1024 * 1024),
-        max_history: Some(256),
-    };
-    let limits = config.resolve_limits(&defaults, &allowed)?;
-    let mut kernel = Kernel::new(limits)?;
-    let loaded = kernel.load_packages(&config.packages);
-    if !loaded.is_success() {
-        for failure in loaded.failures {
-            eprintln!(
-                "{}",
-                format!("{}: {}", failure.directory.display(), failure.error).escape_debug()
-            );
-        }
-        return Err(
-            "some directory packages could not be registered; no plugins were enabled".into(),
-        );
-    }
+    // Program-side configuration grants behavior, not a duplicate parameter table.
+    let policy = BehaviorPolicy::default()
+        .allow_config_read()
+        .allow_package_loading()
+        .allow_dependency_start();
+    let (mut kernel, startup) = Kernel::builder()
+        .policy(policy)
+        .config_file(config_path)
+        .prepare()?;
 
     block_on(async {
-        let request = config.assembly_request(&kernel)?;
-        let enabled = kernel.enable(request).await?;
+        kernel.drive().await;
+        let enabled = startup.wait().await?;
         // Save call errors until after all of this batch's cleanups were attempted.
         let response: Result<Vec<u8>, Box<dyn std::error::Error>> = async {
             let id = enabled

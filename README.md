@@ -23,8 +23,10 @@ src/
   assembly.rs            授权候选选择、依赖展开及无副作用装配计划
   kernel.rs                       制品/实例状态、准入、FIFO 队列和宿主驱动
   kernel/management.rs            同一 Kernel 的目录登记查询与批次操作
-  kernel/management/config.rs     可选 TOML 文档解析、路径及授权输入转换
-  kernel/management/config/limits.rs  文件资源请求、程序许可及无副作用核准
+  kernel/management/config.rs     源中立运行配置、参数解析与装配转换
+  kernel/management/config/builder.rs  一次性准备并交回 Kernel 和启动操作
+  kernel/management/config/limits.rs  参数请求及可选的宿主覆盖约束
+  kernel/management/policy.rs     程序侧行为授权，不从运行文档反序列化
   kernel/management/package.rs    目录包限长读取与不可变描述
   kernel/lifecycle.rs             依赖计划、批次提交、失败收尾及停止
   runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
@@ -39,7 +41,7 @@ tests/                   子代理编写的集成测试与真实 guest 夹具
 
 核心先保持一个宿主 crate；SDK 单独成包是因为它面向独立 guest 编译。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
-Kernel 是唯一公共运行时所有者，不另套 Manager。目录登记来源作为可选元数据随制品一次插入；包查询派生自同一份制品状态。RuntimeConfig 是输入文档，LimitOverrides 是文件资源请求，LimitAllowance 是程序许可，Limits 是有效运行选项；这些值和 AssemblyRequest／EnabledPlugins 输入与回执均不另建运行时。
+Kernel 是唯一公共运行时所有者，不另套 Manager。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
 ## 构建
 
@@ -152,28 +154,19 @@ package = { id = "example.uppercase", version = "1.0.0" }
 在应用自己的 async 流程中使用；只有一个 Kernel：
 
 ```rust
-use std::time::Duration;
-use kernel::{Kernel, LimitAllowance, Limits, RuntimeConfig};
+use kernel::{BehaviorPolicy, Kernel};
 
-let config = RuntimeConfig::read("runtime.toml")?;
-let defaults = Limits::default();
-let allowed = LimitAllowance {
-    max_instances: Some(128),
-    queue_capacity: Some(64),
-    call_timeout: Some(Duration::from_secs(10)),
-    max_payload_bytes: Some(128 * 1024),
-    memory_bytes: Some(16 * 1024 * 1024),
-    max_history: Some(256),
-};
-let limits = config.resolve_limits(&defaults, &allowed)?;
-let mut kernel = Kernel::new(limits)?;
-let loaded = kernel.load_packages(&config.packages);
-if !loaded.is_success() {
-    return Err(format!("package registration failures: {:?}", loaded.failures).into());
-}
-let request = config.assembly_request(&kernel)?;
-let enabled = kernel.enable(request).await?;
-// 用 enabled.instance(name) 找到本批 ID，直接在 kernel 上 submit / drive。
+let policy = BehaviorPolicy::default()
+    .allow_config_read()
+    .allow_package_loading()
+    .allow_dependency_start();
+let (mut kernel, startup) = Kernel::builder()
+    .policy(policy)
+    .config_file("runtime.toml")
+    .prepare()?; // 同步读取/编译并提交；此时还没有执行 guest
+kernel.drive().await;
+let enabled = startup.wait().await?;
+// 用 enabled.instance(name) 找到本批 ID，再 capability / submit / drive。
 // 调用失败时也应显式尝试停止，完整写法见 examples/interaction.rs。
 let stopped = kernel.stop_batch(&enabled).await;
 if !stopped.is_success() {
@@ -181,15 +174,17 @@ if !stopped.is_success() {
 }
 ```
 
-- **只登记无需根或配置对象**：直接 `kernel.load_packages(paths)` 即可。它逐项返回报告，没有外层 Result；`register(path)` 是单项可失败入口，均不启动实例。
-- `RuntimeConfig` 可只含 `packages`，允许 roots 缺少/为空；调用 `assembly_request(&kernel)` 表达启用意图时才要求根。语法、未知字段、重复名及非法名称仍严格检查。
+- **只登记无需根或配置对象**：直接 `kernel.load_packages(paths)` 即可；受限 Kernel 会先检查目录授权。它逐项返回报告，没有外层 Result；`register(path)` 是单项可失败入口，均不启动实例。
+- `RuntimeConfig` 可只含 `packages`，允许 roots 缺少/为空。Builder / `configure` 此时只登记，返回已完成的空启动回执；独立 `assembly_request` 仍要求非空根。语法、未知字段、重复名及非法名称严格检查。
 - 输入转换只查询现有登记和运行快照，不读取或登记文档里的 `packages`。需要检查计划时使用 `kernel.assemble(config.assembly_request(&kernel)?)`；也可完全不使用此文件格式，直接构造现有 `AssemblyRequest`。
 - `packages` 只是读取来源；`instances` 才是本次允许按需启动的新候选，未选候选不启动。登记包不意味着授权，插件自己的清单不能授予权限。
 - **两种安装入口不混同**：目录 `register` 按 id 和精确版本拒绝重复，不同版本可并存，不选择“最新”；裸字节 `install` 保留可重复清单身份的原有行为，不占用目录身份，也不出现在包查询中。
 - `register` 后读取的是快照，修改磁盘文件不会更新已有制品。`packages()` 按包身份排序，`package(&PackageId)` 只查确切的目录登记，不表示实例已就绪。
-- `allow_existing = ["keeper"]` 按运行中实例名授权旧提供者；只有 Running 可以复用。`bindings = { uppercase = "formatter" }` 放在消费者的 `[[instances]]` 表中，显式选择范围内的新／旧实例；不合格直接失败，不回退。
+- `allow_existing = ["keeper"]` 表达复用请求，转换时固定为 Running 实例的代际 ID，不是自我授权。受限 Kernel 还需程序用 `kernel.grant_existing(id)` 授予具体就绪 ID，或构造时用 `allow_existing_instances()` 允许复用；装配及直接 activate 都检查。`bindings` 显式选择本次请求范围内的新／旧实例，不合格不回退。
 - `RuntimeConfig::read(path)` 把相对包路径解析到给定配置文件的父目录；`parse(text)` 保留原路径，后续相对 IO 按调用时工作目录解释。所有来源都是显式列表，不扫描相邻目录。
 - 目录登记同步读盘、校验和编译，不运行 guest。批量登记**不是原子事务**，成功项保留，必须检查失败；不复制、修改或删除包，也不保存安装数据库。
+- `configure(config)` 统一处理已存在 Kernel 的参数兼容性、包登记、装配与提交，返回 `Operation<EnabledPlugins>` 而不驱动。同绝对目录复用已登记快照，不再读取文件；独立 `register` 仍拒绝重复身份，不同目录的同身份也不会被偷偷替换。
+- 配置加载失败返回 `PackageLoadingFailed(report)`，已有 Kernel 保留成功登记且不提交激活；新建 prepare 失败则释放尚未执行 guest 的临时 Kernel，报告中的 ID 不再可用。后续装配失败也不承诺回滚制品登记。
 - `enable(AssemblyRequest)` / `stop_batch(&EnabledPlugins)` 便捷 future 在宿主轮询时驱动 Kernel，也会推进其他已排队工作，不创建后台线程或绑定执行器。低层 `assemble` / `activate` / `stop(id)` / `poll` / `drive` 保留，未强制经过文件文档。
 - 提交后丢 future 不取消工作；可继续驱动并通过实例快照恢复管理。停止 future 丢弃时尚未提交的后续停止不会自动补发，可持回执重试。
 - 启用回执只记录本批新实例和实际复用信息。`stop_batch` 按本批逆初始化顺序逐项尝试并报告结果，不停止复用提供者或外部消费者，不隐式级联。回执 Drop 不停止。
@@ -197,14 +192,17 @@ if !stopped.is_success() {
 
 ### 程序与文件的配置职责
 
-程序定义支持的机制、默认值、合法性/生效规则和最终控制权；文件只表达允许的选择与参数。不按“底层/高层”机械划分。以后新增普通选项也遵循这条规则，而不是只往 TOML 塞一个字段。
+**程序侧授权行为，运行配置给出选择和参数。** 普通应用不再必须复制一份参数默认表及逐项许可表；也不限制参数只能从文件提供。
 
-- 宿主决定配置来源和读取时机。库提供显式 `RuntimeConfig::read(path)` / `parse(text)`；Kernel 不保存配置路径，`new` 不读文件、不登记或自动启用插件。执行器、宿主能力实现和日志接收方式仍由应用掌握。
-- `LimitOverrides` 只有六个可选请求；文件不能给自己授权。`LimitAllowance` 不反序列化，`Default` 全部为 None，表示不允许覆盖；程序用 Some(最大值) 逐项开放。
-- `resolve_limits(&defaults, &allowed)` 返回新的有效 Limits，三个输入均不变；先检查 defaults、请求值和许可，再交 Kernel 构造。它不检查包/启用根，不读盘、创建 Engine、预约或启动。
-- 省略或空 `[limits]` 保留程序 defaults 的完整值（包括 Duration 亚毫秒精度）；明确填写即需要许可，即便与默认值相同。超过许可报错，不静默截断。
-- **许可只约束文件请求，不是对程序 defaults 的第二个全局上限。** 程序可选择比文件许可更大的可信默认值，省略时仍保留它。它也不是宿主进程的硬资源保障。
-- parse/read 检查已知非法值和文档结构，但不批准权限。`assembly_request` / `enable` 不暗中应用 limits；读取另一个文件也不更新已有 Kernel。
+- `BehaviorPolicy::default()` 拒绝配置读取、目录加载、额外依赖启动及 Existing 复用。通过 `allow_config_read`、`allow_package_loading` 或 `allow_package_directory`、`allow_dependency_start`、`allow_existing_instances` 明确授权。运行文档不接受这些授权字段；授权方法累加，不会收窄此前较宽的授权。
+- `Kernel::with_policy(limits, policy)` 捕获程序初始策略；Builder 同样默认拒绝未授予行为。实例就绪后可用 `kernel.grant_existing(id)` 为后续请求追加精确授权，拒绝跨 Kernel 或 Ended ID，不能由配置触发，不传给同名新代际。低层 `Kernel::new(Limits)` 保留宿主直接控制操作的原有权限，不应作为受限 Kernel 的替代入口交给低信任调用者。
+- 目录授权按捕获的绝对路径精确匹配，不 canonicalize、不扫描，不承诺符号链接隔离或 OS 文件沙箱。相对 grant 在构造 Kernel 时固定；目录登记也固定为绝对路径。
+- 自动依赖许可约束装配额外加入的非根新实例：即使显式 bind 到它，未列 root 仍需许可。两个实例都在 roots，或宿主直接提交完整 `activate(specs)`，不属于自动补充启动。Existing 必须独立获准。驱动、清理及在途调用不会被启动策略阻断。
+- `config_file(path)` 由库在 prepare 中读取，并检查行为许可；`.config(RuntimeConfig)` 接受宿主原生值，不读取配置文件。独立 `RuntimeConfig::read` 是宿主显式 IO 辅助，不是全进程的权限沙箱。两种来源不能同时提供，冲突直接报错、不回退。
+- 宿主可把 RuntimeConfig 作为自己配置系统的字段反序列化，然后通过 `.config(value)` 接入。内存值若含相对包路径，宿主应先按自己文件的位置解析；本库在准备时捕获路径，不在 guest 执行时重新解释。
+- `config.resolve_limits()` 使用库默认并接受合法参数；高级宿主可用 `resolve_limits_with(&defaults, Option<&LimitAllowance>)`。Builder 的 `.limits(defaults)` / `.limit_allowance(policy)` 也都是可选项，不是普通宿主的必填表。
+- `None` 表示没有附加参数策略；`Some(LimitAllowance::default())` 则拒绝所有显式请求。选用策略后，显式值即使等于默认也要批准，超限报错不截断；缺省保留完整默认值，包括 Duration 亚毫秒精度。
+- `Kernel::limits()` 查询实际执行值。已有 Kernel 的 `configure` 以当前值为省略基准，显式请求核准后若不同就报 `RequiresNewKernel`，在任何包文件读取前失败；不会忽略参数或在线修改全局限额。独立的 `assembly_request` / `enable` 仍不暗中应用参数。
 
 | 文件 `[limits]` 字段 | 作用范围／单位 | `Limits::default()` 示例值 | 显式 0 |
 | --- | --- | --- | --- |
@@ -215,13 +213,13 @@ if !stopped.is_success() {
 | memory_bytes | 每个线性内存／字节，不是 Store 或进程总量 | 8388608 | 非法 |
 | max_history | 额外保留的终止诊断条数 | 128 | 不保留 |
 
-缺省实际使用传入的 defaults，不会在文件解析层重复填上表常量。程序侧期限许可使用 `Duration`；`LimitExceeded` 的时间数值以 ns 报告，以免丢失许可中的亚毫秒精度。
+省略实际使用该入口的完整默认值，不在文件解析层重复填写上表常量。高级许可的期限使用 Duration；LimitExceeded 时间数值以 ns 报告，保留亚毫秒精度。
 
-文件未知字段、负数、错误类型和超目标整数范围返回 ConfigSyntax；四项非法零返回 InvalidLimit；未许可返回 LimitNotAllowed；超许可返回 LimitExceeded（字段、请求、最大值及单位）。非法程序 defaults 返回 Kernel(InvalidLimits)。当前 toml 依赖可无损接受超过 i64 但仍适合目标 usize/u64 的正整数，不附加另一个隐含 i64 限额。任意 u64 毫秒都可表示为 Duration，实际 root 仍由 submit 检查 Instant 截止时间的可表示范围。
+未知字段、负数、错误类型和超目标整数范围返回 ConfigSyntax；四项非法零返回 InvalidLimit。只有启用附加许可时才可能返回 LimitNotAllowed / LimitExceeded。行为拒绝是结构化 `Error::BehaviorDenied`，与参数非法和文件 IO 错误区分。
 
-其余八项（制品/组件/方法/句柄额度、fuel/让出间隔、嵌套/委托预算）继续由代码中的 Limits 决定，不能写入 `[limits]`。资源机制本身并未增强：消息检查仍有 lift 后检查边界，memory_bytes 不覆盖编译/宿主分配，deadline 不是硬抢占。
+**可选 LimitAllowance 只约束显式参数请求，不是全局硬上限。** 省略时可信默认可高于它；实际内存/fuel等执行限制仍由 Kernel/Wasmtime 应用。降低参数也不保证可运行：期限 0 会立即到期，过低内存可能无法初始化。
 
-程序化宿主可一直使用 `Kernel::new(Limits)`，不需要配置文档、许可对象或文件路径。手工构造 RuntimeConfig 时，新增 limits 字段可通过 `..RuntimeConfig::default()` 保持省略语义。
+其余八项本期未加入文件表；仍可经原生 Limits 提供，但这不是把它们永久定义成“程序行为权限”。消息检查仍有 lift 后边界，内存参数不覆盖编译/宿主分配，期限不是硬抢占。目录发现、格式重设计、业务参数、下载和热重载不属于本轮。
 
 
 ### 异步基础设施

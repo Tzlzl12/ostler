@@ -14,6 +14,13 @@ pub enum FaultKind {
 pub enum Error {
     #[error("invalid limits: {0}")]
     InvalidLimits(String),
+    #[error("invalid behavior policy: {0}")]
+    InvalidPolicy(String),
+    #[error("host denied {behavior} ({target:?})")]
+    BehaviorDenied {
+        behavior: &'static str,
+        target: Option<String>,
+    },
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
     #[error("component ABI mismatch: {0}")]
