@@ -1,0 +1,15 @@
+[package]
+name = "kernel-policy-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Compile-time behavior policy input for kernel"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+syn = "3"
+toml = "1"

@@ -1,0 +1,4 @@
+config_read = true
+package_loading = true
+dependency_start = true
+existing_instances = true

@@ -3,7 +3,7 @@
 这里的宿主是库的消费者，不接管你的应用主循环。两个插件分别编译为独立 Wasm 组件，宿主只用 `kernel` 公共 API，插件只用 `kernel-sdk`。
 
 - `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
-- `interaction`：读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
+- `interaction`：用编译期宿主策略授权行为，再读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
 - `componentize`：复用 `wit-component` 将 SDK core module 编码为组件，不负责下载安装或生成业务声明。
 
 ## 从零构建并运行
@@ -113,7 +113,17 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 
 ## 程序限制行为，运行配置填写参数
 
-`interaction.rs` 只授予配置文件读取、显式包目录加载和额外依赖启动，不再填写同名参数默认表及六项许可表。运行值来自文档，省略使用库默认。授权不来自运行文档，未知的行为授权字段会被拒绝。
+`interaction.rs` 通过 [`host-policy.toml`](host-policy.toml) 在编译期授予配置文件读取、显式包目录加载和额外依赖启动，不授予 Existing 复用。运行参数仍来自另一个文件 `runtime.toml`，省略使用库默认；不需要第二张同名参数许可表。
+
+```rust
+let policy = kernel::behavior_policy!("examples/host-policy.toml");
+```
+
+这个源路径相对调用包的 Cargo.toml，不相对 `interaction.rs` 或运行期 cwd。无需宿主 `build.rs`；坏策略直接导致编译失败，修改后须重编译。已构建二进制运行时不读取策略源，但 `cargo run` 会先进行构建检查。
+
+策略只含四项：`config_read`、`dependency_start`、`existing_instances` 为布尔值，`package_loading` 可为布尔值或精确目录列表。缺省拒绝，未知字段报编译错误。目录列表的相对路径仍在 Kernel 构造时按运行期 cwd 固定，不按策略源位置解释。Rust 函数入口保留，也可在宏后调用 `allow_*` 追加授权，但不能收窄已有授权。
+
+这个策略是宿主构建输入，不是交给运行用户自我授权的配置；运行文档仍拒绝行为授权字段。实例 ID 必须在运行期生成，因此精确授权仍用 `kernel.grant_existing(id)`。
 
 - Builder 默认拒绝未授权行为；文件请求不能打开这些权限。示例允许所有显式包路径，不扫描、不下载，也不授予 Existing 复用。需要更窄范围时可用 `allow_package_directory(path)`。
 - 文件与 `.config(RuntimeConfig)` 使用同一参数规则；后者接受宿主已有配置系统的值，不另读配置文件。
@@ -179,7 +189,7 @@ if !stopped.is_success() {
 ## 检查
 
 ```sh
-cargo test --locked -j2 --test management --test library_examples
+cargo test --locked -j2 --test management --test library_examples --test compiled_policy
 cargo clippy --workspace --all-targets --locked -j2 -- -D warnings
 cargo fmt --all --check
 cargo fmt --manifest-path examples/plugins/Cargo.toml --all --check

@@ -1,0 +1,13 @@
+[package]
+name = "policy-reexport"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+kernel = { path = "../../.." }
+
+[profile.dev]
+debug = 1

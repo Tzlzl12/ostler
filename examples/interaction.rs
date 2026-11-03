@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::{BehaviorPolicy, Kernel};
+use kernel::Kernel;
 
 const USAGE: &str =
     "usage: interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]";
@@ -40,11 +40,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     }
 
-    // Program-side configuration grants behavior, not a duplicate parameter table.
-    let policy = BehaviorPolicy::default()
-        .allow_config_read()
-        .allow_package_loading()
-        .allow_dependency_start();
+    // Parsed during compilation; this file is not read when the host runs.
+    let policy = kernel::behavior_policy!("examples/host-policy.toml");
     let (mut kernel, startup) = Kernel::builder()
         .policy(policy)
         .config_file(config_path)

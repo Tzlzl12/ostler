@@ -28,7 +28,8 @@ impl<T: Ord> Scope<T> {
     }
 }
 
-/// Program-side grants. This value cannot be supplied by a runtime document.
+/// Program-side grants, built with Rust calls or the `behavior_policy!` macro.
+/// Runtime configuration documents cannot supply or change this authority.
 ///
 /// Default denies configuration-file reads, directory loading, automatic new
 /// dependencies, and reuse. A Kernel captures its own initial snapshot; only

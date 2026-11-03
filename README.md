@@ -35,11 +35,12 @@ src/
   main.rs                附带的单组件 CLI，不是库的必需入口
 wit/plugin.wit           唯一的固定动态交换协议
 sdk/                     独立 guest 的 Rust 作者接口
+policy-macros/           仅在编译期解析宿主策略、生成现有授权调用
 examples/                可运行宿主、组件打包入口和独立 SDK 插件
 tests/                   子代理编写的集成测试与真实 guest 夹具
 ```
 
-核心先保持一个宿主 crate；SDK 单独成包是因为它面向独立 guest 编译。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
+核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`policy-macros` 单独成包是 Rust 过程宏的编译要求，仅适配构建输入、不依赖 Wasmtime，也不增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
 Kernel 是唯一公共运行时所有者，不另套 Manager。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
@@ -222,6 +223,40 @@ if !stopped.is_success() {
 其余八项本期未加入文件表；仍可经原生 Limits 提供，但这不是把它们永久定义成“程序行为权限”。消息检查仍有 lift 后边界，内存参数不覆盖编译/宿主分配，期限不是硬抢占。目录发现、格式重设计、业务参数、下载和热重载不属于本轮。
 
 
+### 可选的编译期策略文件
+
+行为策略既可以继续用 Rust 函数构造，也可以使用下面的编译期宏，无需宿主编写 `build.rs`：
+
+```rust
+let policy = kernel::behavior_policy!("host-policy.toml")
+    .allow_dependency_start(); // 可选：像函数入口一样继续追加授权
+let (mut kernel, startup) = kernel::Kernel::builder()
+    .policy(policy)
+    .config_file("runtime.toml")
+    .prepare()?;
+kernel.drive().await;
+let enabled = startup.wait().await?;
+```
+
+`host-policy.toml` 是**宿主构建输入**，不等于运行用户的 `runtime.toml`：
+
+```toml
+config_read = true
+package_loading = ["./trusted-plugin-packages"]
+dependency_start = true
+existing_instances = false
+```
+
+- 四项缺省均拒绝。`package_loading` 可以是布尔值或目录字符串列表；`true` 允许任意显式目录，`false` / `[]` 不授权，列表只允许列出目录。它不会扫描目录。
+- 源文件路径相对**调用包的 Cargo.toml 所在目录**，不相对 Rust 源文件；也接受显式绝对源路径。编译期读取、解析和校验，坏语法、未知字段、错误类型、空目录、缺文件、非普通文件、非 UTF-8 或超过 64 KiB 会编译失败。
+- Cargo 跟踪策略文件：修改后要重新编译。已经构建的二进制不再读取它；不是 `include_str!` 后运行期解析，也不支持策略热更新。
+- 目录授权字符串原样保留，相对目录在 **Kernel 构造时**按运行期工作目录固定，与 `allow_package_directory` 相同；不会绑定构建机器的绝对目录。
+- 宏返回普通 `BehaviorPolicy`，不是可用于 `const POLICY` 的常量值。可追加 `allow_*`，不能靠追加收紧权限；精确代际 ID 仍须在实例 Running 后由宿主调用 `grant_existing`。
+- 宏不接受运行参数、包名单或实例 ID，也不让运行用户文件获得授权能力。构建输入应可信且稳定，不承诺并发替换文件的原子快照。
+
+实际源文件和宿主见 [`examples/host-policy.toml`](examples/host-policy.toml)、[`examples/interaction.rs`](examples/interaction.rs)。
+
+
 ### 异步基础设施
 
 内核使用 smol 生态的独立子库 `async-lock`、`event-listener` 和 `futures-lite`：异步锁管理执行槽，通知等待处理忙槽和停止预约，`yield_now` 只用于每条 root 完成后的主动让出。条件等待采用先监听再检查状态，槽解锁、预约释放和排队取消都会唤醒等待者，不靠反复自唤醒检查条件。
@@ -314,3 +349,5 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 - `records/pi/reports/2026-11-01-kernel-boundaries-report.md`
 - `records/pi/discussions/2026-11-01-configuration-boundaries.md`
 - `records/pi/reports/2026-11-01-configuration-boundaries-report.md`
+- `records/pi/discussions/2026-11-03-compile-time-policy.md`
+- `records/pi/reports/2026-11-03-compile-time-policy-report.md`

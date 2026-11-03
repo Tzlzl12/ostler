@@ -1,0 +1,13 @@
+[package]
+name = "policy-renamed-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+host = { package = "kernel", path = "../../.." }
+
+[profile.dev]
+debug = 1

@@ -1,0 +1,12 @@
+# Trusted host build input, NOT the runtime user's parameter document.
+# Parsed and checked by kernel::behavior_policy! during compilation.
+# All omitted grants default to false. This matches the former function chain.
+config_read = true
+package_loading = true
+dependency_start = true
+existing_instances = false
+
+# For a narrower directory grant, replace package_loading=true with a list.
+# Directory strings are preserved: relative grants use the Kernel's runtime cwd,
+# not this source file's directory or the build machine's absolute directory.
+# package_loading = ["./trusted-plugin-packages"]

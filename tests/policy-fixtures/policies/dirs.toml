@@ -1,0 +1,7 @@
+config_read = false
+package_loading = [
+  "target/policy-fixture-packages/counter",
+  "target/policy-fixture-packages/caller",
+]
+dependency_start = true
+existing_instances = false
