@@ -29,6 +29,7 @@ src/
   kernel/management/policy.rs     程序侧行为授权，不从运行文档反序列化
   kernel/management/package.rs    目录包限长读取与不可变描述
   kernel/lifecycle.rs             依赖计划、批次提交、失败收尾及停止
+  kernel/profiler.rs              可选生命周期记录、有界存储和宿主快照
   runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
   operation.rs           操作观察者、结果及排队取消
   error.rs               调用方可区分的错误
@@ -75,6 +76,7 @@ cargo run --locked -j2 --example minimal
 | --- | --- |
 | [`minimal`](examples/minimal.rs) | 单个真实插件的安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 读取运行时配置及目录包，自动装配、互调并显式停止；源码不指定插件名单 |
+| [`profiler`](examples/profiler.rs) | 宿主启用生命周期观测、读取结构化快照并自行展示，失败后仍可查询 |
 | [`componentize`](examples/componentize.rs) | 用已有编码器将 SDK core Wasm 包装为组件 |
 | [`plugins/`](examples/plugins/) | 可独立编译的 uppercase、greeter 两个 SDK 插件及清单 |
 
@@ -255,6 +257,43 @@ existing_instances = false
 - 宏不接受运行参数、包名单或实例 ID，也不让运行用户文件获得授权能力。构建输入应可信且稳定，不承诺并发替换文件的原子快照。
 
 实际源文件和宿主见 [`examples/host-policy.toml`](examples/host-policy.toml)、[`examples/interaction.rs`](examples/interaction.rs)。
+
+
+### 可选的生命周期观测原型
+
+观测默认关闭，只能由宿主程序显式启用，不增加运行配置或授权字段：
+
+```rust
+use kernel::{Kernel, Profiler};
+
+let profiler = Profiler::default();
+let prepared = Kernel::builder()
+    .profiler(profiler.clone())
+    .prepare(); // 无配置也可准备 Kernel，随后使用 install / assemble / activate
+// prepared 即使失败，profiler 仍保有已发生的观测。成功后应用仍需显式驱动。
+let snapshot = profiler.snapshot();
+for record in &snapshot.completed {
+    let wall_elapsed = record.elapsed(snapshot.captured_at);
+    // 宿主用 phase、session/operation、对象 ID、outcome 绘制表格或时间线。
+    let _ = wall_elapsed;
+}
+```
+
+- `.profiler(...)` 不改变 Builder 默认拒绝行为的策略；需要读文件、加载目录或补充依赖时仍须 `.policy(...)` 授权。`Kernel::new` / `with_policy` 保持原有不采集行为。
+- 覆盖 prepare/configure、Engine 创建、文件读取与校验、编译/ABI、装配候选与依赖展开/图校验、激活执行前复核、每实例启动总历时及实例化/init、Ready/Publish 标记、回滚与停止总量。InstanceStart 结束于 Ready，不含等待本批统一发布的时间。编译只归属制品，init 归属实例代际；阶段失败不会把此前已成功阶段改成失败。目录快照复用标记为 Reused，不伪造一次零耗时编译。
+- **全部是单调时钟历时，不是 CPU、guest 自身时间或纯内核开销。** QueueWait 是提交到首次推进（或驱动处理取消），含宿主尚未驱动的时间。异步阶段含再次轮询前的间隔、其他工作的交错和依赖调用。父阶段包含子阶段，不直接累加；Ready/Binding 是标记，不作为性能分项求和。
+- session 区分构造尝试，包括构造失败；operation 分组真实连续操作。parent 表示时间包含；submitted_by 表示异步工作的提交来源，提交阶段可以先结束。低层 assemble().into_specs() 再 activate 不推测来源关联。Binding 的 Candidate 是计划名称，Instance 是解析后的代际 ID，不等于该提供者属于本批清理对象。
+- `Profiler` 是可克隆的宿主持有句柄，不是另一个 Manager。可共享给多个 Kernel，记录带 session 及可用的 kernel/制品/实例身份。失败临时 Kernel 或 Ended 诊断被释放后，这些身份只供诊断，不能保证再次查询对象成功。
+- 活动记录和完成记录分别按 ProfileOptions 有界（默认 64 / 256）。活动满则丢弃新记录并累计 dropped；完成满则淘汰最旧完成记录并累计 evicted；零容量合法。字符串标签最多 128 UTF-8 字节，不采集业务载荷、配置全文、完整路径或错误消息，错误详情仍通过原操作结果取得。父记录可能已淘汰，非零丢失计数表示报告可能不完整。
+- snapshot 是独立副本，完成项按结束顺序排列，不是增量游标；宿主自行轮询。采集与复制使用短互斥锁，不调用宿主回调、不安装全局 subscriber、不另建后台线程，但并非无锁或硬实时。每个入队操作另持有固定大小的观测上下文，不能用记录容量替代入口节流。
+- 丢弃 Operation 不取消工作。仅在驱动处理显式排队取消时记录 Cancelled；Kernel 在工作得到结果前被丢弃则为 Interrupted，不会代替 guest stop。没有捕获到的进程崩溃/OOM 不保证生成终态。
+- 首版不提供普通调用追踪、CPU/fuel 采样、内存统计、在线切换、增量游标或外部 trace 导出；不引入 tracing/OTel 依赖。公共观测 API 仍是原型。
+
+完整可运行消费者见 [examples/profiler.rs](examples/profiler.rs)。采集开销实验（不作为性能阈值）：
+
+```sh
+cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- --ignored --nocapture
+```
 
 
 ### 异步基础设施

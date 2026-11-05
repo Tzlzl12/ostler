@@ -29,6 +29,13 @@ use crate::{
 
 mod lifecycle;
 mod management;
+pub(crate) mod profiler;
+
+use profiler::ProfileContext;
+pub use profiler::{
+    ProfileBinding, ProfileOptions, ProfileOutcome, ProfilePhase, ProfileProvider, ProfileRecord,
+    ProfileSnapshot, Profiler,
+};
 
 pub use management::{
     BehaviorPolicy, EnabledPlugins, InstanceStopResult, KernelBuilder, LimitAllowance,
@@ -188,6 +195,7 @@ pub(crate) struct Shared {
     pub(crate) limits: Limits,
     policy: Mutex<BehaviorPolicy>,
     allowance: Option<LimitAllowance>,
+    pub(crate) profile: ProfileContext,
     state: Mutex<State>,
     lifecycle: AsyncMutex<()>,
     changed: Arc<Event>,
@@ -346,12 +354,17 @@ struct Request {
 impl Kernel {
     /// A low-level host explicitly controls each operation, preserving its authority.
     pub fn new(limits: Limits) -> Result<Self> {
-        Self::construct(limits, BehaviorPolicy::unrestricted(), None)
+        Self::construct(
+            limits,
+            BehaviorPolicy::unrestricted(),
+            None,
+            ProfileContext::default(),
+        )
     }
 
     /// Restrict this Kernel's directory loading, assembly and dependency reuse.
     pub fn with_policy(limits: Limits, policy: BehaviorPolicy) -> Result<Self> {
-        Self::construct(limits, policy, None)
+        Self::construct(limits, policy, None, ProfileContext::default())
     }
 
     /// Prepare configuration-driven work with explicit program-side grants.
@@ -361,36 +374,51 @@ impl Kernel {
 
     fn construct(
         limits: Limits, policy: BehaviorPolicy, allowance: Option<LimitAllowance>,
+        profile: ProfileContext,
     ) -> Result<Self> {
-        limits.validate()?;
-        let policy = policy.freeze()?;
-        let mut config = Config::new();
-        config.wasm_component_model(true).consume_fuel(true);
-        let engine = Engine::new(&config).map_err(|e| Error::Runtime(e.to_string()))?;
-        let shared = Shared {
-            engine,
-            limits,
-            policy: Mutex::new(policy),
-            allowance,
-            lifecycle: AsyncMutex::new(()),
-            changed: Arc::new(Event::new()),
-            state: Mutex::new(State {
-                kernel: NEXT_KERNEL.fetch_add(1, Ordering::Relaxed),
-                serial: 0,
-                artifacts: BTreeMap::new(),
-                instances: BTreeMap::new(),
-                history: VecDeque::new(),
-            }),
-        };
-        Ok(Self {
-            shared: Arc::new(shared),
-            work: FuturesUnordered::new(),
-        })
+        let guard = profile.begin(ProfilePhase::Construct);
+        let context = guard.context();
+        let result = (|| {
+            limits.validate()?;
+            let policy = policy.freeze()?;
+            let mut config = Config::new();
+            config.wasm_component_model(true).consume_fuel(true);
+            let engine = context.measure(ProfilePhase::EngineCreate, || {
+                Engine::new(&config).map_err(|e| Error::Runtime(e.to_string()))
+            })?;
+            let kernel = NEXT_KERNEL.fetch_add(1, Ordering::Relaxed);
+            let shared = Shared {
+                engine,
+                limits,
+                policy: Mutex::new(policy),
+                allowance,
+                profile: profile.with_kernel(kernel).detached(),
+                lifecycle: AsyncMutex::new(()),
+                changed: Arc::new(Event::new()),
+                state: Mutex::new(State {
+                    kernel,
+                    serial: 0,
+                    artifacts: BTreeMap::new(),
+                    instances: BTreeMap::new(),
+                    history: VecDeque::new(),
+                }),
+            };
+            Ok(Self {
+                shared: Arc::new(shared),
+                work: FuturesUnordered::new(),
+            })
+        })();
+        guard.finish_result(&result);
+        result
     }
 
     /// Effective execution values, not an override permission table.
     pub fn limits(&self) -> &Limits {
         &self.shared.limits
+    }
+
+    pub(crate) fn profile_context(&self) -> &ProfileContext {
+        &self.shared.profile
     }
 
     /// Authorize this running incarnation for subsequent reuse requests.
@@ -439,35 +467,49 @@ impl Kernel {
     /// Validate and compile bytes, without executing the component. This is a
     /// synchronous admission boundary; compilation is not covered by guest fuel.
     pub fn install(&mut self, manifest: Manifest, bytes: &[u8]) -> Result<ArtifactId> {
-        self.install_with_directory(manifest, bytes, None)
+        self.install_with_directory(manifest, bytes, None, &self.shared.profile.clone())
     }
 
     fn install_with_directory(
         &mut self, manifest: Manifest, bytes: &[u8], directory: Option<PathBuf>,
+        profile: &ProfileContext,
     ) -> Result<ArtifactId> {
-        manifest.validate()?;
-        self.shared
-            .check_size(bytes.len(), self.shared.limits.max_component_bytes)?;
-        if self.shared.state().artifacts.len() >= self.shared.limits.max_artifacts {
-            return Err(Error::ResourceLimit("artifacts".into()));
+        let guard = profile.begin(ProfilePhase::Install);
+        guard.name(&manifest.id);
+        let context = guard.context();
+        let result = (|| {
+            context.measure(ProfilePhase::ManifestValidate, || manifest.validate())?;
+            self.shared
+                .check_size(bytes.len(), self.shared.limits.max_component_bytes)?;
+            if self.shared.state().artifacts.len() >= self.shared.limits.max_artifacts {
+                return Err(Error::ResourceLimit("artifacts".into()));
+            }
+            let component = context.measure(ProfilePhase::Compile, || {
+                Component::new(&self.shared.engine, bytes).map_err(|e| Error::Abi(e.to_string()))
+            })?;
+            context.measure(ProfilePhase::AbiValidate, || {
+                Guest::validate(&self.shared.engine, &component)
+            })?;
+            let mut state = self.shared.state();
+            let id = ArtifactId {
+                kernel: state.kernel,
+                serial: state.next()?,
+            };
+            state.artifacts.insert(
+                id,
+                Artifact {
+                    manifest,
+                    component,
+                    directory,
+                },
+            );
+            Ok(id)
+        })();
+        if let Ok(id) = &result {
+            guard.artifact(*id);
         }
-        let component =
-            Component::new(&self.shared.engine, bytes).map_err(|e| Error::Abi(e.to_string()))?;
-        Guest::validate(&self.shared.engine, &component)?;
-        let mut state = self.shared.state();
-        let id = ArtifactId {
-            kernel: state.kernel,
-            serial: state.next()?,
-        };
-        state.artifacts.insert(
-            id,
-            Artifact {
-                manifest,
-                component,
-                directory,
-            },
-        );
-        Ok(id)
+        guard.finish_result(&result);
+        result
     }
 
     /// Inspect the authoritative declaration without running or changing a component.
@@ -500,35 +542,52 @@ impl Kernel {
     /// occurring after admission are reported by the returned operation.
     pub fn activate(&mut self, specs: Vec<InstanceSpec>) -> Result<Operation<Vec<InstanceId>>> {
         if specs.is_empty() {
+            self.shared
+                .profile
+                .begin(ProfilePhase::Activate)
+                .finish(ProfileOutcome::Failed);
             return Err(Error::InvalidManifest("empty activation plan".into()));
         }
-        self.enqueue_activation(specs, |ids| ids)
+        self.enqueue_activation(specs, |ids| ids, &self.shared.profile.clone())
     }
 
     fn enqueue_activation<T: Send + 'static>(
         &mut self, specs: Vec<InstanceSpec>,
-        publish: impl FnOnce(Vec<InstanceId>) -> T + Send + 'static,
+        publish: impl FnOnce(Vec<InstanceId>) -> T + Send + 'static, profile: &ProfileContext,
     ) -> Result<Operation<T>> {
+        let total = profile.clone().deferred().begin(ProfilePhase::Activate);
+        let context = total.context();
         for spec in &specs {
             for target in spec.bindings.values() {
-                if let crate::BindingTarget::Existing(id) = target {
-                    self.authorize_existing(*id)?;
+                if let crate::BindingTarget::Existing(id) = target
+                    && let Err(error) = self.authorize_existing(*id)
+                {
+                    total.finish(ProfileOutcome::Failed);
+                    return Err(error);
                 }
             }
         }
         let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
         if specs.is_empty() {
             completion.finish(Ok(publish(Vec::new())));
+            total.finish(ProfileOutcome::Success);
             return Ok(operation);
         }
+        let queue = context.begin(ProfilePhase::QueueWait);
         let shared = self.shared.clone();
         self.work.push(
             async move {
                 if !completion.start() {
+                    queue.finish(ProfileOutcome::Cancelled);
+                    total.finish(ProfileOutcome::Cancelled);
                     completion.finish(Err(Error::Cancelled));
                     return;
                 }
-                let result = lifecycle::activate(shared, specs).await.map(publish);
+                queue.finish(ProfileOutcome::Success);
+                let result = lifecycle::activate(shared, specs, context)
+                    .await
+                    .map(publish);
+                total.finish_result(&result);
                 completion.finish(result);
             }
             .boxed(),
@@ -599,7 +658,9 @@ impl Kernel {
 
     /// Refuse implicit cascading. An ended instance is an idempotent stop.
     pub fn stop(&mut self, instance: InstanceId) -> Result<Operation<()>> {
-        {
+        let total = self.shared.profile.begin(ProfilePhase::Stop);
+        total.instance(instance, "");
+        let admitted = (|| {
             let state = self.shared.state();
             if !state.instances.contains_key(&instance) {
                 return Err(Error::UnknownInstance);
@@ -608,16 +669,23 @@ impl Kernel {
             if !consumers.is_empty() && state.instances[&instance].phase != Phase::Ended {
                 return Err(Error::HasConsumers(consumers));
             }
+            Ok(())
+        })();
+        if let Err(error) = admitted {
+            total.finish(ProfileOutcome::Failed);
+            return Err(error);
         }
         let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
         let shared = self.shared.clone();
         self.work.push(
             async move {
                 if !completion.start() {
+                    total.finish(ProfileOutcome::Cancelled);
                     completion.finish(Err(Error::Cancelled));
                     return;
                 }
                 let result = lifecycle::stop(shared, instance).await;
+                total.finish_result(&result);
                 completion.finish(result);
             }
             .boxed(),

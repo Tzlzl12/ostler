@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::profiler::{ProfileContext, ProfileOutcome, ProfilePhase};
 use crate::{AssemblyError, AssemblyRequest, Error, InstanceId, Kernel, Manifest, Operation};
 
 mod config;
@@ -212,25 +213,43 @@ impl Kernel {
     pub fn register(
         &mut self, directory: impl AsRef<Path>,
     ) -> Result<PackageInfo, ManagementError> {
-        let directory = self.authorize_package_directory(directory.as_ref())?;
-        let manifest = Manifest::parse(&package::read_text(&directory.join("plugin.toml"))?)?;
-        let identity = PackageId {
-            id: manifest.id.clone(),
-            version: manifest.version.clone(),
-        };
-        if self.package(&identity).is_some() {
-            return Err(ManagementError::DuplicatePackage(identity));
-        }
-        let bytes = package::read_bytes(
-            &directory.join("plugin.wasm"),
-            self.shared.limits.max_component_bytes,
-        )?;
-        let artifact =
-            self.install_with_directory(manifest.clone(), &bytes, Some(directory.clone()))?;
-        Ok(PackageInfo {
-            directory,
-            manifest,
-            artifact,
+        self.register_profiled(directory.as_ref(), &self.shared.profile.clone())
+    }
+
+    fn register_profiled(
+        &mut self, directory: &Path, profile: &ProfileContext,
+    ) -> Result<PackageInfo, ManagementError> {
+        profile.observe(ProfilePhase::PackageLoad, |context| {
+            let directory = self.authorize_package_directory(directory.as_ref())?;
+            let text = context.measure(ProfilePhase::ManifestRead, || {
+                package::read_text(&directory.join("plugin.toml"))
+            })?;
+            let manifest =
+                context.measure(ProfilePhase::ManifestValidate, || Manifest::parse(&text))?;
+            let identity = PackageId {
+                id: manifest.id.clone(),
+                version: manifest.version.clone(),
+            };
+            if self.package(&identity).is_some() {
+                return Err(ManagementError::DuplicatePackage(identity));
+            }
+            let bytes = context.measure(ProfilePhase::ComponentRead, || {
+                package::read_bytes(
+                    &directory.join("plugin.wasm"),
+                    self.shared.limits.max_component_bytes,
+                )
+            })?;
+            let artifact = self.install_with_directory(
+                manifest.clone(),
+                &bytes,
+                Some(directory.clone()),
+                context,
+            )?;
+            Ok(PackageInfo {
+                directory,
+                manifest,
+                artifact,
+            })
         })
     }
 
@@ -268,28 +287,42 @@ impl Kernel {
     pub fn configure(
         &mut self, config: RuntimeConfig,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
-        config.validate()?;
-        let effective =
-            config.resolve_limits_with(&self.shared.limits, self.shared.allowance.as_ref())?;
-        if effective != self.shared.limits {
-            return Err(ManagementError::RequiresNewKernel);
-        }
-        let loaded = self.load_configuration_packages(&config.packages);
-        if !loaded.is_success() {
-            return Err(ManagementError::PackageLoadingFailed(Box::new(loaded)));
-        }
-        if config.roots.is_empty() {
-            return Ok(self.enqueue_activation(Vec::new(), |_| EnabledPlugins {
-                instances: BTreeMap::new(),
-                stop_order: Vec::new(),
-                reused: Vec::new(),
-            })?);
-        }
-        let request = config.assembly_request(self)?;
-        self.enqueue_assembly(request)
+        self.configure_profiled(config, &self.shared.profile.clone())
     }
 
-    fn load_configuration_packages(&mut self, directories: &[PathBuf]) -> PackageLoadReport {
+    fn configure_profiled(
+        &mut self, config: RuntimeConfig, profile: &ProfileContext,
+    ) -> Result<Operation<EnabledPlugins>, ManagementError> {
+        profile.observe(ProfilePhase::Configure, |context| {
+            config.validate()?;
+            let effective =
+                config.resolve_limits_with(&self.shared.limits, self.shared.allowance.as_ref())?;
+            if effective != self.shared.limits {
+                return Err(ManagementError::RequiresNewKernel);
+            }
+            let loaded = self.load_configuration_packages(&config.packages, context);
+            if !loaded.is_success() {
+                return Err(ManagementError::PackageLoadingFailed(Box::new(loaded)));
+            }
+            if config.roots.is_empty() {
+                return Ok(self.enqueue_activation(
+                    Vec::new(),
+                    |_| EnabledPlugins {
+                        instances: BTreeMap::new(),
+                        stop_order: Vec::new(),
+                        reused: Vec::new(),
+                    },
+                    context,
+                )?);
+            }
+            let request = config.assembly_request(self)?;
+            self.enqueue_assembly_profiled(request, context)
+        })
+    }
+
+    fn load_configuration_packages(
+        &mut self, directories: &[PathBuf], profile: &ProfileContext,
+    ) -> PackageLoadReport {
         let mut report = PackageLoadReport {
             registered: Vec::new(),
             failures: Vec::new(),
@@ -310,8 +343,13 @@ impl Kernel {
                         })
                     });
                 match registered {
-                    Some(registered) => Ok(registered),
-                    None => self.register(&absolute),
+                    Some(registered) => {
+                        let reused = profile.begin(ProfilePhase::PackageLoad);
+                        reused.artifact(registered.artifact);
+                        reused.finish(ProfileOutcome::Reused);
+                        Ok(registered)
+                    }
+                    None => self.register_profiled(&absolute, profile),
                 }
             })();
             match result {
@@ -328,26 +366,38 @@ impl Kernel {
     fn enqueue_assembly(
         &mut self, request: AssemblyRequest,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
-        let plan = self.assemble(request)?;
-        let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
-        let order = plan.initialization_order().to_vec();
-        let reused = plan.reused().to_vec();
-        Ok(self.enqueue_activation(plan.into_specs(), move |ids| {
-            let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
-            let stop_order = order
-                .into_iter()
-                .rev()
-                .map(|name| {
-                    let id = instances[&name];
-                    (name, id)
-                })
-                .collect();
-            EnabledPlugins {
-                instances,
-                stop_order,
-                reused,
-            }
-        })?)
+        self.enqueue_assembly_profiled(request, &self.shared.profile.clone())
+    }
+
+    fn enqueue_assembly_profiled(
+        &mut self, request: AssemblyRequest, profile: &ProfileContext,
+    ) -> Result<Operation<EnabledPlugins>, ManagementError> {
+        profile.observe(ProfilePhase::EnableSubmit, |context| {
+            let plan = self.assemble_profiled(request, context)?;
+            let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
+            let order = plan.initialization_order().to_vec();
+            let reused = plan.reused().to_vec();
+            Ok(self.enqueue_activation(
+                plan.into_specs(),
+                move |ids| {
+                    let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
+                    let stop_order = order
+                        .into_iter()
+                        .rev()
+                        .map(|name| {
+                            let id = instances[&name];
+                            (name, id)
+                        })
+                        .collect();
+                    EnabledPlugins {
+                        instances,
+                        stop_order,
+                        reused,
+                    }
+                },
+                context,
+            )?)
+        })
     }
 
     /// Assemble and activate an authorized request, driving on this future's polls.

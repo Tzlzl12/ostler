@@ -8,6 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{ManagementError, PackageId, package};
+use crate::kernel::profiler::{ProfileContext, ProfilePhase};
 use crate::{
     AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, Limits, Phase,
     manifest::validate_name,
@@ -72,6 +73,12 @@ impl RuntimeConfig {
     /// Synchronous, bounded file IO. Symlinks follow operating-system rules;
     /// relative paths use the given file's location, not its symlink target.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, ManagementError> {
+        Self::read_profiled(path, &ProfileContext::default())
+    }
+
+    pub(super) fn read_profiled(
+        path: impl AsRef<Path>, profile: &ProfileContext,
+    ) -> Result<Self, ManagementError> {
         let path = path.as_ref();
         let path = if path.is_absolute() {
             path.to_owned()
@@ -83,7 +90,11 @@ impl RuntimeConfig {
                 })?
                 .join(path)
         };
-        let mut config = Self::parse(&package::read_text(&path)?)?;
+        let text = profile.measure(ProfilePhase::ConfigurationRead, || {
+            package::read_text(&path)
+        })?;
+        let mut config =
+            profile.measure(ProfilePhase::ConfigurationValidate, || Self::parse(&text))?;
         let base = path.parent().expect("an absolute file path has a parent");
         for directory in &mut config.packages {
             if directory.is_relative() {

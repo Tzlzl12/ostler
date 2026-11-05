@@ -5,6 +5,7 @@
 - `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
 - `interaction`：用编译期宿主策略授权行为，再读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
 - `componentize`：复用 `wit-component` 将 SDK core module 编码为组件，不负责下载安装或生成业务声明。
+- `profiler`：读取相同运行配置，展示宿主持有的生命周期快照；成功或准备失败后都能查看已有记录。
 
 ## 从零构建并运行
 
@@ -186,6 +187,19 @@ if !stopped.is_success() {
 
 这些示例使用本地可信插件，stdout 原样输出业务字节；不要把不可信插件的原始响应直接显示到交互终端。包/配置各限 64 KiB，组件沿用 Kernel 大小限制，只读取普通文件；符号链接遵循操作系统规则，不承诺两文件原子快照或文件系统沙箱。IO 和编译同步，guest fuel 不限制编译开销。
 
+## 生命周期观测宿主
+
+按上面的步骤构建两个插件并准备目录包，然后运行：
+
+```sh
+cargo run --locked -j2 --example profiler -- examples/runtime.toml
+```
+
+示例通过 `.profiler(profiler.clone())` 显式启用；驱动并停止本批后，由宿主读取 `snapshot()`，打印阶段、关联关系、历时和结果。原始结构化记录可直接交给应用自己的 UI，不需要解析示例输出。失败时也先展示记录，再返回错误。
+
+默认最多保留 64 条活动记录和最近 256 条完成记录；检查 dropped/evicted 后再解释报告。全部时间为历时：异步阶段包含宿主暂停推进、让出及嵌套调用；不能把父子阶段相加，也不能称为 CPU 时间。parent 是包含关系，cause（submitted_by）只是提交来源；prepare 返回不等于插件已就绪。Ready/Binding 是标记。完整边界见 [主 README](../README.md#可选的生命周期观测原型)。
+
+
 ## 检查
 
 ```sh
@@ -196,4 +210,4 @@ cargo fmt --manifest-path examples/plugins/Cargo.toml --all --check
 cargo clippy --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --workspace --all-targets --locked -j2 -- -D warnings
 ```
 
-宿主和 guest 编译目标不同，根 workspace 的检查不自动覆盖独立 guest workspace。测试的源码、夹具与断言全部由测试子代理维护。
+宿主和 guest 编译目标不同，根 workspace 的检查不自动覆盖独立 guest workspace。

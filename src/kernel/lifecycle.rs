@@ -12,19 +12,36 @@ use crate::{
     runtime::{Guest, Invocation},
 };
 
+use super::profiler::{ProfileContext, ProfileOutcome, ProfilePhase};
+
 struct Planned {
     id: InstanceId,
+    artifact_id: super::ArtifactId,
     name: String,
     artifact: Artifact,
     bindings: BTreeMap<String, Option<Target>>,
 }
 
 pub(super) async fn activate(
-    shared: Arc<Shared>, specs: Vec<InstanceSpec>,
+    shared: Arc<Shared>, specs: Vec<InstanceSpec>, profile: ProfileContext,
 ) -> Result<Vec<InstanceId>> {
+    let waiting = profile.begin(ProfilePhase::LifecycleWait);
     let _lifecycle = shared.lifecycle.lock().await;
-    let (batch, plans, result_ids) = plan(&shared, specs)?;
+    waiting.finish(ProfileOutcome::Success);
+    let (batch, plans, result_ids) =
+        profile.measure(ProfilePhase::ActivationValidate, || plan(&shared, specs))?;
     let ids: Vec<_> = plans.iter().map(|plan| plan.id).collect();
+    for plan in &plans {
+        for (alias, target) in &plan.bindings {
+            if let Some(target) = target {
+                let binding = profile.begin(ProfilePhase::Binding);
+                binding.binding(&plan.name, alias, &BindingTarget::Existing(target.instance));
+                binding.instance(plan.id, &plan.name);
+                binding.artifact(plan.artifact_id);
+                binding.finish(ProfileOutcome::Success);
+            }
+        }
+    }
     {
         let mut state = shared.state();
         for plan in &plans {
@@ -53,24 +70,37 @@ pub(super) async fn activate(
         ..CallContext::new(&shared.limits)
     };
     for plan in &plans {
+        let startup = profile.begin(ProfilePhase::InstanceStart);
+        startup.instance(plan.id, &plan.name);
+        startup.artifact(plan.artifact_id);
+        let instance_profile = startup.context();
         let slot = shared.state().instances[&plan.id].slot.clone();
         let mut guard = slot.lock().await;
         let mut init_context = context.clone();
         init_context.chain.push(plan.id);
-        let result = match Guest::instantiate(
+        let instantiate = instance_profile.begin(ProfilePhase::Instantiate);
+        instantiate.instance(plan.id, &plan.name);
+        instantiate.artifact(plan.artifact_id);
+        let instantiated = Guest::instantiate(
             shared.clone(),
             plan.id,
             &plan.artifact.component,
             init_context.clone(),
         )
-        .await
-        {
+        .await;
+        instantiate.finish_result(&instantiated);
+        let result = match instantiated {
             Ok(guest) => {
                 *guard = Some(guest);
-                shared
+                let init = instance_profile.begin(ProfilePhase::Init);
+                init.instance(plan.id, &plan.name);
+                init.artifact(plan.artifact_id);
+                let result = shared
                     .run_guest(plan.id, &mut guard, init_context, Invocation::Init)
                     .await
-                    .map(|_| ())
+                    .map(|_| ());
+                init.finish_result(&result);
+                result
             }
             Err(error) => Err(error),
         };
@@ -79,7 +109,8 @@ pub(super) async fn activate(
             if let Some(entry) = shared.state().instances.get_mut(&plan.id) {
                 entry.last_error = Some(cause.clone());
             }
-            return Err(rollback(&shared, &ids, cause).await);
+            startup.finish(ProfileOutcome::Failed);
+            return Err(rollback(&shared, &ids, cause, &profile).await);
         }
         shared
             .state()
@@ -87,8 +118,13 @@ pub(super) async fn activate(
             .get_mut(&plan.id)
             .expect("activation entry")
             .phase = Phase::Ready;
+        let ready = instance_profile.begin(ProfilePhase::Ready);
+        ready.instance(plan.id, &plan.name);
+        ready.finish(ProfileOutcome::Success);
+        startup.finish(ProfileOutcome::Success);
     }
     // Publication is one metadata commit, not an external side-effect transaction.
+    let publish = profile.begin(ProfilePhase::Publish);
     let invalid = {
         let mut state = shared.state();
         let invalid = plans.iter().any(|plan| {
@@ -114,19 +150,37 @@ pub(super) async fn activate(
         }
         invalid
     };
+    publish.finish(if invalid {
+        ProfileOutcome::Failed
+    } else {
+        ProfileOutcome::Success
+    });
     if invalid {
-        return Err(rollback(&shared, &ids, Error::Revoked).await);
+        return Err(rollback(&shared, &ids, Error::Revoked, &profile).await);
     }
     Ok(result_ids)
 }
 
-async fn rollback(shared: &Arc<Shared>, ids: &[InstanceId], cause: Error) -> Error {
+async fn rollback(
+    shared: &Arc<Shared>, ids: &[InstanceId], cause: Error, profile: &ProfileContext,
+) -> Error {
+    let total = profile.begin(ProfilePhase::Rollback);
+    let context = total.context();
     let mut cleanup = Vec::new();
     for id in ids.iter().rev() {
-        if let Err(error) = cleanup_one(shared, *id).await {
+        let cleanup_record = context.begin(ProfilePhase::Cleanup);
+        cleanup_record.instance(*id, "");
+        let result = cleanup_one(shared, *id).await;
+        cleanup_record.finish_result(&result);
+        if let Err(error) = result {
             cleanup.push(error);
         }
     }
+    total.finish(if cleanup.is_empty() {
+        ProfileOutcome::Success
+    } else {
+        ProfileOutcome::Failed
+    });
     Error::ActivationFailed {
         cause: Box::new(cause),
         cleanup,
@@ -276,6 +330,7 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
                 id: ids[index],
                 name: spec.name.clone(),
                 artifact: artifact.clone(),
+                artifact_id: spec.artifact,
                 bindings,
             }
         })

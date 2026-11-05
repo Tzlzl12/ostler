@@ -22,7 +22,8 @@ pub use kernel::{
     ArtifactId, BehaviorPolicy, CapabilityHandle, EnabledPlugins, InstanceId, InstanceSnapshot,
     InstanceStopResult, Kernel, KernelBuilder, LimitAllowance, LimitOverrides, Limits,
     ManagementError, PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport, Phase,
-    RuntimeConfig, RuntimeInstance, StopReport, Termination,
+    ProfileBinding, ProfileOptions, ProfileOutcome, ProfilePhase, ProfileProvider, ProfileRecord,
+    ProfileSnapshot, Profiler, RuntimeConfig, RuntimeInstance, StopReport, Termination,
 };
 pub use manifest::{BindingTarget, CapabilityDecl, Dependency, InstanceSpec, Manifest};
 pub use operation::{CancelResult, Operation};

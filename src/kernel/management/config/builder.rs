@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use super::{LimitAllowance, RuntimeConfig};
+use crate::kernel::profiler::{ProfileContext, ProfilePhase, Profiler};
 use crate::{BehaviorPolicy, EnabledPlugins, Kernel, Limits, ManagementError, Operation};
 
 #[derive(Debug)]
@@ -24,9 +25,17 @@ pub struct KernelBuilder {
     policy: BehaviorPolicy,
     limits: Limits,
     allowance: Option<LimitAllowance>,
+    profiler: Option<Profiler>,
 }
 
 impl KernelBuilder {
+    /// Capture lifecycle wall times, including preparation failures.
+    /// Keep a clone in the host to inspect records after an error or Kernel drop.
+    pub fn profiler(mut self, profiler: Profiler) -> Self {
+        self.profiler = Some(profiler);
+        self
+    }
+
     pub fn policy(mut self, policy: BehaviorPolicy) -> Self {
         self.policy = policy;
         self
@@ -61,6 +70,19 @@ impl KernelBuilder {
     /// No guest code executes until that Kernel is polled. A preparation error
     /// drops the temporary Kernel; IDs in a load-failure report then have no owner.
     pub fn prepare(self) -> Result<(Kernel, Operation<EnabledPlugins>), ManagementError> {
+        let profile = self
+            .profiler
+            .as_ref()
+            .map(Profiler::session)
+            .unwrap_or_default();
+        profile.observe(ProfilePhase::Prepare, |context| {
+            self.prepare_profiled(context)
+        })
+    }
+
+    fn prepare_profiled(
+        self, profile: &ProfileContext,
+    ) -> Result<(Kernel, Operation<EnabledPlugins>), ManagementError> {
         if self.conflicting_sources {
             return Err(ManagementError::InvalidConfig(
                 "provide one configuration source, not multiple sources".into(),
@@ -70,15 +92,18 @@ impl KernelBuilder {
         let config = match self.source {
             Some(Source::File(path)) => {
                 policy.check_config_read()?;
-                RuntimeConfig::read(path)?
+                RuntimeConfig::read_profiled(path, profile)?
             }
             Some(Source::Value(config)) => config,
             None => RuntimeConfig::default(),
         };
-        config.validate()?;
-        let limits = config.resolve_limits_with(&self.limits, self.allowance.as_ref())?;
-        let mut kernel = Kernel::construct(limits, policy, self.allowance)?;
-        let operation = kernel.configure(config)?;
+        let limits = profile.measure(ProfilePhase::ConfigurationValidate, || {
+            config.validate()?;
+            config.resolve_limits_with(&self.limits, self.allowance.as_ref())
+        })?;
+        let mut kernel = Kernel::construct(limits, policy, self.allowance, profile.clone())?;
+        let context = profile.clone().with_kernel(kernel.shared.state().kernel);
+        let operation = kernel.configure_profiled(config, &context)?;
         Ok((kernel, operation))
     }
 
