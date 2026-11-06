@@ -27,8 +27,12 @@ use crate::{
     runtime::{Guest, Invocation},
 };
 
+mod builder;
+mod config;
 mod lifecycle;
 mod management;
+mod package;
+mod policy;
 pub(crate) mod profiler;
 
 use profiler::ProfileContext;
@@ -37,11 +41,14 @@ pub use profiler::{
     ProfileSnapshot, Profiler,
 };
 
+pub use builder::KernelBuilder;
+pub use config::{LimitAllowance, LimitOverrides, RuntimeConfig, RuntimeInstance};
 pub use management::{
-    BehaviorPolicy, EnabledPlugins, InstanceStopResult, KernelBuilder, LimitAllowance,
-    LimitOverrides, ManagementError, PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport,
-    RuntimeConfig, RuntimeInstance, StopReport,
+    EnabledPlugins, InstanceStopResult, ManagementError, PackageLoadFailure, PackageLoadReport,
+    StopReport,
 };
+pub use package::{PackageId, PackageInfo};
+pub use policy::BehaviorPolicy;
 
 #[cfg(test)]
 mod tests;

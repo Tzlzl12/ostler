@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
-use super::{LimitAllowance, RuntimeConfig};
-use crate::kernel::profiler::{ProfileContext, ProfilePhase, Profiler};
+use super::{
+    LimitAllowance, RuntimeConfig,
+    profiler::{ProfileContext, ProfilePhase, Profiler},
+};
 use crate::{BehaviorPolicy, EnabledPlugins, Kernel, Limits, ManagementError, Operation};
 
 #[derive(Debug)]

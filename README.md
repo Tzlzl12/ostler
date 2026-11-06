@@ -18,22 +18,22 @@
 
 ```text
 src/
-  lib.rs                 公共入口和概念说明
-  manifest.rs            业务声明、配置及精确契约
-  assembly.rs            授权候选选择、依赖展开及无副作用装配计划
-  kernel.rs                       制品/实例状态、准入、FIFO 队列和宿主驱动
-  kernel/management.rs            同一 Kernel 的目录登记查询与批次操作
-  kernel/management/config.rs     源中立运行配置、参数解析与装配转换
-  kernel/management/config/builder.rs  一次性准备并交回 Kernel 和启动操作
-  kernel/management/config/limits.rs  参数请求及可选的宿主覆盖约束
-  kernel/management/policy.rs     程序侧行为授权，不从运行文档反序列化
-  kernel/management/package.rs    目录包限长读取与不可变描述
-  kernel/lifecycle.rs             依赖计划、批次提交、失败收尾及停止
-  kernel/profiler.rs              可选生命周期记录、有界存储和宿主快照
-  runtime.rs             Wasmtime、Store、生成绑定及宿主 imports
-  operation.rs           操作观察者、结果及排队取消
-  error.rs               调用方可区分的错误
-  main.rs                附带的单组件 CLI，不是库的必需入口
+  lib.rs                   公共入口和概念说明
+  manifest.rs              业务声明、配置及精确契约
+  assembly.rs              授权候选选择、依赖展开及无副作用装配计划
+  kernel.rs                制品/实例状态、准入、FIFO 队列和宿主驱动
+  kernel/builder.rs        一次性准备并交回 Kernel 和启动操作
+  kernel/config.rs         源中立运行配置、参数解析与装配转换
+  kernel/config/limits.rs  参数请求及可选的宿主覆盖约束
+  kernel/management.rs     目录登记、配置应用、启停协调与批次回执
+  kernel/package.rs        目录包限长读取与不可变描述
+  kernel/policy.rs         程序侧行为授权，不从运行文档反序列化
+  kernel/lifecycle.rs      依赖计划、批次提交、失败收尾及停止
+  kernel/profiler.rs       可选生命周期记录、有界存储和宿主快照
+  runtime.rs               Wasmtime、Store、生成绑定及宿主 imports
+  operation.rs             操作观察者、结果及排队取消
+  error.rs                 调用方可区分的错误
+  main.rs                  附带的单组件 CLI，不是库的必需入口
 wit/plugin.wit           唯一的固定动态交换协议
 sdk/                     独立 guest 的 Rust 作者接口
 policy-macros/           仅在编译期解析宿主策略、生成现有授权调用

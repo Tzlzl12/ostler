@@ -14,10 +14,7 @@ use crate::{
     manifest::validate_name,
 };
 
-mod builder;
 mod limits;
-
-pub use builder::KernelBuilder;
 
 pub use limits::{LimitAllowance, LimitOverrides};
 

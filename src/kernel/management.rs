@@ -1,20 +1,16 @@
-//! Package registration and batch operations on the existing runtime owner.
+//! Coordinate package registration, configuration, activation, and batch stopping
+//! on the existing runtime owner. Requests and receipts do not own guest resources.
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
-use super::profiler::{ProfileContext, ProfileOutcome, ProfilePhase};
+use super::{
+    PackageId, PackageInfo, RuntimeConfig, package,
+    profiler::{ProfileContext, ProfileOutcome, ProfilePhase},
+};
 use crate::{AssemblyError, AssemblyRequest, Error, InstanceId, Kernel, Manifest, Operation};
-
-mod config;
-mod package;
-mod policy;
-
-pub use config::{KernelBuilder, LimitAllowance, LimitOverrides, RuntimeConfig, RuntimeInstance};
-pub use package::{PackageId, PackageInfo};
-pub use policy::BehaviorPolicy;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManagementError {
@@ -290,7 +286,7 @@ impl Kernel {
         self.configure_profiled(config, &self.shared.profile.clone())
     }
 
-    fn configure_profiled(
+    pub(super) fn configure_profiled(
         &mut self, config: RuntimeConfig, profile: &ProfileContext,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
         profile.observe(ProfilePhase::Configure, |context| {
