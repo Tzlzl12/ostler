@@ -45,6 +45,8 @@ tests/                   子代理编写的集成测试与真实 guest 夹具
 
 Kernel 是唯一公共运行时所有者，不另套 Manager。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
+后续工作见[待办索引](records/pi/todos/index.md)；待办方向不代表已经实现或已获实施授权。
+
 ## 构建
 
 要求 Rust 1.97 或更新版本。锁文件固定依赖解析结果；Wasmtime 为 50.0.1，guest 绑定为 wit-bindgen 0.63.0。
