@@ -415,7 +415,7 @@ fn directory_reuse_is_explicit_and_does_not_recompile() {
     fs::create_dir_all(&path).unwrap();
     fs::write(
         path.join("plugin.toml"),
-        "id = 'p'\nversion = '1.0.0'\n[[provides]]\nname = 'echo'\nversion = '1.0.0'\n",
+        toml::to_string(&provider_manifest("p")).expect("serialize manifest"),
     )
     .unwrap();
     fs::write(path.join("plugin.wasm"), component("")).unwrap();

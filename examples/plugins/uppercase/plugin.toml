@@ -1,6 +1,7 @@
 id = "example.uppercase"
 version = "1.0.0"
 
-[[provides]]
-name = "example:uppercase"
+[provides."example:uppercase"]
 version = "1.0.0"
+
+[provides."example:uppercase".commands.convert]

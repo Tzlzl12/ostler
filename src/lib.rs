@@ -25,7 +25,10 @@ pub use kernel::{
     ProfileBinding, ProfileOptions, ProfileOutcome, ProfilePhase, ProfileProvider, ProfileRecord,
     ProfileSnapshot, Profiler, RuntimeConfig, RuntimeInstance, StopReport, Termination,
 };
-pub use manifest::{BindingTarget, CapabilityDecl, Dependency, InstanceSpec, Manifest};
+pub use manifest::{
+    BindingTarget, CapabilityDecl, CommandDecl, Dependency, InstanceSpec, Manifest,
+    ProvidedCapability,
+};
 pub use operation::{CancelResult, Operation};
 
 #[doc(hidden)]

@@ -17,13 +17,41 @@ pub struct CapabilityDecl {
     pub version: Version,
 }
 
+/// One provided capability. The manifest map key is the capability name.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedCapability {
+    pub version: Version,
+    #[serde(default)]
+    pub commands: BTreeMap<String, CommandDecl>,
+}
+
+/// Methods name the dependency aliases they may use. Empty means none are allowed.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CommandDecl {
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+/// A local dependency. The manifest map key is the alias, not a second identity.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
-    pub alias: String,
-    pub capability: CapabilityDecl,
+    pub id: String,
+    pub version: Version,
     #[serde(default)]
     pub optional: bool,
+}
+
+impl Dependency {
+    /// Diagnostic identity. Not stored separately from `id` and `version`.
+    pub(crate) fn capability(&self) -> CapabilityDecl {
+        CapabilityDecl {
+            name: self.id.clone(),
+            version: self.version.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -32,9 +60,9 @@ pub struct Manifest {
     pub id: String,
     pub version: Version,
     #[serde(default)]
-    pub provides: Vec<CapabilityDecl>,
+    pub provides: BTreeMap<String, ProvidedCapability>,
     #[serde(default)]
-    pub requires: Vec<Dependency>,
+    pub dependencies: BTreeMap<String, Dependency>,
 }
 
 impl Manifest {
@@ -47,24 +75,53 @@ impl Manifest {
 
     pub(crate) fn validate(&self) -> Result<()> {
         validate_name(&self.id)?;
-        let mut names = BTreeSet::new();
-        for capability in &self.provides {
-            validate_name(&capability.name)?;
-            if !names.insert(&capability.name) {
-                return Err(Error::InvalidManifest(
-                    "duplicate provided capability".into(),
-                ));
-            }
+        for (alias, dependency) in &self.dependencies {
+            validate_name(alias)?;
+            validate_name(&dependency.id)?;
         }
-        names.clear();
-        for dependency in &self.requires {
-            validate_name(&dependency.alias)?;
-            validate_name(&dependency.capability.name)?;
-            if !names.insert(&dependency.alias) {
-                return Err(Error::InvalidManifest("duplicate dependency alias".into()));
+        for (name, capability) in &self.provides {
+            validate_name(name)?;
+            for (method, command) in &capability.commands {
+                validate_name(method)?;
+                let mut seen = BTreeSet::new();
+                for reference in &command.dependencies {
+                    validate_name(reference)?;
+                    if !seen.insert(reference.as_str()) {
+                        return Err(Error::InvalidManifest(format!(
+                            "duplicate command dependency: {reference}"
+                        )));
+                    }
+                    if !self.dependencies.contains_key(reference) {
+                        return Err(Error::InvalidManifest(format!(
+                            "dangling command dependency: {reference}"
+                        )));
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Exact capability name and version. No range and no empty-command fallback.
+    pub(crate) fn provides_capability(&self, capability: &CapabilityDecl) -> bool {
+        self.provides
+            .get(&capability.name)
+            .is_some_and(|provided| provided.version == capability.version)
+    }
+
+    /// Resolve a declared method. Missing capability and missing method stay distinct.
+    pub(crate) fn command(&self, capability: &str, method: &str) -> Result<&CommandDecl> {
+        let provided = self
+            .provides
+            .get(capability)
+            .ok_or_else(|| Error::NotBound(capability.to_owned()))?;
+        provided
+            .commands
+            .get(method)
+            .ok_or_else(|| Error::UnknownCommand {
+                capability: capability.to_owned(),
+                method: method.to_owned(),
+            })
     }
 }
 
@@ -106,3 +163,6 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

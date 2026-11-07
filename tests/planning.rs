@@ -77,7 +77,7 @@ fn missing_optional_incompatible_and_undeclared_bindings_are_distinct() {
     assert!(activate(&mut k, vec![spec("o", optional)]).is_ok());
     let provider = k.install(provider_manifest("p"), &component("")).unwrap();
     let mut mismatched = consumer_manifest("bad", false);
-    mismatched.requires[0].capability.version = semver::Version::new(2, 0, 0);
+    mismatched.dependencies.get_mut("dep").unwrap().version = semver::Version::new(2, 0, 0);
     let bad = k.install(mismatched, &component("")).unwrap();
     assert_eq!(
         activate(
@@ -105,30 +105,34 @@ fn manifest_rejects_duplicates_invalid_semver_and_unknown_fields() {
     let duplicate_capability = r#"
 id = "p"
 version = "1.0.0"
-[[provides]]
-name = "echo"
+
+[provides.echo]
 version = "1.0.0"
-[[provides]]
-name = "echo"
+
+[provides.echo]
 version = "2.0.0"
 "#;
-    assert_eq!(
-        Manifest::parse(duplicate_capability).unwrap_err(),
-        Error::InvalidManifest("duplicate provided capability".into())
+    let duplicate_capability = Manifest::parse(duplicate_capability).unwrap_err();
+    assert!(
+        matches!(duplicate_capability, Error::InvalidManifest(ref text) if text.contains("duplicate")),
+        "{duplicate_capability}"
     );
     let duplicate_alias = r#"
 id = "c"
 version = "1.0.0"
-[[requires]]
-alias = "dep"
-capability = { name = "echo", version = "1.0.0" }
-[[requires]]
-alias = "dep"
-capability = { name = "other", version = "1.0.0" }
+
+[dependencies.dep]
+id = "echo"
+version = "1.0.0"
+
+[dependencies.dep]
+id = "other"
+version = "1.0.0"
 "#;
-    assert_eq!(
-        Manifest::parse(duplicate_alias).unwrap_err(),
-        Error::InvalidManifest("duplicate dependency alias".into())
+    let duplicate_alias = Manifest::parse(duplicate_alias).unwrap_err();
+    assert!(
+        matches!(duplicate_alias, Error::InvalidManifest(ref text) if text.contains("duplicate")),
+        "{duplicate_alias}"
     );
     let invalid_version = r#"
 id = "p"

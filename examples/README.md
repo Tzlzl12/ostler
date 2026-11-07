@@ -37,7 +37,7 @@ cargo run --locked -j2 --example minimal -- /path/to/components
 
 ### 3. 准备目录插件包
 
-每个包目录固定使用 `plugin.toml` 和 `plugin.wasm`。目录名不代表插件身份：插件 id、精确版本、能力和依赖都来自静态清单。
+每个包目录固定使用 `plugin.toml` 和 `plugin.wasm`。目录名不代表插件身份：插件 id、精确版本、提供能力、命令及本地依赖都来自静态清单。提供能力下的 `commands.<方法名>.dependencies` 引用根 `dependencies` 中定义的本地名称；一个方法可以同时引用多个依赖。
 
 ```sh
 mkdir -p target/example-packages/formatter target/example-packages/welcome
@@ -178,12 +178,14 @@ if !stopped.is_success() {
 - [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：通过 `Client` 调用清单声明的依赖，不自行实现大写转换。
 - [`plugins/uppercase/plugin.toml`](plugins/uppercase/plugin.toml)、[`plugins/greeter/plugin.toml`](plugins/greeter/plugin.toml)：业务能力、精确版本及依赖的唯一声明来源。Rust trait 负责行为；不额外维护运行时 descriptor。
 
+这些仍是低层 SDK 示例：当前已迁移清单与核授权，但尚未实现 Rust 类型／宏自动生成清单。提供能力与依赖的名称不是插件包名；例如 greeter 的 greet 命令允许使用 uppercase 依赖，实际提供者由宿主装配。缓存 Client 也不能在另一个未获允许的命令中使用。
+
 | 能力 @ 版本 | 方法 | 输入 | 输出 |
 | --- | --- | --- | --- |
 | `example:uppercase@1.0.0` | `convert` | UTF-8 字节 | Unicode 大写，例如 `Straße` → `STRASSE` |
 | `example:greeter@1.0.0` | `greet` | UTF-8 字节 | 委托 uppercase 后拼接 `Hello, …!` |
 
-非法 UTF-8 和未知方法返回业务错误，不用 panic 表达。字节协议由插件双方约定，不加入内核或固定 WIT；ABI 和声明检查不证明业务实现履约。
+非法 UTF-8 返回业务错误，不用 panic 表达。未声明方法由核在进入 guest 前拒绝（宿主提交返回 `UnknownCommand`）；经固定 WIT 转发的远端未知方法仍使用通用 Fault 诊断。字节协议由插件双方约定，不加入内核或固定 WIT；ABI 和声明检查不证明业务实现履约。
 
 这些示例使用本地可信插件，stdout 原样输出业务字节；不要把不可信插件的原始响应直接显示到交互终端。包/配置各限 64 KiB，组件沿用 Kernel 大小限制，只读取普通文件；符号链接遵循操作系统规则，不承诺两文件原子快照或文件系统沙箱。IO 和编译同步，guest fuel 不限制编译开销。
 

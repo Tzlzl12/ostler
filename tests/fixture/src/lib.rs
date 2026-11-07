@@ -21,6 +21,11 @@ impl Plugin for Fixture {
                 .ok_or_else(|| CallError::NotBound("dep".into()))?
                 .call("record", b"init")?;
         }
+        #[cfg(all(feature = "init-hold", not(feature = "init-fail")))]
+        {
+            self.held
+                .push(Client::resolve("dep")?.ok_or_else(|| CallError::NotBound("dep".into()))?);
+        }
         #[cfg(not(feature = "init-fail"))]
         Ok(())
     }
@@ -64,6 +69,32 @@ impl Plugin for Fixture {
                 self.held.push(client);
             }
             return Ok((self.held.len() as u32).to_le_bytes().to_vec());
+        }
+        if method == "use-held" {
+            return self
+                .held
+                .first()
+                .ok_or_else(|| CallError::NotBound("held".into()))?
+                .call("record", payload);
+        }
+        if method == "call-two" {
+            let first = Client::resolve("dep")?
+                .ok_or_else(|| CallError::NotBound("dep".into()))?
+                .call("record", payload)?;
+            let second = Client::resolve("other")?
+                .ok_or_else(|| CallError::NotBound("other".into()))?
+                .call("record", payload)?;
+            return Ok([first.as_slice(), b"|", second.as_slice()].concat());
+        }
+        if method == "call-other" || method == "run" {
+            let alias = if method == "call-other" {
+                "other"
+            } else {
+                "dep"
+            };
+            return Client::resolve(alias)?
+                .ok_or_else(|| CallError::NotBound(alias.into()))?
+                .call("record", payload);
         }
         if method == "drop-held" {
             self.held.clear();

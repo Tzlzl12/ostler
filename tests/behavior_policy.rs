@@ -31,15 +31,11 @@ fn write_package(dir: &Path, manifest: &str, wasm: &[u8]) {
 }
 
 fn provider_toml(id: &str) -> String {
-    format!(
-        "id = \"{id}\"\nversion = \"1.0.0\"\n\n[[provides]]\nname = \"echo\"\nversion = \"1.0.0\"\n"
-    )
+    toml::to_string(&provider_manifest(id)).expect("serialize manifest")
 }
 
 fn consumer_toml(id: &str) -> String {
-    format!(
-        "id = \"{id}\"\nversion = \"1.0.0\"\n\n[[provides]]\nname = \"echo\"\nversion = \"1.0.0\"\n\n[[requires]]\nalias = \"dep\"\ncapability = {{ name = \"echo\", version = \"1.0.0\" }}\n"
-    )
+    toml::to_string(&consumer_manifest(id, false)).expect("serialize manifest")
 }
 
 fn candidate(name: &str, id: &str, bindings: &[(&str, &str)]) -> RuntimeInstance {

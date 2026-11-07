@@ -35,8 +35,10 @@ pub enum Error {
     DuplicateInstance(String),
     #[error("missing binding {alias} for {instance}")]
     MissingDependency { instance: String, alias: String },
-    #[error("binding alias not declared: {0}")]
+    #[error("current entry binding is unavailable: {0}")]
     NotBound(String),
+    #[error("unknown command {method} for capability {capability}")]
+    UnknownCommand { capability: String, method: String },
     #[error("incompatible capability: {0}")]
     Incompatible(String),
     #[error("dependency cycle: {0:?}")]

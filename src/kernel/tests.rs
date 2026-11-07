@@ -16,9 +16,14 @@ use std::{
 use semver::Version;
 
 use super::{
-    Entry, GuestSlot, InstanceId, Kernel, Limits, Phase, Request, Target, lifecycle::Reservation,
+    Entry, GuestSlot, InstanceId, InvocationScope, Kernel, Limits, Phase, Request, Target,
+    lifecycle::Reservation,
 };
-use crate::{CancelResult, Error, Manifest, Result, operation::Completion};
+use crate::{
+    CancelResult, Error, Manifest, Result,
+    manifest::{CommandDecl, Dependency, ProvidedCapability},
+    operation::Completion,
+};
 
 struct Counts(AtomicUsize);
 
@@ -68,8 +73,8 @@ fn running(kernel: &Kernel, name: &str) -> InstanceId {
             manifest: Manifest {
                 id: name.into(),
                 version: Version::new(0, 1, 0),
-                provides: Vec::new(),
-                requires: Vec::new(),
+                provides: BTreeMap::new(),
+                dependencies: BTreeMap::new(),
             },
             slot: Arc::new(GuestSlot::new(changed)),
             bindings: BTreeMap::new(),
@@ -272,4 +277,164 @@ fn predicate_check_recovers_a_broadcast_that_had_no_listener() {
         assert!(poll(root.as_mut(), &waker).is_ready());
     }
     assert_eq!(ready(queued), Err(Error::Revoked));
+}
+
+fn command_manifest() -> Manifest {
+    let mut commands = BTreeMap::new();
+    commands.insert(
+        "run".into(),
+        CommandDecl {
+            dependencies: vec!["db".into()],
+        },
+    );
+    let mut provides = BTreeMap::new();
+    provides.insert(
+        "cap".into(),
+        ProvidedCapability {
+            version: Version::new(1, 0, 0),
+            commands,
+        },
+    );
+    let mut dependencies = BTreeMap::new();
+    dependencies.insert(
+        "db".into(),
+        Dependency {
+            id: "store".into(),
+            version: Version::new(1, 0, 0),
+            optional: false,
+        },
+    );
+    dependencies.insert(
+        "log".into(),
+        Dependency {
+            id: "logger".into(),
+            version: Version::new(1, 0, 0),
+            optional: true,
+        },
+    );
+    dependencies.insert(
+        "unset".into(),
+        Dependency {
+            id: "store".into(),
+            version: Version::new(1, 0, 0),
+            optional: true,
+        },
+    );
+    Manifest {
+        id: "consumer".into(),
+        version: Version::new(0, 1, 0),
+        provides,
+        dependencies,
+    }
+}
+
+#[test]
+fn resolve_uses_the_current_invocation_not_a_cached_binding_set() {
+    let kernel = kernel();
+    let id = running(&kernel, "consumer");
+    let provider = running(&kernel, "provider");
+    let db = Target {
+        instance: provider,
+        capability: "store".into(),
+    };
+    let log = Target {
+        instance: provider,
+        capability: "logger".into(),
+    };
+    {
+        let mut state = kernel.shared.state();
+        let entry = state.instances.get_mut(&id).unwrap();
+        entry.manifest = command_manifest();
+        entry.bindings.insert("db".into(), Some(db.clone()));
+        entry.bindings.insert("log".into(), Some(log.clone()));
+        entry.bindings.insert("unset".into(), None);
+    }
+
+    for scope in [InvocationScope::Init, InvocationScope::Stop] {
+        assert_eq!(
+            kernel.shared.resolve(id, &scope, "db").unwrap(),
+            Some(db.clone())
+        );
+        assert_eq!(
+            kernel.shared.resolve(id, &scope, "log").unwrap(),
+            Some(log.clone())
+        );
+        assert_eq!(kernel.shared.resolve(id, &scope, "unset").unwrap(), None);
+        assert!(matches!(
+            kernel.shared.resolve(id, &scope, "ghost"),
+            Err(Error::NotBound(alias)) if alias == "ghost"
+        ));
+    }
+
+    let call = InvocationScope::Call {
+        capability: "cap".into(),
+        method: "run".into(),
+    };
+    assert_eq!(kernel.shared.resolve(id, &call, "db").unwrap(), Some(db));
+    assert!(matches!(
+        kernel.shared.resolve(id, &call, "log"),
+        Err(Error::NotBound(alias)) if alias == "log"
+    ));
+    assert!(matches!(
+        kernel.shared.resolve(id, &call, "unset"),
+        Err(Error::NotBound(alias)) if alias == "unset"
+    ));
+    assert!(matches!(
+        kernel.shared.resolve(
+            id,
+            &InvocationScope::Call {
+                capability: "cap".into(),
+                method: "missing".into(),
+            },
+            "db",
+        ),
+        Err(Error::UnknownCommand { capability, method })
+            if capability == "cap" && method == "missing"
+    ));
+    assert!(matches!(
+        kernel.shared.resolve(
+            id,
+            &InvocationScope::Call {
+                capability: "absent".into(),
+                method: "run".into(),
+            },
+            "db",
+        ),
+        Err(Error::NotBound(_))
+    ));
+}
+
+#[test]
+fn submit_rejects_an_unknown_command_without_enqueueing() {
+    let mut kernel = kernel();
+    let id = running(&kernel, "root");
+    kernel
+        .shared
+        .state()
+        .instances
+        .get_mut(&id)
+        .unwrap()
+        .manifest = command_manifest();
+    assert!(matches!(
+        kernel.capability(id, "absent"),
+        Err(Error::NotBound(_))
+    ));
+    let handle = kernel.capability(id, "cap").expect("provided capability");
+
+    kernel.shared.state().instances.get_mut(&id).unwrap().phase = Phase::Stopping;
+    assert_eq!(
+        kernel.submit(&handle, "missing", Vec::new()).unwrap_err(),
+        Error::Revoked
+    );
+    assert!(kernel.shared.state().instances[&id].queue.is_empty());
+
+    kernel.shared.state().instances.get_mut(&id).unwrap().phase = Phase::Running;
+    assert!(matches!(
+        kernel.submit(&handle, "missing", Vec::new()),
+        Err(Error::UnknownCommand { capability, method })
+            if capability == "cap" && method == "missing"
+    ));
+    let entry = &kernel.shared.state().instances[&id];
+    assert!(entry.queue.is_empty());
+    assert!(!entry.worker);
 }

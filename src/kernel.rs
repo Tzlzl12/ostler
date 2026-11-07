@@ -303,10 +303,19 @@ struct Entry {
     worker: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Target {
     pub(crate) instance: InstanceId,
     pub(crate) capability: String,
+}
+
+/// Identity of the invocation actually entered, never a guest-supplied label.
+/// Init and Stop are not inferred from method names.
+#[derive(Clone, Debug)]
+pub(crate) enum InvocationScope {
+    Init,
+    Call { capability: String, method: String },
+    Stop,
 }
 
 #[derive(Clone)]
@@ -608,7 +617,7 @@ impl Kernel {
         if entry.phase != Phase::Running {
             return Err(Error::NotReady);
         }
-        if !entry.manifest.provides.iter().any(|cap| cap.name == name) {
+        if !entry.manifest.provides.contains_key(name) {
             return Err(Error::NotBound(name.into()));
         }
         Ok(CapabilityHandle {
@@ -636,6 +645,7 @@ impl Kernel {
         if entry.phase != Phase::Running {
             return Err(Error::Revoked);
         }
+        entry.manifest.command(&handle.target.capability, method)?;
         prune_cancelled(&mut entry.queue);
         if entry.queue.len() >= self.shared.limits.queue_capacity {
             return Err(Error::QueueFull);
@@ -773,9 +783,24 @@ impl Shared {
         self.check_size(payload.len(), self.limits.max_payload_bytes)
     }
 
-    pub(crate) fn resolve(&self, owner: InstanceId, alias: &str) -> Result<Option<Target>> {
+    /// Call may use only aliases listed by that command. Init and Stop keep the
+    /// instance's declared bindings and do not treat a method name as lifecycle.
+    pub(crate) fn resolve(
+        &self, owner: InstanceId, scope: &InvocationScope, alias: &str,
+    ) -> Result<Option<Target>> {
         let state = self.state();
         let entry = state.instances.get(&owner).ok_or(Error::Revoked)?;
+        if let InvocationScope::Call { capability, method } = scope {
+            let allowed = entry
+                .manifest
+                .command(capability, method)?
+                .dependencies
+                .iter()
+                .any(|dependency| dependency == alias);
+            if !allowed {
+                return Err(Error::NotBound(alias.into()));
+            }
+        }
         entry
             .bindings
             .get(alias)
@@ -854,7 +879,15 @@ impl Shared {
         invocation: Invocation,
     ) -> Result<Vec<u8>> {
         let guest = slot.as_mut().ok_or(Error::Revoked)?;
-        if let Some(entry) = self.state().instances.get_mut(&id) {
+        {
+            let mut state = self.state();
+            let entry = state.instances.get_mut(&id).ok_or(Error::Revoked)?;
+            if let Invocation::Call {
+                capability, method, ..
+            } = &invocation
+            {
+                entry.manifest.command(capability, method)?;
+            }
             entry.in_flight = true;
         }
         let result = guest.invoke(context, invocation).await;

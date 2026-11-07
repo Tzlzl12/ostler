@@ -9,7 +9,7 @@ use wasmtime::{
 
 use crate::{
     Error, FaultKind, InstanceId, Result,
-    kernel::{CallContext, Shared, Target},
+    kernel::{CallContext, InvocationScope, Shared, Target},
     manifest::MAX_NAME_BYTES,
 };
 
@@ -25,6 +25,7 @@ use self::kernel::plugin::host::{CallError, Host, HostCapability};
 
 // Public only inside this private adapter module, as required by bindgen's re-export.
 pub struct CapabilityLease {
+    alias: String,
     target: Target,
 }
 
@@ -32,6 +33,7 @@ struct HostState {
     shared: Weak<Shared>,
     owner: InstanceId,
     context: CallContext,
+    scope: InvocationScope,
     table: ResourceTable,
     handles: usize,
     limits: StoreLimits,
@@ -85,6 +87,7 @@ impl Guest {
             shared: Arc::downgrade(&shared),
             owner,
             context,
+            scope: InvocationScope::Init,
             table,
             handles: 0,
             limits,
@@ -113,6 +116,16 @@ impl Guest {
             .set_fuel(shared.limits.fuel)
             .map_err(|e| Error::Runtime(e.to_string()))?;
         self.store.data_mut().context = context;
+        self.store.data_mut().scope = match &invocation {
+            Invocation::Init => InvocationScope::Init,
+            Invocation::Call {
+                capability, method, ..
+            } => InvocationScope::Call {
+                capability: capability.clone(),
+                method: method.clone(),
+            },
+            Invocation::Stop => InvocationScope::Stop,
+        };
         let guest = self.bindings.kernel_plugin_guest();
         let result = match invocation {
             Invocation::Init => guest
@@ -156,12 +169,12 @@ impl Host for HostState {
             let shared = self.shared.upgrade().ok_or(Error::Revoked)?;
             shared.check_size(alias.len(), MAX_NAME_BYTES)?;
             self.context.check_deadline()?;
-            let Some(target) = shared.resolve(self.owner, &alias)? else {
+            let Some(target) = shared.resolve(self.owner, &self.scope, &alias)? else {
                 return Ok(None);
             };
             let resource = self
                 .table
-                .push(CapabilityLease { target })
+                .push(CapabilityLease { alias, target })
                 .map_err(|_| Error::ResourceLimit("capability handles".into()))?;
             self.handles += 1;
             shared.handles(self.owner, self.handles);
@@ -175,15 +188,22 @@ impl HostCapability for HostState {
     async fn call(
         &mut self, resource: Resource<CapabilityLease>, method: String, payload: Vec<u8>,
     ) -> wasmtime::Result<std::result::Result<Vec<u8>, CallError>> {
-        let target = match self.table.get(&resource) {
-            Ok(lease) => lease.target.clone(),
+        let (alias, expected) = match self.table.get(&resource) {
+            Ok(lease) => (lease.alias.clone(), lease.target.clone()),
             Err(_) => return Ok(Err(CallError::Revoked)),
         };
         let Some(shared) = self.shared.upgrade() else {
             return Ok(Err(CallError::Revoked));
         };
+        let resolved = match shared.resolve(self.owner, &self.scope, &alias) {
+            Ok(target) => target,
+            Err(error) => return Ok(Err(to_wire(error))),
+        };
+        if resolved.as_ref() != Some(&expected) {
+            return Ok(Err(CallError::Revoked));
+        }
         let result = shared
-            .invoke(target, self.context.clone(), method, payload)
+            .invoke(expected, self.context.clone(), method, payload)
             .await;
         Ok(result.map_err(to_wire))
     }

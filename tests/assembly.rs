@@ -30,8 +30,8 @@ fn versioned(name: &str, version: &str) -> Manifest {
     Manifest {
         id: name.into(),
         version: semver::Version::new(1, 0, 0),
-        provides: vec![cap("echo", version)],
-        requires: vec![],
+        provides: [("echo".into(), fixture_capability(version, &[]))].into(),
+        dependencies: Default::default(),
     }
 }
 
@@ -40,18 +40,24 @@ fn caller(name: &str, requires: &str) -> Manifest {
         id: name.into(),
         version: semver::Version::new(1, 0, 0),
         // A distinct version keeps the instance callable without making it an echo 1.0.0 provider.
-        provides: vec![cap("echo", "9.9.9")],
-        requires: vec![Dependency {
-            alias: "dep".into(),
-            capability: cap(requires, "1.0.0"),
-            optional: false,
-        }],
+        provides: [("echo".into(), fixture_capability("9.9.9", &["dep"]))].into(),
+        dependencies: [(
+            "dep".into(),
+            Dependency {
+                id: requires.into(),
+                version: semver::Version::new(1, 0, 0),
+                optional: false,
+            },
+        )]
+        .into(),
     }
 }
 
 fn bridge(name: &str) -> Manifest {
     let mut manifest = caller(name, "echo");
-    manifest.provides.push(cap("bridge", "1.0.0"));
+    manifest
+        .provides
+        .insert("bridge".into(), fixture_capability("1.0.0", &["dep"]));
     manifest
 }
 
@@ -59,19 +65,30 @@ fn dual_manifest() -> Manifest {
     Manifest {
         id: "dual".into(),
         version: semver::Version::new(1, 0, 0),
-        provides: vec![cap("echo", "1.0.0")],
-        requires: vec![
-            Dependency {
-                alias: "dep".into(),
-                capability: cap("echo", "1.0.0"),
-                optional: false,
-            },
-            Dependency {
-                alias: "other".into(),
-                capability: cap("echo", "1.0.0"),
-                optional: false,
-            },
-        ],
+        provides: [(
+            "echo".into(),
+            fixture_capability("1.0.0", &["dep", "other"]),
+        )]
+        .into(),
+        dependencies: [
+            (
+                "dep".into(),
+                Dependency {
+                    id: "echo".into(),
+                    version: semver::Version::new(1, 0, 0),
+                    optional: false,
+                },
+            ),
+            (
+                "other".into(),
+                Dependency {
+                    id: "echo".into(),
+                    version: semver::Version::new(1, 0, 0),
+                    optional: false,
+                },
+            ),
+        ]
+        .into(),
     }
 }
 

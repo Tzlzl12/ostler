@@ -31,21 +31,22 @@ fn write_package(dir: &Path, manifest: &str, wasm: &[u8]) {
 }
 
 fn provider_toml(id: &str, version: &str) -> String {
-    format!(
-        "id = \"{id}\"\nversion = \"{version}\"\n\n[[provides]]\nname = \"echo\"\nversion = \"1.0.0\"\n"
-    )
+    let mut manifest = provider_manifest(id);
+    manifest.version = Version::parse(version).expect("version");
+    toml::to_string(&manifest).expect("serialize manifest")
 }
 
 fn consumer_toml(id: &str, version: &str) -> String {
-    format!(
-        "id = \"{id}\"\nversion = \"{version}\"\n\n[[provides]]\nname = \"echo\"\nversion = \"1.0.0\"\n\n[[requires]]\nalias = \"dep\"\ncapability = {{ name = \"echo\", version = \"1.0.0\" }}\n"
-    )
+    let mut manifest = consumer_manifest(id, false);
+    manifest.version = Version::parse(version).expect("version");
+    toml::to_string(&manifest).expect("serialize manifest")
 }
 
 fn other_toml(id: &str) -> String {
-    format!(
-        "id = \"{id}\"\nversion = \"1.0.0\"\n\n[[provides]]\nname = \"other\"\nversion = \"1.0.0\"\n"
-    )
+    let mut manifest = provider_manifest(id);
+    let provided = manifest.provides.remove("echo").expect("echo capability");
+    manifest.provides.insert("other".into(), provided);
+    toml::to_string(&manifest).expect("serialize manifest")
 }
 
 fn new_kernel() -> Kernel {
@@ -607,13 +608,18 @@ fn package_io_rejects_wrong_names_non_files_encoding_size_and_abi() {
     let missing_version = root.join("missing-version");
     write_package(
         &missing_version,
-        "id = \"pkg.x\"\n\n[[provides]]\nname = \"echo\"\nversion = \"1.0.0\"\n",
+        "id = \"pkg.x\"\n\n[provides.echo]\nversion = \"1.0.0\"\n",
         &component(""),
     );
-    assert!(matches!(
-        expect_err(host.register(&missing_version)),
-        ManagementError::Kernel(Error::InvalidManifest(_))
-    ));
+    match expect_err(host.register(&missing_version)) {
+        ManagementError::Kernel(Error::InvalidManifest(message)) => {
+            assert!(
+                message.contains("version"),
+                "missing version must not be masked by an unrelated field: {message}"
+            );
+        }
+        other => panic!("expected missing version, got {other:?}"),
+    }
 
     let unknown = root.join("unknown-field");
     write_package(

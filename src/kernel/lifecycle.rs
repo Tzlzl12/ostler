@@ -231,43 +231,41 @@ pub(super) fn validate(
     for (index, spec) in specs.iter().enumerate() {
         let manifest = &artifacts[index].manifest;
         for alias in spec.bindings.keys() {
-            if !manifest
-                .requires
-                .iter()
-                .any(|dependency| &dependency.alias == alias)
-            {
+            if !manifest.dependencies.contains_key(alias) {
                 return Err(Error::NotBound(alias.clone()));
             }
         }
-        for dependency in &manifest.requires {
-            let Some(binding) = spec.bindings.get(&dependency.alias) else {
+        for (alias, dependency) in &manifest.dependencies {
+            let Some(binding) = spec.bindings.get(alias) else {
                 if dependency.optional {
                     continue;
                 }
                 return Err(Error::MissingDependency {
                     instance: spec.name.clone(),
-                    alias: dependency.alias.clone(),
+                    alias: alias.clone(),
                 });
             };
-            let provides = match binding {
+            let compatible = match binding {
                 BindingTarget::Existing(id) => {
                     let entry = state.instances.get(id).ok_or(Error::Revoked)?;
                     if entry.phase != Phase::Running {
                         return Err(Error::Revoked);
                     }
-                    &entry.manifest.provides
+                    entry.manifest.provides_capability(&dependency.capability())
                 }
                 BindingTarget::Batch(name) => {
                     let provider = *names.get(name).ok_or_else(|| Error::MissingDependency {
                         instance: spec.name.clone(),
-                        alias: dependency.alias.clone(),
+                        alias: alias.clone(),
                     })?;
                     dependencies[index].insert(provider);
-                    &artifacts[provider].manifest.provides
+                    artifacts[provider]
+                        .manifest
+                        .provides_capability(&dependency.capability())
                 }
             };
-            if !provides.contains(&dependency.capability) {
-                return Err(Error::Incompatible(dependency.capability.name.clone()));
+            if !compatible {
+                return Err(Error::Incompatible(dependency.id.clone()));
             }
         }
     }
@@ -313,17 +311,17 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
             let artifact = &validated.artifacts[index];
             let bindings = artifact
                 .manifest
-                .requires
+                .dependencies
                 .iter()
-                .map(|dependency| {
-                    let target = spec.bindings.get(&dependency.alias).map(|binding| Target {
+                .map(|(alias, dependency)| {
+                    let target = spec.bindings.get(alias).map(|binding| Target {
                         instance: match binding {
                             BindingTarget::Existing(id) => *id,
                             BindingTarget::Batch(name) => names[name.as_str()],
                         },
-                        capability: dependency.capability.name.clone(),
+                        capability: dependency.id.clone(),
                     });
-                    (dependency.alias.clone(), target)
+                    (alias.clone(), target)
                 })
                 .collect();
             Planned {

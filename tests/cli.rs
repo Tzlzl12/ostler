@@ -2,7 +2,7 @@ mod support;
 
 use std::{ffi::OsStr, fs, path::PathBuf, process::Command};
 
-use support::component;
+use support::{component, provider_manifest};
 
 #[test]
 fn cli_prints_record_output_and_rejects_unknown_capability() {
@@ -12,7 +12,7 @@ fn cli_prints_record_output_and_rejects_unknown_capability() {
     let wasm = dir.join("plugin.component.wasm");
     fs::write(
         &manifest,
-        "id = \"cli\"\nversion = \"1.0.0\"\n[[provides]]\nname = \"echo\"\nversion = \"1.0.0\"\n",
+        toml::to_string(&provider_manifest("cli")).expect("serialize manifest"),
     )
     .unwrap();
     fs::write(&wasm, component("")).unwrap();

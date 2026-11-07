@@ -8,7 +8,7 @@
 
 已实现的代码路径包括目录插件包登记、运行时配置驱动管理、声明驱动装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果以 `records/pi/reports/` 中的报告为准。
 
-- 每实例一个 Store；WIT capability resource 只代理当前实例已绑定的依赖。
+- 每实例一个 Store；普通调用只能使用当前能力与方法声明允许的依赖，缓存的 WIT capability resource 也逐次复核。
 - 不提供 WASI、文件、网络、进程或任意宿主回调。
 - 不实现插件市场、签名归档、事件、hook、通用后台任务、在线撤权、状态迁移或无停顿升级。
 - 同一个 Kernel 接收清单和 **Wasm component 字节**，也提供可选目录包登记入口；不接受不可信的原生编译缓存。
@@ -130,7 +130,7 @@ let ids = activation.wait().await?;
 
 ### 目录包与运行时配置
 
-目录包固定使用 `plugin.toml` 和 `plugin.wasm`。静态清单描述插件身份、提供的能力及依赖；Rust trait 实现行为，不新增运行时 `describe()`。包目录名、插件身份、实例名和能力名是不同概念。
+目录包固定使用 `plugin.toml` 和 `plugin.wasm`。静态清单描述插件身份、提供的能力、命令及依赖；Rust trait 实现行为，不新增运行时 `describe()`。包目录名、插件身份、实例名和能力名是不同概念。
 
 宿主配置示例（路径相对于该配置文件）：
 
@@ -312,12 +312,43 @@ cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- 
 id = "example.echo"
 version = "1.0.0"
 
-[[provides]]
-name = "example:echo"
+[provides."example:echo"]
 version = "1.0.0"
+
+[provides."example:echo".commands.echo]
 ```
 
-消费者在 `requires` 中声明别名、能力和版本，启用配置再把别名绑定到一个具体实例。版本只做精确匹配；未绑定可选依赖允许缺席，绑定到已结束实例则失败，不静默降级。不声明的能力不能通过探测全局目录临时取得。
+`provides.<能力名>.commands.<方法名>` 描述当前插件对外提供的入口，不是提供者插件的名字；不同能力可有同名方法。命令必须声明，空命令表不放行任何方法；宿主提交未知方法返回 `Error::UnknownCommand`，不会进入 guest。
+
+消费者的依赖定义一次，多个命令按本地名称引用；一个命令也可以引用多条依赖。例如：
+
+```toml
+id = "report-plugin"
+version = "2.0.0"
+
+[dependencies.convert]
+id = "convert"
+version = "1.0.0"
+
+[dependencies.greeter]
+id = "greeter"
+version = "1.0.0"
+
+[provides.report]
+version = "1.0.0"
+
+[provides.report.commands.run]
+dependencies = ["convert", "greeter"]
+
+[provides.report.commands.preview]
+dependencies = ["convert"]
+```
+
+启用配置再把每个本地名称绑定到具体实例；不同依赖可绑定同一或不同提供者。插件版本与能力协议版本独立，协议版本只做精确匹配。未绑定的 `optional = true` 依赖允许缺席，但不能容忍无效绑定或让命令访问未列出的依赖。悬空、重复的命令依赖引用、重复表和未知字段均被拒绝，旧 `[[requires]]` / `[[provides]]` 格式不再接受。
+
+普通调用的依赖列表是允许使用的上界，不是静态分析得到的实际调用图。核在 resolve 与每次资源调用时都检查当前能力与方法，不能把其他命令或初始化时取得的句柄用来绕过限制。生命周期 init/stop 保留使用实例已声明、合法绑定依赖的规则；普通方法恰好叫 init 或 stop 不会变成生命周期入口。
+
+当前完成的是清单与运行时契约迁移。Rust 接口／导出宏和构建产物清单生成尚未实现，现有低层 SDK 示例仍显式维护清单；不要把它当作最终免手写作者接口。input/output 的自动类型描述也尚未实现，本轮不改变既有业务字节编码。
 
 ### CLI
 
@@ -337,7 +368,7 @@ stderr 诊断转义控制字符；stdout 为保持业务字节协议不做终端
 
 trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步执行栈让出给应用驱动；本版同实例仍串行，不把这一策略描述成 Wasmtime 的普遍并发限制。
 
-通过 `Client::resolve(alias)` 获取已声明的依赖，`Client::call(method, payload)` 发起调用。SDK 内可以再包装自己的类型化业务 trait；内核无需认识该业务类型。
+通过 `Client::resolve(alias)` 获取当前命令允许且已绑定的依赖，`Client::call(method, payload)` 发起调用；已经缓存的 Client 也按当前命令重新授权。SDK 内可以再包装自己的类型化业务 trait；内核无需认识该业务类型。
 
 本 profile 的 guest 编译目标是 `wasm32-unknown-unknown`。wit-bindgen 将组件元数据嵌入 core module，随后由 `wit-component::ComponentEncoder` 包装成 Component。不能直接把未包装的 core module 当作 component 安装。
 

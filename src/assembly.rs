@@ -198,9 +198,8 @@ impl Kernel {
                     for (alias, target) in &spec.bindings {
                         let dependency = providers[index]
                             .manifest
-                            .requires
-                            .iter()
-                            .find(|dependency| &dependency.alias == alias)
+                            .dependencies
+                            .get(alias)
                             .ok_or_else(|| Error::NotBound(alias.clone()))?;
                         let provider = providers
                             .iter()
@@ -210,10 +209,11 @@ impl Kernel {
                                 alias: alias.clone(),
                                 target: target.clone(),
                             })?;
-                        if !provider.manifest.provides.contains(&dependency.capability) {
-                            return Err(
-                                Error::Incompatible(dependency.capability.name.clone()).into()
-                            );
+                        if !provider
+                            .manifest
+                            .provides_capability(&dependency.capability())
+                        {
+                            return Err(Error::Incompatible(dependency.id.clone()).into());
                         }
                     }
                 }
@@ -236,10 +236,8 @@ impl Kernel {
                 }
                 let mut reused = BTreeSet::new();
                 while let Some(index) = pending.pop_front() {
-                    for dependency in &providers[index].manifest.requires {
-                        let provider = if let Some(target) =
-                            candidates[index].bindings.get(&dependency.alias)
-                        {
+                    for (alias, dependency) in &providers[index].manifest.dependencies {
+                        let provider = if let Some(target) = candidates[index].bindings.get(alias) {
                             providers
                                 .iter()
                                 .find(|provider| &provider.identity.target == target)
@@ -248,22 +246,20 @@ impl Kernel {
                             if dependency.optional {
                                 continue;
                             }
+                            let required = dependency.capability();
                             let eligible: Vec<_> = providers
                                 .iter()
                                 .filter(|provider| {
                                     provider.start != Some(index)
-                                        && provider
-                                            .manifest
-                                            .provides
-                                            .contains(&dependency.capability)
+                                        && provider.manifest.provides_capability(&required)
                                 })
                                 .collect();
                             match eligible.as_slice() {
                                 [] => {
                                     return Err(AssemblyError::MissingProvider {
                                         instance: candidates[index].name.clone(),
-                                        alias: dependency.alias.clone(),
-                                        capability: Box::new(dependency.capability.clone()),
+                                        alias: alias.clone(),
+                                        capability: Box::new(required),
                                     });
                                 }
                                 [provider] => *provider,
@@ -275,8 +271,8 @@ impl Kernel {
                                     choices.sort_by(|a, b| a.name.cmp(&b.name));
                                     return Err(AssemblyError::AmbiguousProvider {
                                         instance: candidates[index].name.clone(),
-                                        alias: dependency.alias.clone(),
-                                        capability: Box::new(dependency.capability.clone()),
+                                        alias: alias.clone(),
+                                        capability: Box::new(dependency.capability()),
                                         candidates: choices,
                                     });
                                 }
@@ -284,7 +280,7 @@ impl Kernel {
                         };
                         candidates[index]
                             .bindings
-                            .insert(dependency.alias.clone(), provider.identity.target.clone());
+                            .insert(alias.clone(), provider.identity.target.clone());
                         if let Some(next) = provider.start {
                             if !selected[next] {
                                 self.authorize_dependency_start(&candidates[next].name)?;

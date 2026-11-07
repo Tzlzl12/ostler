@@ -495,7 +495,17 @@ fn method_limit_does_not_reject_a_longer_declared_alias() {
     let provider = k.install(provider_manifest("p"), &bytes).unwrap();
     let alias = "a".repeat(128);
     let mut manifest = consumer_manifest("c", false);
-    manifest.requires[0].alias = alias.clone();
+    let dependency = manifest.dependencies.remove("dep").expect("dep");
+    manifest.dependencies.insert(alias.clone(), dependency);
+    for provided in manifest.provides.values_mut() {
+        for command in provided.commands.values_mut() {
+            for reference in &mut command.dependencies {
+                if reference == "dep" {
+                    *reference = alias.clone();
+                }
+            }
+        }
+    }
     let consumer = k.install(manifest, &bytes).unwrap();
     let pid = activate(&mut k, vec![spec("p", provider)]).unwrap()[0];
     let cid = activate(

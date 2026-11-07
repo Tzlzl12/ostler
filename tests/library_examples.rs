@@ -388,12 +388,10 @@ fn uppercase_unicode_and_guest_business_errors_cross_the_real_component_boundary
         wait(&mut kernel, invalid),
         Err(Error::Application(_))
     ));
-    let unknown = kernel
-        .submit(&capability, "unknown", b"hello".to_vec())
-        .unwrap();
     assert!(matches!(
-        wait(&mut kernel, unknown),
-        Err(Error::Application(_))
+        kernel.submit(&capability, "unknown", b"hello".to_vec()),
+        Err(Error::UnknownCommand { capability, method })
+            if capability == "example:uppercase" && method == "unknown"
     ));
     stop(&mut kernel, id).unwrap();
 }
@@ -486,7 +484,7 @@ fn failed_interaction_call_still_stops_consumer_before_provider_and_releases_res
 }
 
 #[test]
-fn greeter_unknown_method_is_guest_application_error() {
+fn greeter_unknown_method_is_rejected_before_the_guest() {
     let mut kernel = Kernel::new(Limits::default()).unwrap();
     let uppercase = install_uppercase(&mut kernel);
     let greeter = install_greeter(&mut kernel);
@@ -500,12 +498,10 @@ fn greeter_unknown_method_is_guest_application_error() {
     )
     .unwrap();
     let greeter_capability = kernel.capability(ids[0], "example:greeter").unwrap();
-    let call = kernel
-        .submit(&greeter_capability, "unknown", b"Ada".to_vec())
-        .unwrap();
     assert!(matches!(
-        wait(&mut kernel, call),
-        Err(Error::Application(_))
+        kernel.submit(&greeter_capability, "unknown", b"Ada".to_vec()),
+        Err(Error::UnknownCommand { capability, method })
+            if capability == "example:greeter" && method == "unknown"
     ));
     stop(&mut kernel, ids[0]).unwrap();
     stop(&mut kernel, ids[1]).unwrap();

@@ -1,13 +1,16 @@
 #![allow(dead_code)]
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
     process::Command,
     sync::{Mutex, OnceLock},
 };
 
-use kernel::{CapabilityDecl, Dependency, InstanceId, InstanceSpec, Kernel, Manifest};
+use kernel::{
+    CapabilityDecl, CommandDecl, Dependency, InstanceId, InstanceSpec, Kernel, Manifest,
+    ProvidedCapability,
+};
 use semver::Version;
 
 struct BuildLock(fs::File);
@@ -84,12 +87,59 @@ pub fn cap(name: &str, version: &str) -> CapabilityDecl {
     }
 }
 
+/// Explicit fixture command table. `dependencies` is the allowed alias upper bound
+/// for every listed method, not an inferred call graph.
+pub fn fixture_capability(version: &str, dependencies: &[&str]) -> ProvidedCapability {
+    const METHODS: &[&str] = &[
+        "panic",
+        "trap-after",
+        "burn",
+        "burn-then-call",
+        "resolve-alias",
+        "x",
+        "hold",
+        "drop-held",
+        "log",
+        "count",
+        "record",
+        "local-record",
+        "large",
+        "large-error",
+        "remote-size",
+        "application-error",
+        "echo",
+        "memory-size",
+        "memory-grow",
+        "call-two",
+        "call-other",
+        "use-held",
+        "run",
+    ];
+    let dependencies: Vec<String> = dependencies
+        .iter()
+        .map(|alias| (*alias).to_owned())
+        .collect();
+    let mut commands = BTreeMap::new();
+    for method in METHODS {
+        commands.insert(
+            (*method).to_owned(),
+            CommandDecl {
+                dependencies: dependencies.clone(),
+            },
+        );
+    }
+    ProvidedCapability {
+        version: Version::parse(version).unwrap(),
+        commands,
+    }
+}
+
 pub fn provider_manifest(name: &str) -> Manifest {
     Manifest {
         id: name.into(),
         version: Version::new(1, 0, 0),
-        provides: vec![cap("echo", "1.0.0")],
-        requires: vec![],
+        provides: [("echo".into(), fixture_capability("1.0.0", &[]))].into(),
+        dependencies: BTreeMap::new(),
     }
 }
 
@@ -97,12 +147,16 @@ pub fn consumer_manifest(name: &str, optional: bool) -> Manifest {
     Manifest {
         id: name.into(),
         version: Version::new(1, 0, 0),
-        provides: vec![cap("echo", "1.0.0")],
-        requires: vec![Dependency {
-            alias: "dep".into(),
-            capability: cap("echo", "1.0.0"),
-            optional,
-        }],
+        provides: [("echo".into(), fixture_capability("1.0.0", &["dep"]))].into(),
+        dependencies: [(
+            "dep".into(),
+            Dependency {
+                id: "echo".into(),
+                version: Version::new(1, 0, 0),
+                optional,
+            },
+        )]
+        .into(),
     }
 }
 
