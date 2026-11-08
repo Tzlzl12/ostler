@@ -28,20 +28,24 @@ fn finish(result: syn::Result<Tokens>) -> TokenStream {
 struct Options {
     id: LitStr,
     version: LitStr,
-    state: Option<Type>,
 }
 
 impl Parse for Options {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let (mut id, mut version, mut state) = (None, None, None);
+        let (mut id, mut version) = (None, None);
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             let duplicate = match key.to_string().as_str() {
                 "id" => id.replace(input.parse::<LitStr>()?).is_some(),
                 "version" => version.replace(input.parse::<LitStr>()?).is_some(),
-                "state" => state.replace(input.parse::<Type>()?).is_some(),
-                _ => return Err(syn::Error::new(key.span(), "expected id, version or state")),
+                "state" => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "state has been removed; interface requires explicit id and version",
+                    ));
+                }
+                _ => return Err(syn::Error::new(key.span(), "expected id or version")),
             };
             if duplicate {
                 return Err(syn::Error::new(key.span(), "duplicate option"));
@@ -54,7 +58,6 @@ impl Parse for Options {
         Ok(Self {
             id: id.ok_or_else(|| input.error("id is required"))?,
             version: version.ok_or_else(|| input.error("version is required"))?,
-            state,
         })
     }
 }

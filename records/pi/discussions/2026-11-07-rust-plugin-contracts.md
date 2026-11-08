@@ -102,3 +102,21 @@ dependencies = ["convert", "greeter"]
 - 原始 SDK 保留给真实低层消费者/夹具，刻意绕过作者宏不具有静态声明完整性保证；核授权不变。自动生成的是声明上界，不宣称可分析任意 Rust 调用图或证明业务协议语义。
 
 验收不再只看库测试：删除手写源文件后重建两个例子并真实互调；跨 crate、fat-LTO、cfg 及增量变更后从产物提取清单；多个客户端区分不同实例；多能力同名 run；遗漏标记/接口方法导致真实编译失败。独立复核未见阻断职责扭曲，修复了其指出的运行配置注释仍使用旧 alias 的问题。
+
+## 作者 API 简化（用户授权修改）
+
+- plugin 的 id/version 默认从使用方 Cargo package.name/package.version 取值，允许显式覆盖；不扫描 Cargo.toml，不取过程宏自身的 Cargo 环境。能力 id/协议版本仍由共享 interface trait 明确声明，独立于插件发行版本。
+- 不再使用 state 参数、export 内层模块、provide/require 类型别名组。恰好一个 provider 标记真实结构体，require 标记其中的客户端字段；普通字段以 Default 初始化。
+- export 标记真实 Rust `impl InterfaceTrait for Provider`；保留 Rust 编译器的签名与方法集合约束，同 state 多 trait 同名方法以 UFCS 正常区分，不再生成私有命令 trait。接口宏继续生成客户端调用代理，trait 是提供端协议，Client 是调用端工具。
+- 用户明确选择统一开放：provider 的全部导出命令都引用该 provider 声明的全部依赖字段；不是方法体推断，不继续旧版按组授权差异。字段名即稳定本地绑定名。
+- provider 不强制 Default，也不为 Client 伪造 Default。由生成的低层适配器在 init 中构造真实 provider，注入客户端并默认初始化普通字段；沿用 SDK 的既有生命周期传输接口，不改核、WIT、调度或取消。
+- 跨 crate trait 元数据必须由 Rust 类型系统解析，不从 trait 名猜 Client 路径；应复用 interface 生成的隐藏编译期描述。若实际集成需要变形或旁路补丁，仍执行原停止条件。
+- 用户确认沿用本讨论记录及对应完成报告。
+
+### 简化方案完成验证
+
+- 两个 example 已迁移为真实 provider 字段与平铺 trait impl，配置使用 Cargo 默认身份与字段绑定键；清单继续从 Wasm 产物生成，无手写版本。
+- 跨 crate 描述利用 interface 生成的 Contract for dyn Trait；没有运行时 trait 对象，也没有猜 Client 路径。导出目标由 Rust 验证与 provider 同型，支持 self:: 路径和类型别名；删除旧私有命令 trait 与方法集合校验。
+- 普通字段 Default、初始化注入、同名 trait 方法共享状态、不同能力/实例调用、cfg、fat-LTO 与增量字段/Cargo 版本更新均经真实编译运行验证，错误声明按预期失败。
+- 全 workspace 169 通过、0 失败、1 项既有忽略；clippy、fmt、doc、LSP 通过。实际例子输出 HELLO 与 Hello, ADA!；当前编辑器也成功展开新宏。
+- 独立聚焦复核无阻断；未触发结构停止条件，未修改 Kernel/WIT/调度。仍限制为同步字节 profile，未新增任意 codec、自动 input/output 描述或自定义构造/生命周期钩子；详见同名报告。

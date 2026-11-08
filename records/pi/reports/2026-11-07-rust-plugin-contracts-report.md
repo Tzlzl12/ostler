@@ -1,40 +1,50 @@
 # Rust 插件契约交付报告
 
-日期：2026-11-07（延续同一任务记录）
+本次更新：按用户确认的作者 API 简化方案完成迁移；沿用原任务记录。
 
-状态：**Rust 声明 → 客户端与注入 → 产物元数据 → 生成清单 → 核装配与互调已贯通。两个 example 不再维护源 plugin.toml。** 当前限定既有同步字节协议，不宣称任意 Rust 类型编解码或 input/output 描述已经完成。
+## 当前作者入口
 
-## 实现与归属
+- `#[kernel_sdk::plugin]` 默认使用调用方 Cargo package.name/package.version；id、version 可独立覆盖。生成代码中的 env! 由调用方编译求值，不扫描文件，不取宏 crate 的环境。
+- `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段。普通字段按各自 Default 初始化，provider 与客户端本身不要求 Default。字段名就是绑定名。
+- 平铺的 `#[export] impl Greeting for Greeter` 是真实 Rust trait 实现。Rust 负责签名与完整性检查，多 trait 的同名方法以 UFCS 分发；移除 state 参数、嵌套 export 模块、provide/require 别名组及私有命令 trait。
+- 用户明确选择统一权限：全部导出命令引用 provider 的全部依赖字段。不是方法调用图分析；核仍逐次校验实际当前命令、绑定和撤销。
+- interface 的能力 id/协议版本仍独立声明；生成 Client 是远程调用代理，也实现该接口 trait，不携带提供者业务对象。
 
-- 第一单元 `788d5d5ac34b`：依赖定义一次、能力归属命令引用；resolve 与缓存资源按真实当前调用逐次授权。固定 WIT、root FIFO、嵌套 Busy、取消和生命周期规则保持不变。
-- `sdk/macros/`：SDK 所属过程宏。interface 保留真实 Rust trait，生成客户端及接口常量；plugin 一次收集 export 模块的 provide/require 类型别名，生成注入、分发和静态元数据。每组私有 trait 隔离同 state 的同名方法，不改写业务方法体。
-- `sdk/src/__private.rs`：跨 crate 展开支持，仅做常量拼接与方法表核对；由 Rust 编译器求值外部接口常量，不让宏反射外部类型或依赖全局注册。
-- `src/manifest/artifact.rs`：复用 wasmparser 提取唯一嵌入契约，沿用 Manifest 校验。缺失、重复、无效、超大报错，不执行插件，不替代代码/ABI 验证。
-- `examples/componentize.rs`：复用现有编码入口，编码后复核嵌入元数据并生成旁车。plugin.wasm 对应 plugin.toml；没有源清单回退，拒绝组件/旁车同路径。输出不承诺两文件原子发布。
-- `examples/plugins/contracts/` 与两个插件：共享 Rust 接口；使用普通依赖别名参数直接调用客户端。**删除 greeter/plugin.toml、uppercase/plugin.toml**。minimal 从组件提取清单，目录宿主使用打包生成物；文档与配置更新为生成的绑定名。
-- `tests/authoring.rs`、`tests/library_examples.rs`：真实编译、提取、打包与互调验收。相关独立 fixture 锁文件同步新增依赖，没有修改其行为来绕过回归。
+## 涉及文件与边界
 
-实现复用了已有 syn/quote、toml 和 wasmparser，不新增业务 codec、迷你 IDL、按业务能力特判或新的运行时所有者。
+- `sdk/macros/src/{lib,interface,plugin}.rs`：新语法解析、真实 trait 导出、字段构造、Cargo 默认值、同源清单生成。保留接口声明和方法体，不猜测 Client 路径。
+- `sdk/src/__private.rs`：隐藏的 Contract 编译期描述；interface 为 dyn Trait 提供常量，Client 转发同一描述。这里只利用类型系统解析跨 crate/re-export/重命名路径，不创建运行时 trait 对象。删除不再需要的手工方法集合检查与 METHODS 表。
+- 生成的私有低层适配器仅保存 Option<Provider>：Default 为空，init 注入客户端并构造 provider，call 直接 UFCS；stop 继续由既有 register_plugin 清理与 Drop。没有为 Client 伪造 Default，没有修改核、WIT、调度、取消或宿主策略。
+- export 的目标类型由 Rust 验证与 provider 等同，支持 self:: 路径及类型别名；不能把另一个结构体的实现误当作 provider 导出。
+- `examples/plugins/{contracts,greeter,uppercase}/src/lib.rs`：两个真实例子与共享接口迁移，接收者签名按真实 trait 对齐。包身份现在是 `example-greeter@0.1.0`、`example-uppercase@0.1.0`，协议仍是原有 `1.0.0`。源 plugin.toml 继续不存在。
+- `examples/runtime.toml`、两份 README、`tests/{authoring,library_examples}.rs`：配置、用法及验收同步迁移。产物提取与打包入口沿用前次已验证实现，无手写清单回退。
 
-## 核心验收
+## 验证结果
 
-- 无任何 example 源清单的情况下重新编译两个插件，自动打包后 minimal 输出 `HELLO`，目录 interaction 输出 `Hello, ADA!`；不是读取或复制旧模板。
-- 跨 crate 客户端、同 state 多能力同名 run、多个注入客户端分别绑定不同实例，真实调用返回预期；组共享的依赖上界一致。
-- **漏标 require 的客户端参数、遗漏接口方法均真实编译失败**，不是只检查宏展开字符串。
-- release + fat-LTO 后静态段仍存在；core 与 component 提取结果相同；直接 cfg 的组、方法、依赖别名按当前配置生成；增量修改 Rust 后清单自动更新，不修改 TOML。
-- 缺失元数据打包失败且不创建输出；重复、非法和超大元数据拒绝。带会 trap 的 start 函数也能只读提取，证明提取不执行插件。
+- 全 workspace：**169 通过，0 失败，1 项既有手动性能实验忽略**。
+- 真编译与运行验证：非 Default provider、普通字段默认值、多能力同名 run 共享状态、多个字段绑定不同提供者、不同能力客户端、跨 crate 与重命名 trait、self:: 路径及类型别名。
+- 编译失败验证：漏 require 的客户端字段、trait 缺失方法、缺 provider、旧 state 参数、错误结构体的导出（即使真实 provider 另有该 trait 的未导出实现）。
+- cfg 同步验证覆盖 impl、方法、依赖及普通字段，包括关闭的同名方法；raw 方法名在客户端和远端分发中一致。
+- release/fat-LTO 元数据保留、组件编码前后一致；增量新增字段自动更新全部命令引用；只改 Cargo 版本也自动更新生成清单；id/version 单项覆盖不影响另一默认值或协议版本。
+- 两例实际重新构建、自动打包、运行：minimal 输出 `HELLO`；interaction 输出 `Hello, ADA!`。
+- 根与独立 Wasm workspace 的全 targets clippy（warnings denied）、文档构建、三 workspace 格式检查通过。rust-analyzer 检查 8 个相关文件：0 诊断。
+- 当前 Neovim 原先持有未修改但未重读的旧源缓冲区及失效宏服务；仅刷新未修改缓冲区、重启该 Rust workspace，并清除已停止客户端的残留诊断。新代码在当前编辑器实际展开 greeter/uppercase 宏均成功，诊断为零；未改变编辑器配置或覆盖未保存内容。
+- 独立只读复核未见阻断或需要结构扭曲的问题。主代理复核后本地提交，不推送。
 
-## 验证
+## 边界与遗留
 
-- `cargo test --workspace --locked -j2`：**169 通过，0 失败，1 项既有手动性能实验忽略**（含文档测试）。补充打包输出路径冲突断言后，library_examples 的 9 项再次全部通过。
-- 根 workspace 全 targets clippy（`-D warnings`）、文档构建：通过。
-- 独立 examples/plugins wasm32 workspace 构建及全 targets clippy（locked，warnings denied）：通过。
-- 根、examples/plugins、tests/fixture 的 fmt check：通过；未改变既有 stable rustfmt 配置警告。
-- rust-analyzer 检查新宏、展开支持、产物解析、作者验收及两个插件共 8 文件：0 诊断。
-- 独立只读复核未见阻断问题；其发现的 runtime.toml 旧 alias 注释已修正。主代理复核全部差异后本地提交，不推送。
+仍保持同步字节 profile：`&[u8] -> Result<Vec<u8>, CallError>`；任意业务 codec、自动 input/output 描述未实现。provider 的条件变体应将 cfg 放到整个 plugin 模块，复杂条件属性与泛型不支持。自定义构造/生命周期钩子本次未新增。
 
-## 明确边界
+自动声明保证适用于作者路径，不覆盖故意绕过隐藏桥或原始 SDK 的代码；业务语义兼容、生成目录的防篡改及两文件原子发布仍不作承诺。同一能力 id 的重复导出、非法 manifest 名称由打包提取校验拒绝。
 
-- 自动收集的是类型声明的允许依赖上界，不是任意调用图分析。原始 SDK/隐藏展开桥有真实低层消费者，刻意绕过作者路径不享有静态声明完整性保证，核授权仍逐次执行。
-- profile 仍为 `&[u8] -> Result<Vec<u8>, CallError>`；任意 Rust 业务参数、自动 codec 和 input/output 类型描述尚未实现。不支持的签名、条件属性重写等明确报错，不暗中选协议。
-- 生成客户端不能证明业务协议语义兼容；目录登记仍读取最终清单，不校验事后人为篡改的旁车与嵌入段一致。构建工具复核输出一致，但不承诺原子发布、签名或防篡改。
+## 聚焦 API 复核清单
+
+| 项 | 位置与契约 | 结论 |
+| --- | --- | --- |
+| I1 | interface::expand：协议声明生成真实 trait、Client 和单一描述；无文件副作用，非法声明报编译错误 | 保留；跨 crate/重命名及 raw 方法实测 |
+| P1 | plugin 的选项与 identity_parts：独立显式覆盖优先，否则调用方 env!；不从包名推导能力 | 修订完成；Cargo 版本变更与单项覆盖实测 |
+| P2 | take_provider / generate 构造段：唯一 provider，字段决定依赖；init 完成后才写 Some，resolve 的普通错误不提交半成品 provider | 修订完成；无 Default 客户端或额外运行时；普通失败仍由既有桥与核回滚清理 |
+| P3 | take_export / provider_checks / dispatch：真实 impl，目标类型等同 provider，UFCS 保留同名方法；cfg 同步进清单 | 修订完成；正常别名与错误目标均真编译验证 |
+| L1 | 既有 register_plugin：Default 适配器→init→call→stop/drop；init 失败不得继续 call，核负责既有回滚 | 保留；stop 资源释放与全量生命周期回归通过，未新增用户 hook |
+
+跨操作追踪：Cargo 元数据→包身份→包登记；interface→类型描述→能力协议匹配；依赖字段→清单键和 init resolve 同一别名→租约→当前命令授权；trait impl→能力/方法分发及命令引用。旧入口已移除，低层消费者仍走原 SDK。复核限于本次作者接口与这些接缝，不宣称重新全面审计未修改的 Kernel。

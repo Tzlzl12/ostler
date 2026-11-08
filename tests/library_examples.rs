@@ -228,11 +228,11 @@ roots = [\"front-door\"]\n\
 \n\
 [[instances]]\n\
 name = \"front-door\"\n\
-package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
+package = { id = \"example-greeter\", version = \"0.1.0\" }\n\
 \n\
 [[instances]]\n\
 name = \"case-fold\"\n\
-package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
+package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
     )
     .unwrap();
     fs::write(
@@ -242,12 +242,12 @@ roots = [\"entry\"]\n\
 \n\
 [[instances]]\n\
 name = \"entry\"\n\
-package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
-bindings = { \"commands::Uppercase\" = \"shout\" }\n\
+package = { id = \"example-greeter\", version = \"0.1.0\" }\n\
+bindings = { \"uppercase\" = \"shout\" }\n\
 \n\
 [[instances]]\n\
 name = \"shout\"\n\
-package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
+package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
     )
     .unwrap();
     let cwd = runtime.join("unrelated-cwd");
@@ -266,12 +266,12 @@ max_history = 257\n\
 \n\
 [[instances]]\n\
 name = \"entry\"\n\
-package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
-bindings = { \"commands::Uppercase\" = \"shout\" }\n\
+package = { id = \"example-greeter\", version = \"0.1.0\" }\n\
+bindings = { \"uppercase\" = \"shout\" }\n\
 \n\
 [[instances]]\n\
 name = \"shout\"\n\
-package = { id = \"example.uppercase\", version = \"1.0.0\" }\n",
+package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
     )
     .unwrap();
     for (config, instance) in [
@@ -404,7 +404,7 @@ fn greeter_requires_binding_and_delegates_under_the_nested_call_budget() {
     assert!(matches!(
         missing,
         Error::MissingDependency { instance, alias }
-            if instance == "greeter" && alias == "commands::Uppercase"
+            if instance == "greeter" && alias == "uppercase"
     ));
 
     let mut kernel = Kernel::new(Limits {
@@ -417,10 +417,8 @@ fn greeter_requires_binding_and_delegates_under_the_nested_call_budget() {
     let ids = activate(
         &mut kernel,
         vec![
-            InstanceSpec::new("greeter", greeter).bind(
-                "commands::Uppercase",
-                BindingTarget::Batch("uppercase".into()),
-            ),
+            InstanceSpec::new("greeter", greeter)
+                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
             InstanceSpec::new("uppercase", uppercase),
         ],
     )
@@ -461,10 +459,8 @@ fn failed_interaction_call_still_stops_consumer_before_provider_and_releases_res
     let ids = activate(
         &mut kernel,
         vec![
-            InstanceSpec::new("greeter", greeter).bind(
-                "commands::Uppercase",
-                BindingTarget::Batch("uppercase".into()),
-            ),
+            InstanceSpec::new("greeter", greeter)
+                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
             InstanceSpec::new("uppercase", uppercase),
         ],
     )
@@ -495,10 +491,8 @@ fn greeter_unknown_method_is_rejected_before_the_guest() {
     let ids = activate(
         &mut kernel,
         vec![
-            InstanceSpec::new("greeter", greeter).bind(
-                "commands::Uppercase",
-                BindingTarget::Batch("uppercase".into()),
-            ),
+            InstanceSpec::new("greeter", greeter)
+                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
             InstanceSpec::new("uppercase", uppercase),
         ],
     )
@@ -584,15 +578,21 @@ fn example_manifests_are_derived_from_rust_artifacts_without_source_toml() {
         )
         .unwrap();
         assert_eq!(generated, embedded);
+        let cargo: toml::Value = toml::from_str(
+            &fs::read_to_string(root.join(format!("examples/plugins/{name}/Cargo.toml"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(generated.id, cargo["package"]["name"].as_str().unwrap());
+        assert_eq!(
+            generated.version.to_string(),
+            cargo["package"]["version"].as_str().unwrap()
+        );
         if name == "greeter" {
             assert_eq!(generated.dependencies.len(), 1);
-            assert_eq!(
-                generated.dependencies["commands::Uppercase"].id,
-                "example:uppercase"
-            );
+            assert_eq!(generated.dependencies["uppercase"].id, "example:uppercase");
             assert_eq!(
                 generated.provides["example:greeter"].commands["greet"].dependencies,
-                ["commands::Uppercase"],
+                ["uppercase"],
             );
         } else {
             assert!(generated.dependencies.is_empty());

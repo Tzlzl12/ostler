@@ -1,312 +1,526 @@
-use proc_macro2::TokenStream;
-use quote::quote;
-use syn::{Attribute, FnArg, Ident, ImplItem, Item, ItemMod, Pat, Type, Visibility};
+//! One `#[provider]` struct owns every require client. `#[export]` keeps a real
+//! trait impl; dispatch and the manifest are derived from those same fields.
 
-use crate::{Options, cfg, check_method, is_bytes, quoted};
+use proc_macro2::{Ident, TokenStream};
+use quote::{quote, quote_spanned};
+use syn::ext::IdentExt;
+use syn::{
+    Attribute, Fields, FnArg, Item, ItemImpl, ItemMod, ItemStruct, LitStr, Pat, Token, Type,
+    parse::{Parse, ParseStream},
+};
 
-struct Requirement {
+use crate::{cfg, check_method, is_bytes, quoted};
+
+struct PluginOptions {
+    id: Option<LitStr>,
+    version: Option<LitStr>,
+}
+
+impl Parse for PluginOptions {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let (mut id, mut version) = (None, None);
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            input.parse::<Token![=]>()?;
+            let duplicate = match key.to_string().as_str() {
+                "id" => id.replace(input.parse::<LitStr>()?).is_some(),
+                "version" => version.replace(input.parse::<LitStr>()?).is_some(),
+                "state" => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "state is no longer a plugin option; declare exactly one #[provider] struct",
+                    ));
+                }
+                _ => return Err(syn::Error::new(key.span(), "expected id or version")),
+            };
+            if duplicate {
+                return Err(syn::Error::new(key.span(), "duplicate option"));
+            }
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![,]>()?;
+        }
+        Ok(Self { id, version })
+    }
+}
+
+struct RequireField {
     name: Ident,
     alias: String,
+    ty: Type,
     cfg: Vec<Attribute>,
 }
 
-struct Group {
+struct PlainField {
     name: Ident,
     cfg: Vec<Attribute>,
-    manifest: Vec<TokenStream>,
+}
+
+struct ExportMethod {
+    name: String,
+    ident: Ident,
+    cfg: Vec<Attribute>,
+}
+
+struct Export {
+    self_ty: Type,
+    trait_path: syn::Path,
+    cfg: Vec<Attribute>,
+    methods: Vec<ExportMethod>,
 }
 
 pub(super) fn expand(args: TokenStream, input: TokenStream) -> syn::Result<TokenStream> {
-    let options: Options = syn::parse2(args)?;
-    let state = options.state.ok_or_else(|| {
-        syn::Error::new_spanned(&options.id, "plugin requires state = YourStateType")
+    let options: PluginOptions = syn::parse2(args)?;
+    let mut module: ItemMod = syn::parse2(input).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            "#[plugin] must be applied to an inline module",
+        )
     })?;
-    let mut module: ItemMod = syn::parse2(input)?;
-    let (_, items) = module
-        .content
-        .as_mut()
-        .ok_or_else(|| syn::Error::new_spanned(&module.ident, "plugin needs an inline module"))?;
-    let mut groups = Vec::new();
-    for item in items.iter_mut() {
-        if let Item::Mod(group) = item
-            && take_marker(&mut group.attrs, "export")?
-        {
-            groups.push(expand_group(group)?);
-        }
-    }
-    let mut parts = vec![
-        quote!("id = "),
-        literal(quoted(&options.id.value())),
-        quote!("\nversion = "),
-        literal(quoted(&options.version.value())),
-        quote!("\n"),
-    ];
-    let mut dispatch = Vec::new();
-    for group in groups {
-        let name = &group.name;
-        let conditions = &group.cfg;
-        for fragment in group.manifest {
-            parts.push(quote!(#(#conditions)* #fragment));
-        }
-        dispatch.push(quote! {
-            #(#conditions)*
-            value if value == #name::__INTERFACE_ID => #name::__dispatch(self, method, payload),
-        });
-    }
-    let generated = quote! {
-        impl ::kernel_sdk::Plugin for #state {
-            fn call(&mut self, capability: &str, method: &str, payload: &[u8])
-                -> ::core::result::Result<::std::vec::Vec<u8>, ::kernel_sdk::CallError>
-            {
-                match capability {
-                    #(#dispatch)*
-                    _ => Err(::kernel_sdk::CallError::Fault("unknown provided capability".into())),
+    // cfg on the module is how a whole plugin is selected. cfg_attr is not.
+    let _ = cfg(&module.attrs)?;
+    let Some((_, items)) = module.content.as_mut() else {
+        return Err(syn::Error::new_spanned(
+            &module.ident,
+            "#[plugin] needs an inline module",
+        ));
+    };
+
+    let mut provider_index = None;
+    let mut export_indexes = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        reject_removed_markers(item_attrs(item))?;
+        if let Some(attr) = marker(item_attrs(item), "export")? {
+            match item {
+                Item::Mod(_) => {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "#[export] mod has been removed; write #[export] impl Interface for Provider, with clients in #[require] fields",
+                    ));
+                }
+                Item::Impl(_) => export_indexes.push(index),
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "#[export] must be a trait impl for the #[provider] struct",
+                    ));
                 }
             }
         }
+        if marker(item_attrs(item), "provider")?.is_some() {
+            if !matches!(item, Item::Struct(_)) {
+                return Err(syn::Error::new_spanned(
+                    item,
+                    "#[provider] requires a unit struct or a named-field struct",
+                ));
+            }
+            if provider_index.replace(index).is_some() {
+                return Err(syn::Error::new_spanned(
+                    item,
+                    "plugin requires exactly one #[provider] struct; put #[cfg] on the entire plugin module for conditional variants",
+                ));
+            }
+        }
+        if let Item::Struct(item) = item
+            && marker(&item.attrs, "provider")?.is_none()
+        {
+            for field in &item.fields {
+                if let Some(attr) = marker(&field.attrs, "require")? {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "#[require] belongs on a field of the #[provider] struct",
+                    ));
+                }
+            }
+        }
+    }
+    let provider_index = provider_index.ok_or_else(|| {
+        syn::Error::new_spanned(
+            &module.ident,
+            "plugin requires exactly one #[provider] struct",
+        )
+    })?;
+
+    let Item::Struct(provider) = &mut items[provider_index] else {
+        unreachable!()
+    };
+    let (provider_name, named, requires, plains) = take_provider(provider)?;
+    let mut exports = Vec::new();
+    for index in export_indexes {
+        let Item::Impl(implementation) = &mut items[index] else {
+            unreachable!()
+        };
+        exports.push(take_export(implementation)?);
+    }
+
+    let generated = generate(
+        &options,
+        &provider_name,
+        named,
+        &requires,
+        &plains,
+        &exports,
+    );
+    items.push(Item::Verbatim(generated));
+    Ok(quote!(#module))
+}
+
+fn take_provider(
+    item: &mut ItemStruct,
+) -> syn::Result<(Ident, bool, Vec<RequireField>, Vec<PlainField>)> {
+    if !take_marker(&mut item.attrs, "provider")? {
+        unreachable!()
+    }
+    if !cfg(&item.attrs)?.is_empty() {
+        return Err(syn::Error::new_spanned(
+            item,
+            "conditional provider variants are unsupported; put #[cfg] on the entire plugin module",
+        ));
+    }
+    if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
+        return Err(syn::Error::new_spanned(
+            &item.generics,
+            "provider must be a non-generic struct",
+        ));
+    }
+    let named = match &item.fields {
+        Fields::Unit => false,
+        Fields::Named(_) => true,
+        Fields::Unnamed(_) => {
+            return Err(syn::Error::new_spanned(
+                item,
+                "provider must be a unit struct or a named-field struct",
+            ));
+        }
+    };
+    let mut requires = Vec::new();
+    let mut plains = Vec::new();
+    for field in item.fields.iter_mut() {
+        reject_removed_markers(&field.attrs)?;
+        if marker(&field.attrs, "export")?.is_some() || marker(&field.attrs, "provider")?.is_some()
+        {
+            return Err(syn::Error::new_spanned(
+                field,
+                "#[provider] and #[export] belong on the struct and trait impl, not a field",
+            ));
+        }
+        let required = take_marker(&mut field.attrs, "require")?;
+        let name = field
+            .ident
+            .clone()
+            .ok_or_else(|| syn::Error::new_spanned(&*field, "provider fields must be named"))?;
+        let conditions = cfg(&field.attrs)?;
+        if required {
+            requires.push(RequireField {
+                alias: name.unraw().to_string(),
+                name,
+                ty: field.ty.clone(),
+                cfg: conditions,
+            });
+        } else {
+            plains.push(PlainField {
+                name,
+                cfg: conditions,
+            });
+        }
+    }
+    Ok((item.ident.clone(), named, requires, plains))
+}
+
+fn take_export(item: &mut ItemImpl) -> syn::Result<Export> {
+    if !take_marker(&mut item.attrs, "export")? {
+        unreachable!()
+    }
+    reject_removed_markers(&item.attrs)?;
+    item.modifiers.require_empty()?;
+    if item.unsafety.is_some()
+        || !item.generics.params.is_empty()
+        || item.generics.where_clause.is_some()
+    {
+        return Err(syn::Error::new_spanned(
+            item,
+            "export impl must be a safe, non-generic trait impl; put #[cfg] on the impl or its methods",
+        ));
+    }
+    let Some((trait_path, _)) = item.trait_.clone() else {
+        return Err(syn::Error::new_spanned(
+            item,
+            "#[export] must be a trait impl; inherent helpers stay unexported",
+        ));
+    };
+    if trait_path
+        .segments
+        .iter()
+        .any(|segment| !segment.arguments.is_empty())
+    {
+        return Err(syn::Error::new_spanned(
+            &trait_path,
+            "exported traits must be non-generic interface traits",
+        ));
+    }
+    let impl_cfg = cfg(&item.attrs)?;
+    let mut methods = Vec::new();
+    for method in &item.items {
+        let syn::ImplItem::Fn(method) = method else {
+            return Err(syn::Error::new_spanned(
+                method,
+                "export impl contains methods only; put helpers in an inherent impl",
+            ));
+        };
+        reject_removed_markers(&method.attrs)?;
+        check_method(&method.sig)?;
+        let conditions = cfg(&method.attrs)?;
+        let sig = &method.sig;
+        if sig.inputs.len() != 2 {
+            return Err(syn::Error::new_spanned(
+                sig,
+                "export methods take only self and one &[u8] payload; dependencies are #[require] fields",
+            ));
+        }
+        let FnArg::Typed(payload) = &sig.inputs[1] else {
+            unreachable!()
+        };
+        if !payload.attrs.is_empty() || !matches!(&*payload.pat, Pat::Ident(_)) {
+            return Err(syn::Error::new_spanned(
+                payload,
+                "payload needs a plain parameter name without attributes",
+            ));
+        }
+        if !is_bytes(&payload.ty) {
+            return Err(syn::Error::new_spanned(
+                &payload.ty,
+                "this protocol profile takes &[u8]; no implicit codec is selected",
+            ));
+        }
+        let name = sig.ident.unraw().to_string();
+        methods.push(ExportMethod {
+            name,
+            ident: sig.ident.clone(),
+            cfg: conditions,
+        });
+    }
+    Ok(Export {
+        self_ty: (*item.self_ty).clone(),
+        trait_path,
+        cfg: impl_cfg,
+        methods,
+    })
+}
+
+fn generate(
+    options: &PluginOptions, provider: &Ident, named: bool, requires: &[RequireField],
+    plains: &[PlainField], exports: &[Export],
+) -> TokenStream {
+    let mut parts = identity_parts("id", options.id.as_ref(), "CARGO_PKG_NAME");
+    parts.push(quote!("\n"));
+    parts.extend(identity_parts(
+        "version",
+        options.version.as_ref(),
+        "CARGO_PKG_VERSION",
+    ));
+    parts.push(quote!("\n"));
+    for field in requires {
+        let conditions = &field.cfg;
+        let header = format!("\n[dependencies.{}]\nid = ", quoted(&field.alias));
+        let ty = &field.ty;
+        parts.push(quote!(#(#conditions)* #header));
+        parts.push(quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Contract>::ID_TOML));
+        parts.push(quote!(#(#conditions)* "\nversion = "));
+        parts
+            .push(quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Contract>::VERSION_TOML));
+        parts.push(quote!(#(#conditions)* "\n"));
+    }
+    let mut dispatch = Vec::new();
+    let mut provider_checks = Vec::new();
+    for export in exports {
+        let impl_cfg = &export.cfg;
+        let trait_path = &export.trait_path;
+        let self_ty = &export.self_ty;
+        // Let Rust establish type identity, including aliases and self:: paths.
+        provider_checks.push(quote! {
+            #(#impl_cfg)*
+            const _: fn() = || {
+                let _: ::core::option::Option<#provider> =
+                    ::core::option::Option::<#self_ty>::None;
+            };
+        });
+        let id_toml = quote!(<dyn #trait_path as ::kernel_sdk::__private::Contract>::ID_TOML);
+        let version_toml =
+            quote!(<dyn #trait_path as ::kernel_sdk::__private::Contract>::VERSION_TOML);
+        parts.push(quote!(#(#impl_cfg)* "\n[provides."));
+        parts.push(quote!(#(#impl_cfg)* #id_toml));
+        parts.push(quote!(#(#impl_cfg)* "]\nversion = "));
+        parts.push(quote!(#(#impl_cfg)* #version_toml));
+        parts.push(quote!(#(#impl_cfg)* "\n"));
+        let mut arms = Vec::new();
+        for method in &export.methods {
+            let mut method_cfg = impl_cfg.clone();
+            method_cfg.extend(method.cfg.iter().cloned());
+            let suffix = format!(".commands.{}]\ndependencies = [", quoted(&method.name));
+            parts.push(quote!(#(#method_cfg)* "\n[provides."));
+            parts.push(quote!(#(#method_cfg)* #id_toml));
+            parts.push(quote!(#(#method_cfg)* #suffix));
+            for field in requires {
+                let mut dep_cfg = method_cfg.clone();
+                dep_cfg.extend(field.cfg.iter().cloned());
+                let alias = format!("{},", quoted(&field.alias));
+                parts.push(quote!(#(#dep_cfg)* #alias));
+            }
+            parts.push(quote!(#(#method_cfg)* "]\n"));
+            let method_name = &method.name;
+            let method_ident = &method.ident;
+            arms.push(quote! {
+                #(#method_cfg)*
+                #method_name => <#provider as #trait_path>::#method_ident(state, payload),
+            });
+        }
+        let capability = quote!(<dyn #trait_path as ::kernel_sdk::__private::Contract>::ID);
+        dispatch.push(quote! {
+            #(#impl_cfg)*
+            value if value == #capability => match method {
+                #(#arms)*
+                _ => ::core::result::Result::Err(::kernel_sdk::CallError::Fault(
+                    "unknown provided method".into(),
+                )),
+            },
+        });
+    }
+
+    let constructed = if named {
+        let mut inits = Vec::new();
+        for field in requires {
+            let conditions = &field.cfg;
+            let name = &field.name;
+            let ty = &field.ty;
+            let alias = &field.alias;
+            let span = name.span();
+            let init = quote_spanned! {span=>
+                #name: <#ty as ::kernel_sdk::__private::ContractClient>::__resolve(#alias)?
+            };
+            inits.push(quote!(#(#conditions)* #init));
+        }
+        for field in plains {
+            let conditions = &field.cfg;
+            let name = &field.name;
+            let span = name.span();
+            let init = quote_spanned! {span=>
+                #name: ::core::default::Default::default()
+            };
+            inits.push(quote!(#(#conditions)* #init));
+        }
+        quote!(#provider { #(#inits),* })
+    } else {
+        quote!(#provider)
+    };
+
+    quote! {
+        #(#provider_checks)*
+        struct __KernelPluginAdapter(::core::option::Option<#provider>);
+
+        impl ::core::default::Default for __KernelPluginAdapter {
+            fn default() -> Self {
+                Self(::core::option::Option::None)
+            }
+        }
+
+        impl ::kernel_sdk::Plugin for __KernelPluginAdapter {
+            fn init(&mut self) -> ::core::result::Result<(), ::kernel_sdk::CallError> {
+                self.0 = ::core::option::Option::Some(#constructed);
+                ::core::result::Result::Ok(())
+            }
+
+            fn call(
+                &mut self, capability: &str, method: &str, payload: &[u8],
+            ) -> ::core::result::Result<::std::vec::Vec<u8>, ::kernel_sdk::CallError> {
+                let state = self.0.as_mut().ok_or(::kernel_sdk::CallError::Revoked)?;
+                match capability {
+                    #(#dispatch)*
+                    _ => ::core::result::Result::Err(::kernel_sdk::CallError::Fault(
+                        "unknown provided capability".into(),
+                    )),
+                }
+            }
+        }
+
         const __KERNEL_MANIFEST_PARTS: &[&str] = &[#(#parts),*];
         #[used]
         #[cfg_attr(target_arch = "wasm32", unsafe(link_section = "kernel.plugin.manifest.v1"))]
         static __KERNEL_MANIFEST: [u8; ::kernel_sdk::__private::concat_len(__KERNEL_MANIFEST_PARTS)] =
             ::kernel_sdk::__private::concat(__KERNEL_MANIFEST_PARTS);
-        ::kernel_sdk::register_plugin!(#state);
-    };
-    items.push(Item::Verbatim(generated));
-    Ok(quote!(#module))
+        ::kernel_sdk::register_plugin!(__KernelPluginAdapter);
+    }
 }
 
-fn expand_group(module: &mut ItemMod) -> syn::Result<Group> {
-    let name = module.ident.clone();
-    let group_cfg = cfg(&module.attrs)?;
-    let (_, items) = module
-        .content
-        .as_mut()
-        .ok_or_else(|| syn::Error::new_spanned(&name, "export needs an inline module"))?;
-    let mut provided = None;
-    let mut requirements = Vec::new();
-    let mut implementation = None;
-    for (index, item) in items.iter_mut().enumerate() {
-        match item {
-            Item::Type(alias) => {
-                let is_provide = take_marker(&mut alias.attrs, "provide")?;
-                let is_require = take_marker(&mut alias.attrs, "require")?;
-                if !is_provide && !is_require {
-                    continue;
-                }
-                if is_provide && is_require
-                    || !alias.generics.params.is_empty()
-                    || alias.generics.where_clause.is_some()
-                {
-                    return Err(syn::Error::new_spanned(
-                        alias,
-                        "contract alias must have exactly one marker and no generics",
-                    ));
-                }
-                // The enclosing generated descriptor needs this alias; it is not
-                // exported from the author's plugin or added to the SDK API.
-                alias.vis = syn::parse_quote!(pub(super));
-                if is_provide {
-                    if provided.replace(alias.ident.clone()).is_some() {
-                        return Err(syn::Error::new_spanned(
-                            alias,
-                            "export group provides exactly one interface",
-                        ));
-                    }
-                    if !cfg(&alias.attrs)?.is_empty() {
-                        return Err(syn::Error::new_spanned(
-                            alias,
-                            "put the provided interface condition on the entire export module",
-                        ));
-                    }
-                } else {
-                    requirements.push(Requirement {
-                        name: alias.ident.clone(),
-                        alias: format!("{}::{}", name, alias.ident),
-                        cfg: cfg(&alias.attrs)?,
-                    });
-                }
-            }
-            Item::Impl(value) => {
-                let duplicate = implementation.replace(index).is_some();
-                if duplicate
-                    || value.trait_.is_some()
-                    || !value.generics.params.is_empty()
-                    || value.generics.where_clause.is_some()
-                    || value.unsafety.is_some()
-                    || !cfg(&value.attrs)?.is_empty()
-                {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "export group needs one non-generic inherent impl; put cfg on the module or methods",
-                    ));
-                }
-            }
-            _ => {}
-        }
+fn identity_parts(key: &str, explicit: Option<&LitStr>, env_key: &str) -> Vec<TokenStream> {
+    if let Some(value) = explicit {
+        let prefix = format!("{key} = ");
+        let rendered = quoted(&value.value());
+        vec![quote!(#prefix), quote!(#rendered)]
+    } else {
+        // Cargo package names and semver cannot contain quotes or control
+        // characters, so the user crate's env! value can be wrapped directly.
+        // Explicit overrides still go through the TOML serializer above.
+        let open = format!("{key} = \"");
+        vec![quote!(#open), quote!(env!(#env_key)), quote!("\"")]
     }
-    let api = provided.ok_or_else(|| {
-        syn::Error::new_spanned(
-            &name,
-            "export group requires #[provide] type Api = InterfaceClient",
-        )
-    })?;
-    let index = implementation
-        .ok_or_else(|| syn::Error::new_spanned(&name, "export group requires its state impl"))?;
-    let Item::Impl(implementation) = &mut items[index] else {
-        unreachable!()
-    };
-    let state = implementation.self_ty.clone();
-    let mut signatures = Vec::new();
-    let mut dispatch = Vec::new();
-    let mut method_names = Vec::new();
-    let mut manifest = Vec::new();
-    for dependency in &requirements {
-        let alias = &dependency.alias;
-        let ty = &dependency.name;
-        let conditions = &dependency.cfg;
-        for fragment in [
-            literal(format!("\n[dependencies.{}]\nid = ", quoted(alias))),
-            quote!(<#name::#ty as ::kernel_sdk::__private::ContractClient>::ID_TOML),
-            quote!("\nversion = "),
-            quote!(<#name::#ty as ::kernel_sdk::__private::ContractClient>::VERSION_TOML),
-            quote!("\n"),
-        ] {
-            manifest.push(quote!(#(#conditions)* #fragment));
-        }
-    }
-    manifest.extend([
-        quote!("\n[provides."),
-        quote!(<#name::#api as ::kernel_sdk::__private::ContractClient>::ID_TOML),
-        quote!("]\nversion = "),
-        quote!(<#name::#api as ::kernel_sdk::__private::ContractClient>::VERSION_TOML),
-        quote!("\n"),
-    ]);
-    for method in &mut implementation.items {
-        let ImplItem::Fn(method) = method else {
-            return Err(syn::Error::new_spanned(
-                method,
-                "export impl contains methods only; put helpers outside the export impl",
-            ));
-        };
-        check_method(&method.sig)?;
-        let conditions = cfg(&method.attrs)?;
-        let sig = &method.sig;
-        let method_name = sig.ident.to_string();
-        let method_ident = &sig.ident;
-        let mut arguments = Vec::new();
-        let mut has_payload = false;
-        for argument in sig.inputs.iter().skip(1) {
-            let FnArg::Typed(argument) = argument else {
-                unreachable!()
-            };
-            if !argument.attrs.is_empty() || !matches!(&*argument.pat, Pat::Ident(_)) {
-                return Err(syn::Error::new_spanned(
-                    argument,
-                    "export parameters need plain names without attributes",
-                ));
-            }
-            if is_bytes(&argument.ty) {
-                if has_payload {
-                    return Err(syn::Error::new_spanned(argument, "one &[u8] business payload is allowed"));
-                }
-                has_payload = true;
-                arguments.push(quote!(payload));
-            } else if let Some(dependency) = requirements.iter().find(|dependency| matches!(&*argument.ty, Type::Path(path) if path.qself.is_none() && path.path.is_ident(&dependency.name))) {
-                let ty = &dependency.name;
-                let alias = &dependency.alias;
-                arguments.push(quote!(<#ty as ::kernel_sdk::__private::ContractClient>::__resolve(#alias)?));
-            } else {
-                return Err(syn::Error::new_spanned(argument, "dependency parameters must use a #[require] type alias; business input in this profile is &[u8]"));
-            }
-        }
-        if !has_payload {
-            return Err(syn::Error::new_spanned(
-                sig,
-                "export method requires a &[u8] business payload",
-            ));
-        }
-        let mut declaration = sig.clone();
-        for parameter in &mut declaration.inputs {
-            if let FnArg::Typed(parameter) = parameter
-                && let Pat::Ident(binding) = &mut *parameter.pat
-            {
-                binding.mutability = None;
-                binding.by_ref = None;
-            }
-        }
-        signatures.push(quote!(#(#conditions)* #declaration;));
-        method_names.push(quote!(#(#conditions)* #method_name));
-        dispatch.push(quote! {
-            #(#conditions)*
-            #method_name => <#state as __KernelCommands>::#method_ident(state, #(#arguments),*),
-        });
-        let mut fragments = vec![
-            quote!("\n[provides."),
-            quote!(<#name::#api as ::kernel_sdk::__private::ContractClient>::ID_TOML),
-            literal(format!(
-                ".commands.{}]\ndependencies = [",
-                quoted(&method_name)
-            )),
-        ];
-        for dependency in &requirements {
-            let conditions = &dependency.cfg;
-            let alias = literal(format!("{},", quoted(&dependency.alias)));
-            fragments.push(quote!(#(#conditions)* #alias));
-        }
-        fragments.push(quote!("]\n"));
-        for fragment in fragments {
-            manifest.push(quote!(#(#conditions)* #fragment));
-        }
-        method.vis = Visibility::Inherited;
-    }
-    // Private traits give method groups their own namespace while self stays the
-    // real state type. No method-body rewriting, facade state or cross-module hooks.
-    implementation.trait_ = Some((syn::parse_quote!(__KernelCommands), Default::default()));
-    items.push(Item::Verbatim(quote! {
-        trait __KernelCommands { #(#signatures)* }
-        const _: () = ::kernel_sdk::__private::assert_methods(
-            <#api as ::kernel_sdk::__private::ContractClient>::METHODS, &[#(#method_names),*]);
-        pub(super) const __INTERFACE_ID: &str = <#api as ::kernel_sdk::__private::ContractClient>::ID;
-        pub(super) fn __dispatch(state: &mut #state, method: &str, payload: &[u8])
-            -> ::core::result::Result<::std::vec::Vec<u8>, ::kernel_sdk::CallError>
-        {
-            match method {
-                #(#dispatch)*
-                _ => Err(::kernel_sdk::CallError::Fault("unknown provided method".into())),
-            }
-        }
-    }));
-    Ok(Group {
-        name,
-        cfg: group_cfg,
-        manifest,
-    })
 }
 
-fn take_marker(attrs: &mut Vec<Attribute>, marker: &str) -> syn::Result<bool> {
-    let matches: Vec<_> = attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident(marker))
-        .collect();
-    for attr in &matches {
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(item) => &item.attrs,
+        Item::Enum(item) => &item.attrs,
+        Item::ExternCrate(item) => &item.attrs,
+        Item::Fn(item) => &item.attrs,
+        Item::ForeignMod(item) => &item.attrs,
+        Item::Impl(item) => &item.attrs,
+        Item::Macro(item) => &item.attrs,
+        Item::Mod(item) => &item.attrs,
+        Item::Static(item) => &item.attrs,
+        Item::Struct(item) => &item.attrs,
+        Item::Trait(item) => &item.attrs,
+        Item::TraitAlias(item) => &item.attrs,
+        Item::Type(item) => &item.attrs,
+        Item::Union(item) => &item.attrs,
+        Item::Use(item) => &item.attrs,
+        Item::Verbatim(_) => &[],
+        _ => &[],
+    }
+}
+
+fn reject_removed_markers(attrs: &[Attribute]) -> syn::Result<()> {
+    if let Some(attr) = marker(attrs, "provide")? {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "#[provide] aliases have been removed; export the trait with #[export] impl Interface for Provider and declare clients as #[require] fields",
+        ));
+    }
+    Ok(())
+}
+
+fn marker<'a>(attrs: &'a [Attribute], name: &str) -> syn::Result<Option<&'a Attribute>> {
+    let mut found = None;
+    for attr in attrs {
+        if !attr.path().is_ident(name) {
+            continue;
+        }
         if !matches!(attr.meta, syn::Meta::Path(_)) {
             return Err(syn::Error::new_spanned(
                 attr,
                 "contract markers do not take arguments",
             ));
         }
+        if found.replace(attr).is_some() {
+            return Err(syn::Error::new_spanned(attr, "duplicate contract marker"));
+        }
     }
-    if matches.len() > 1 {
-        return Err(syn::Error::new_spanned(
-            matches[1],
-            "duplicate contract marker",
-        ));
-    }
-    let found = !matches.is_empty();
-    attrs.retain(|attr| !attr.path().is_ident(marker));
     Ok(found)
 }
 
-fn literal(value: String) -> TokenStream {
-    quote!(#value)
+fn take_marker(attrs: &mut Vec<Attribute>, name: &str) -> syn::Result<bool> {
+    let found = marker(attrs, name)?.is_some();
+    if found {
+        attrs.retain(|attr| !attr.path().is_ident(name));
+    }
+    Ok(found)
 }

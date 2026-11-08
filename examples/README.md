@@ -68,11 +68,11 @@ max_history = 16
 
 [[instances]]
 name = "welcome"
-package = { id = "example.greeter", version = "1.0.0" }
+package = { id = "example-greeter", version = "0.1.0" }
 
 [[instances]]
 name = "formatter"
-package = { id = "example.uppercase", version = "1.0.0" }
+package = { id = "example-uppercase", version = "0.1.0" }
 ```
 
 相对包路径按**该配置文件所在目录**解析，与启动宿主的工作目录无关。实例名和包目录名可以独立修改；包身份按清单 id 和精确 version 匹配，不猜名字、不选最新。
@@ -139,7 +139,7 @@ let policy = kernel::behavior_policy!("examples/host-policy.toml");
 - `packages` 是显式包来源，不扫描父目录或旁边目录。登记和编译不会启动插件，也不意味着已授权。
 - `instances` 是本次允许按需启动的候选；`roots` 指定必须启用的新实例。未选中的候选不启动，未列入的已登记包不参与选择。
 - 必需依赖只有一个合格候选才自动绑定；没有候选报缺失，多个候选报歧义，不按目录顺序猜测。
-- 在消费者的 `[[instances]]` 表中加入 `bindings = { "commands::Uppercase" = "formatter" }` 可明确选择。该名称由导出模块和依赖类型别名生成，不是提供者插件名。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
+- 在消费者的 `[[instances]]` 表中加入 `bindings = { uppercase = "formatter" }` 可明确选择。绑定名就是 provider 的依赖字段名，不是提供者插件名。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
 - 长期宿主的 `allow_existing = ["keeper"]` 只是请求；还要程序在构造时允许复用，或在实例就绪后调用 `kernel.grant_existing(id)` 授予具体代际。授权不会传给同名新实例。复用者不属于本批 stop，本示例没有授予复用，也没有跨进程安装数据库。
 - 独立 `register` 拒绝同身份重复、允许不同版本并存。`configure` 对同一绝对目录复用已登记快照，不再读取已改/已删文件；不同目录的同身份不会偷偷替换。裸字节 install 保留同身份可重复安装，不占目录身份。
 - 批量登记逐项报告，**不是原子事务**。现有 Kernel 配置加载失败保留成功项但不提交激活；prepare 失败释放临时 Kernel，报告中的 ID 随之失效。错误包含失败路径和原因。
@@ -172,12 +172,16 @@ if !stopped.is_success() {
 ## 插件作者入口与业务约定
 
 - [`plugins/contracts/src/lib.rs`](plugins/contracts/src/lib.rs)：`#[interface]` 标注真实 Rust trait，一次定义协议身份、精确版本和方法，生成 `UppercaseClient`、`GreetingClient`。
-- [`plugins/uppercase/src/lib.rs`](plugins/uppercase/src/lib.rs)：`#[plugin]` 模块中的 `#[provide] type Api = …Client` 和普通方法生成导出及清单。
-- [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：`#[require] type Uppercase = …Client` 保留真实 Rust 类型别名；`greet(&mut self, uppercase: Uppercase, payload: &[u8])` 直接获得可调用客户端。
+- [`plugins/uppercase/src/lib.rs`](plugins/uppercase/src/lib.rs)：`#[provider]` 标记结构体，平铺的 `#[export] impl Uppercase for UppercaseProvider` 按真实 Rust trait 导出能力。
+- [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：`#[require] uppercase: UppercaseClient` 是真实字段；普通 `impl Greeting for Greeter` 中直接 `self.uppercase.convert(payload)`，不再添加注入参数或套一层模块。
 
-修改依赖只改 Rust 声明、重新构建并打包，不再同步另一份列表。允许使用的依赖是导出模块声明的上界，模块内方法共享该组绑定；客户端参数必须使用已标记的别名，否则编译失败。增加或遗漏接口方法也接受编译期核对。元数据经关联常量由 Rust 求值，不扫描任意调用图、不用全局注册、不运行插件。跨模块使用 `模块::类型别名` 稳定区分绑定；宏用模块私有 trait 隔离同名方法，`self` 仍是原 state。
+`#[plugin]` 的 id/version 默认使用该 crate 的 Cargo package.name/package.version，允许显式覆盖。当前包身份为 `example-greeter@0.1.0`、`example-uppercase@0.1.0`；**能力协议仍是下表的 1.0.0**。包名原样使用，不自动将连字符改成点。
 
-当前接口 profile 保持 `&[u8] -> Result<Vec<u8>, CallError>`，不暗中选择新的业务 codec；任意 Rust 参数和 input/output 自动类型描述尚未实现。不支持的声明明确报错。整组、方法和依赖别名可直接 `#[cfg]`；release/fat-LTO 保留及增量重建由真实构建测试覆盖。原始 SDK 是受核授权的低层接口，刻意绕过生成路径不享有自动声明保证。
+依赖只在字段声明一次；字段名就是本地绑定名，例如 `uppercase`。provider 的所有导出命令都获得全部已声明依赖的允许上界，不推导方法体；不同字段可指向同种 Client 并绑定不同实例。普通字段按其类型 Default 初始化，客户端在 init 注入，provider 本身无需 Default。客户端保留到 stop，资源随实例释放，使用时仍接受当前命令授权和撤销检查。
+
+导出是普通 trait impl，Rust 检查方法签名及完整性；多个 trait 的同名 run 通过 UFCS 区分，共享同一真实 provider。宏不改方法体、不生成私有命令 trait，也不从 trait 名猜 Client 路径。跨 crate 协议描述由 Rust 求值；不写共享文件、不运行插件。旧 state 参数、export 子模块及 provide 别名入口移除。
+
+当前字节 profile 不变：`&[u8] -> Result<Vec<u8>, CallError>`。任意业务 codec 和 input/output 自动描述仍未实现。支持导出 impl、方法和字段直接 cfg；release/fat-LTO、增量源码/Cargo 版本变更及漏声明的真实编译失败由验收测试覆盖。低层 SDK 仍有实际消费者，刻意绕过生成路径不获得静态完整性保证。
 
 | 能力 @ 版本 | 方法 | 输入 | 输出 |
 | --- | --- | --- | --- |

@@ -149,11 +149,11 @@ max_history = 16
 
 [[instances]]
 name = "welcome"
-package = { id = "example.greeter", version = "1.0.0" }
+package = { id = "example-greeter", version = "0.1.0" }
 
 [[instances]]
 name = "formatter"
-package = { id = "example.uppercase", version = "1.0.0" }
+package = { id = "example-uppercase", version = "0.1.0" }
 ```
 
 在应用自己的 async 流程中使用；只有一个 Kernel：
@@ -364,17 +364,19 @@ stderr 诊断转义控制字符；stdout 为保持业务字节协议不做终端
 
 ## 编写插件
 
-独立 guest crate 依赖 `kernel-sdk`，共享接口库使用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明 Rust trait，生成可调用的 `TraitNameClient`。插件使用 `#[kernel_sdk::plugin(id = "…", version = "…", state = State)]` 包住普通 Rust 模块；`#[export]` 模块中的 `#[provide] type Api = …Client` 指明提供接口，`#[require] type Uppercase = …Client` 声明可注入依赖，方法直接接收 `uppercase: Uppercase`。完整可运行代码见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
+独立 guest crate 依赖 `kernel-sdk`。共享接口库用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。完整代码见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
 
-- 依赖身份和协议版本来自 Client 类型的接口常量，宏不反射外部源码、不要求手写 WIT、resolve 字符串或依赖表。漏标 require 的客户端参数、遗漏接口方法会编译失败。
-- 本地绑定名为 `导出模块::类型别名`，如 `commands::Uppercase`；多个模块同名别名不会混成同一绑定。整组方法共享该组声明的允许依赖上界，不声称推导实际调用图。
-- 宏生成私有方法组 trait；`self` 仍是真实 state，不改写方法体。不同能力的同名方法能并存，注入客户端不进入外部业务 payload。
-- 当前同步字节 profile：每个接口方法接收 `&[u8]`，返回 `Result<Vec<u8>, CallError>`。不静默为任意 Rust 类型选择 codec；input/output 自动类型描述仍未实现。支持导出模块、方法和依赖别名的直接 `#[cfg]`；不支持项明确报编译错误。
+- `#[kernel_sdk::plugin] mod plugin` 默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。能力 id/协议版本仍由 interface 明确定义。
+- `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段，例如 `uppercase: UppercaseClient`。字段名就是绑定名，字段同时作为依赖来源与实际可调用对象。普通字段以各自 `Default` 初始化，不要求 provider 或客户端实现 `Default`。
+- `#[export] impl Greeting for Greeter` 直接导出真实 Rust trait 实现，不再嵌套命令模块、重复 provide 别名或 state 参数。签名和缺失/多余方法由 Rust 编译器约束；不同 trait 的同名方法以 UFCS 分发，不生成私有命令 trait。
+- 采用 provider 统一权限：所有导出命令都引用其全部依赖字段。客户端在 init 注入并持有到实例停止，缓存调用仍受核的当前命令授权与撤销检查；不推导任意方法体调用图。
+- 元数据通过 Rust 解析跨 crate trait/Client 类型，支持导入重命名和类型别名，不猜测客户端路径。漏标 require 的生成客户端字段因不能默认构造而编译失败。不要求手写 WIT、resolve 字符串或依赖表。
+- 当前同步字节 profile 保持 `&[u8] -> Result<Vec<u8>, CallError>`，不暗选 codec；input/output 自动描述仍未实现。支持导出 impl、方法、依赖/普通字段直接 `#[cfg]`；provider 条件变体应将 cfg 放到整个 plugin 模块，不支持项明确报错。
 - 原有 `Plugin` / `register_plugin!` / 原始 Client 保留给实际低层消费者和测试夹具；手动绕过作者宏不获得自动声明完整性保证，核仍逐次授权。业务预期错误使用 `CallError::Application`，不用 panic 表达。
 
 trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步执行栈让出给应用驱动；本版同实例仍串行，不把这一策略描述成 Wasmtime 的普遍并发限制。
 
-普通作者调用生成客户端的方法（如 `uppercase.convert(payload)`）；解析与绑定注入由包装生成，宿主无业务分支。低层 `Client::resolve` / `call` 仍接受核的当前命令授权检查，缓存资源不能绕过。
+普通作者直接调用字段上的客户端方法（如 `self.uppercase.convert(payload)`）；解析与构造由 init 适配器完成，宿主无业务分支。低层 `Client::resolve` / `call` 仍接受核授权检查。
 
 本 profile 的 guest 编译目标是 `wasm32-unknown-unknown`。wit-bindgen 将组件元数据嵌入 core module，随后由 `wit-component::ComponentEncoder` 包装成 Component。不能直接把未包装的 core module 当作 component 安装。
 
