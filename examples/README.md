@@ -4,7 +4,7 @@
 
 - `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
 - `interaction`：用编译期宿主策略授权行为，再读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
-- `componentize`：复用 `wit-component` 将 SDK core module 编码为组件，不负责下载安装或生成业务声明。
+- `componentize`：复用 `wit-component` 包装组件，并从 Wasm 嵌入的 Rust 契约生成清单；不执行插件、不下载安装。
 - `profiler`：读取相同运行配置，展示宿主持有的生命周期快照；成功或准备失败后都能查看已有记录。
 
 ## 从零构建并运行
@@ -18,7 +18,7 @@ rustup target add wasm32-unknown-unknown
 cargo build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked -j2
 ```
 
-`plugins/` 有自己的 workspace 和锁文件，包含两个独立 `cdylib`，不是测试夹具的 feature 变体。SDK 产出的是带 WIT 元数据的 **core module**，不能直接作为 component 安装。
+`plugins/` 有自己的 workspace 和锁文件，包含共享 Rust 接口库 `contracts` 和两个独立 `cdylib`，不是测试夹具的 feature 变体。SDK 将固定 WIT 元数据和生成的契约元数据一起嵌入 **core module**；它不能直接作为 component 安装。
 
 ### 2. 最小宿主
 
@@ -33,21 +33,18 @@ stdout 为 `HELLO`。也可以将组件目录作为 minimal 的参数：
 cargo run --locked -j2 --example minimal -- /path/to/components
 ```
 
-该低层入门示例仍从仓库读取 uppercase 清单，组件文件名为 `uppercase.component.wasm`，不是通用包管理入口。阅读 [`minimal.rs`](minimal.rs)：清单与组件 → install → activate → 应用驱动 → submit → 再次驱动 → 显式 stop。
+该低层宿主直接从 `uppercase.component.wasm` 读取嵌入的契约，不读取仓库中的源清单。阅读 [`minimal.rs`](minimal.rs)：组件 → 提取 Manifest → install → activate → 应用驱动 → submit → 再次驱动 → 显式 stop。
 
 ### 3. 准备目录插件包
 
 每个包目录固定使用 `plugin.toml` 和 `plugin.wasm`。目录名不代表插件身份：插件 id、精确版本、提供能力、命令及本地依赖都来自静态清单。提供能力下的 `commands.<方法名>.dependencies` 引用根 `dependencies` 中定义的本地名称；一个方法可以同时引用多个依赖。
 
 ```sh
-mkdir -p target/example-packages/formatter target/example-packages/welcome
-cp examples/plugins/uppercase/plugin.toml target/example-packages/formatter/plugin.toml
-cp examples/plugins/greeter/plugin.toml target/example-packages/welcome/plugin.toml
 cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter/plugin.wasm
 cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-packages/welcome/plugin.wasm
 ```
 
-`componentize` 自动创建输出目录，并覆盖同名输出；`cp` 也是这里显式的**本地打包步骤**。Kernel 的目录登记入口只读取已存在的目录，不复制、删除或修改包。编码入口仅用于可信的本地构建产物，没有分发签名或编译硬配额承诺。
+`componentize` 自动创建输出目录，同时写组件和由嵌入元数据提取的清单（输出文件名换成 `.toml`，因此 `plugin.wasm` 对应 `plugin.toml`），覆盖同名生成物。两个插件目录中不再有手写 plugin.toml，也没有复制模板步骤。元数据缺失、重复、非法或编码后丢失会报错，不回退到手写清单；全过程不执行插件。Kernel 目录登记仍只读取包，不负责生成或修改。此入口用于可信本地构建产物，不承诺两文件原子发布、分发签名或编译硬配额。
 
 ### 4. 配置并运行多插件宿主
 
@@ -110,7 +107,7 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
   → Kernel::stop_batch（只清理本批新实例，逆依赖顺序逐项报告）
 ```
 
-示例业务调用为：宿主 greet → greeter resolve("uppercase") → uppercase convert → greeter 拼接问候。它不是宿主自己执行大小写转换。
+示例业务调用为：宿主 greet → 生成包装注入 `Uppercase` → greeter 调用 `uppercase.convert(payload)` → Kernel 转发给 uppercase → greeter 拼接问候。greeter 不写 resolve 字符串或重复依赖声明，宿主也不执行大小写转换。
 
 ## 程序限制行为，运行配置填写参数
 
@@ -142,7 +139,7 @@ let policy = kernel::behavior_policy!("examples/host-policy.toml");
 - `packages` 是显式包来源，不扫描父目录或旁边目录。登记和编译不会启动插件，也不意味着已授权。
 - `instances` 是本次允许按需启动的候选；`roots` 指定必须启用的新实例。未选中的候选不启动，未列入的已登记包不参与选择。
 - 必需依赖只有一个合格候选才自动绑定；没有候选报缺失，多个候选报歧义，不按目录顺序猜测。
-- 在消费者的 `[[instances]]` 表中加入 `bindings = { uppercase = "formatter" }` 可明确选择。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
+- 在消费者的 `[[instances]]` 表中加入 `bindings = { "commands::Uppercase" = "formatter" }` 可明确选择。该名称由导出模块和依赖类型别名生成，不是提供者插件名。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
 - 长期宿主的 `allow_existing = ["keeper"]` 只是请求；还要程序在构造时允许复用，或在实例就绪后调用 `kernel.grant_existing(id)` 授予具体代际。授权不会传给同名新实例。复用者不属于本批 stop，本示例没有授予复用，也没有跨进程安装数据库。
 - 独立 `register` 拒绝同身份重复、允许不同版本并存。`configure` 对同一绝对目录复用已登记快照，不再读取已改/已删文件；不同目录的同身份不会偷偷替换。裸字节 install 保留同身份可重复安装，不占目录身份。
 - 批量登记逐项报告，**不是原子事务**。现有 Kernel 配置加载失败保留成功项但不提交激活；prepare 失败释放临时 Kernel，报告中的 ID 随之失效。错误包含失败路径和原因。
@@ -174,11 +171,13 @@ if !stopped.is_success() {
 
 ## 插件作者入口与业务约定
 
-- [`plugins/uppercase/src/lib.rs`](plugins/uppercase/src/lib.rs)：实现 `Plugin` 并用 `register_plugin!` 导出。
-- [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：通过 `Client` 调用清单声明的依赖，不自行实现大写转换。
-- [`plugins/uppercase/plugin.toml`](plugins/uppercase/plugin.toml)、[`plugins/greeter/plugin.toml`](plugins/greeter/plugin.toml)：业务能力、精确版本及依赖的唯一声明来源。Rust trait 负责行为；不额外维护运行时 descriptor。
+- [`plugins/contracts/src/lib.rs`](plugins/contracts/src/lib.rs)：`#[interface]` 标注真实 Rust trait，一次定义协议身份、精确版本和方法，生成 `UppercaseClient`、`GreetingClient`。
+- [`plugins/uppercase/src/lib.rs`](plugins/uppercase/src/lib.rs)：`#[plugin]` 模块中的 `#[provide] type Api = …Client` 和普通方法生成导出及清单。
+- [`plugins/greeter/src/lib.rs`](plugins/greeter/src/lib.rs)：`#[require] type Uppercase = …Client` 保留真实 Rust 类型别名；`greet(&mut self, uppercase: Uppercase, payload: &[u8])` 直接获得可调用客户端。
 
-这些仍是低层 SDK 示例：当前已迁移清单与核授权，但尚未实现 Rust 类型／宏自动生成清单。提供能力与依赖的名称不是插件包名；例如 greeter 的 greet 命令允许使用 uppercase 依赖，实际提供者由宿主装配。缓存 Client 也不能在另一个未获允许的命令中使用。
+修改依赖只改 Rust 声明、重新构建并打包，不再同步另一份列表。允许使用的依赖是导出模块声明的上界，模块内方法共享该组绑定；客户端参数必须使用已标记的别名，否则编译失败。增加或遗漏接口方法也接受编译期核对。元数据经关联常量由 Rust 求值，不扫描任意调用图、不用全局注册、不运行插件。跨模块使用 `模块::类型别名` 稳定区分绑定；宏用模块私有 trait 隔离同名方法，`self` 仍是原 state。
+
+当前接口 profile 保持 `&[u8] -> Result<Vec<u8>, CallError>`，不暗中选择新的业务 codec；任意 Rust 参数和 input/output 自动类型描述尚未实现。不支持的声明明确报错。整组、方法和依赖别名可直接 `#[cfg]`；release/fat-LTO 保留及增量重建由真实构建测试覆盖。原始 SDK 是受核授权的低层接口，刻意绕过生成路径不享有自动声明保证。
 
 | 能力 @ 版本 | 方法 | 输入 | 输出 |
 | --- | --- | --- | --- |

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ArtifactId, Error, InstanceId, Result};
 
+mod artifact;
+
 pub(crate) const MAX_NAME_BYTES: usize = 128;
 
 /// Business identity. Version matching is exact in the first protocol profile.

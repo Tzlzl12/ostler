@@ -1,7 +1,0 @@
-id = "example.uppercase"
-version = "1.0.0"
-
-[provides."example:uppercase"]
-version = "1.0.0"
-
-[provides."example:uppercase".commands.convert]

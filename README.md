@@ -35,13 +35,13 @@ src/
   error.rs                 调用方可区分的错误
   main.rs                  附带的单组件 CLI，不是库的必需入口
 wit/plugin.wit           唯一的固定动态交换协议
-sdk/                     独立 guest 的 Rust 作者接口
+sdk/                     guest 作者接口；macros/ 生成客户端、注入、分发及产物元数据
 policy-macros/           仅在编译期解析宿主策略、生成现有授权调用
 examples/                可运行宿主、组件打包入口和独立 SDK 插件
 tests/                   子代理编写的集成测试与真实 guest 夹具
 ```
 
-核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`policy-macros` 单独成包是 Rust 过程宏的编译要求，仅适配构建输入、不依赖 Wasmtime，也不增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
+核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`sdk/macros` 属于作者接口，`policy-macros` 只适配宿主策略；单独成包是 Rust 过程宏的编译要求，两者都不依赖 Wasmtime 或增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
 Kernel 是唯一公共运行时所有者，不另套 Manager。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
@@ -79,8 +79,8 @@ cargo run --locked -j2 --example minimal
 | [`minimal`](examples/minimal.rs) | 单个真实插件的安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 读取运行时配置及目录包，自动装配、互调并显式停止；源码不指定插件名单 |
 | [`profiler`](examples/profiler.rs) | 宿主启用生命周期观测、读取结构化快照并自行展示，失败后仍可查询 |
-| [`componentize`](examples/componentize.rs) | 用已有编码器将 SDK core Wasm 包装为组件 |
-| [`plugins/`](examples/plugins/) | 可独立编译的 uppercase、greeter 两个 SDK 插件及清单 |
+| [`componentize`](examples/componentize.rs) | 包装组件并从嵌入元数据生成清单，不执行插件 |
+| [`plugins/`](examples/plugins/) | 共享 Rust 接口库和两个独立插件；无手写 plugin.toml |
 
 互调示例还需准备 greeter 与目录包；完整构建和配置命令见 [`examples/README.md`](examples/README.md)。`minimal` 保留低层单组件入门用途。
 
@@ -130,7 +130,7 @@ let ids = activation.wait().await?;
 
 ### 目录包与运行时配置
 
-目录包固定使用 `plugin.toml` 和 `plugin.wasm`。静态清单描述插件身份、提供的能力、命令及依赖；Rust trait 实现行为，不新增运行时 `describe()`。包目录名、插件身份、实例名和能力名是不同概念。
+目录包固定使用 `plugin.toml` 和 `plugin.wasm`。Rust 作者宏将身份、能力、命令和依赖嵌入编译产物，打包工具提取并生成清单；不维护第二份手写表，也不新增运行时 `describe()`。包目录名、插件身份、实例名和能力名是不同概念。
 
 宿主配置示例（路径相对于该配置文件）：
 
@@ -306,7 +306,7 @@ cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- 
 
 短时元数据访问仍用 `std::sync::Mutex`，临界区不跨 `await`；不为形式统一把所有锁都改成异步锁。
 
-### 清单示例
+### 生成的清单格式
 
 ```toml
 id = "example.echo"
@@ -348,7 +348,7 @@ dependencies = ["convert"]
 
 普通调用的依赖列表是允许使用的上界，不是静态分析得到的实际调用图。核在 resolve 与每次资源调用时都检查当前能力与方法，不能把其他命令或初始化时取得的句柄用来绕过限制。生命周期 init/stop 保留使用实例已声明、合法绑定依赖的规则；普通方法恰好叫 init 或 stop 不会变成生命周期入口。
 
-当前完成的是清单与运行时契约迁移。Rust 接口／导出宏和构建产物清单生成尚未实现，现有低层 SDK 示例仍显式维护清单；不要把它当作最终免手写作者接口。input/output 的自动类型描述也尚未实现，本轮不改变既有业务字节编码。
+上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`componentize` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
 
 ### CLI
 
@@ -364,11 +364,17 @@ stderr 诊断转义控制字符；stdout 为保持业务字节协议不做终端
 
 ## 编写插件
 
-独立 guest crate 依赖 `kernel-sdk`，实现 `Plugin: Default` 的 `init`、`call`、`stop`，并使用 `register_plugin!(Type)` 导出固定 WIT 世界。业务预期错误使用 `CallError::Application`，不要用 panic 表达普通失败。
+独立 guest crate 依赖 `kernel-sdk`，共享接口库使用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明 Rust trait，生成可调用的 `TraitNameClient`。插件使用 `#[kernel_sdk::plugin(id = "…", version = "…", state = State)]` 包住普通 Rust 模块；`#[export]` 模块中的 `#[provide] type Api = …Client` 指明提供接口，`#[require] type Uppercase = …Client` 声明可注入依赖，方法直接接收 `uppercase: Uppercase`。完整可运行代码见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
+
+- 依赖身份和协议版本来自 Client 类型的接口常量，宏不反射外部源码、不要求手写 WIT、resolve 字符串或依赖表。漏标 require 的客户端参数、遗漏接口方法会编译失败。
+- 本地绑定名为 `导出模块::类型别名`，如 `commands::Uppercase`；多个模块同名别名不会混成同一绑定。整组方法共享该组声明的允许依赖上界，不声称推导实际调用图。
+- 宏生成私有方法组 trait；`self` 仍是真实 state，不改写方法体。不同能力的同名方法能并存，注入客户端不进入外部业务 payload。
+- 当前同步字节 profile：每个接口方法接收 `&[u8]`，返回 `Result<Vec<u8>, CallError>`。不静默为任意 Rust 类型选择 codec；input/output 自动类型描述仍未实现。支持导出模块、方法和依赖别名的直接 `#[cfg]`；不支持项明确报编译错误。
+- 原有 `Plugin` / `register_plugin!` / 原始 Client 保留给实际低层消费者和测试夹具；手动绕过作者宏不获得自动声明完整性保证，核仍逐次授权。业务预期错误使用 `CallError::Application`，不用 panic 表达。
 
 trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步执行栈让出给应用驱动；本版同实例仍串行，不把这一策略描述成 Wasmtime 的普遍并发限制。
 
-通过 `Client::resolve(alias)` 获取当前命令允许且已绑定的依赖，`Client::call(method, payload)` 发起调用；已经缓存的 Client 也按当前命令重新授权。SDK 内可以再包装自己的类型化业务 trait；内核无需认识该业务类型。
+普通作者调用生成客户端的方法（如 `uppercase.convert(payload)`）；解析与绑定注入由包装生成，宿主无业务分支。低层 `Client::resolve` / `call` 仍接受核的当前命令授权检查，缓存资源不能绕过。
 
 本 profile 的 guest 编译目标是 `wasm32-unknown-unknown`。wit-bindgen 将组件元数据嵌入 core module，随后由 `wit-component::ComponentEncoder` 包装成 Component。不能直接把未包装的 core module 当作 component 安装。
 

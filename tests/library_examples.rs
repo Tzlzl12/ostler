@@ -144,31 +144,21 @@ fn component(path: &Path) -> Vec<u8> {
 }
 
 fn install_uppercase(kernel: &mut Kernel) -> kernel::ArtifactId {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let manifest = Manifest::parse(
-        &fs::read_to_string(root.join("examples/plugins/uppercase/plugin.toml")).unwrap(),
-    )
-    .unwrap();
-    kernel
-        .install(
-            manifest,
-            &component(&artifacts().components.join("uppercase.component.wasm")),
-        )
-        .unwrap()
+    install_example(kernel, "uppercase")
 }
 
 fn install_greeter(kernel: &mut Kernel) -> kernel::ArtifactId {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let manifest = Manifest::parse(
-        &fs::read_to_string(root.join("examples/plugins/greeter/plugin.toml")).unwrap(),
-    )
-    .unwrap();
-    kernel
-        .install(
-            manifest,
-            &component(&artifacts().components.join("greeter.component.wasm")),
-        )
-        .unwrap()
+    install_example(kernel, "greeter")
+}
+
+fn install_example(kernel: &mut Kernel, name: &str) -> kernel::ArtifactId {
+    let component = component(
+        &artifacts()
+            .components
+            .join(format!("{name}.component.wasm")),
+    );
+    let manifest = Manifest::from_wasm(&component).unwrap();
+    kernel.install(manifest, &component).unwrap()
 }
 
 fn activate(
@@ -209,9 +199,8 @@ fn examples_build_components_and_print_the_documented_stdout() {
     let upper = runtime.join("pkgs/upper");
     fs::create_dir_all(&greeter).unwrap();
     fs::create_dir_all(&upper).unwrap();
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     fs::copy(
-        repo.join("examples/plugins/greeter/plugin.toml"),
+        built.components.join("greeter.component.toml"),
         greeter.join("plugin.toml"),
     )
     .unwrap();
@@ -221,7 +210,7 @@ fn examples_build_components_and_print_the_documented_stdout() {
     )
     .unwrap();
     fs::copy(
-        repo.join("examples/plugins/uppercase/plugin.toml"),
+        built.components.join("uppercase.component.toml"),
         upper.join("plugin.toml"),
     )
     .unwrap();
@@ -254,7 +243,7 @@ roots = [\"entry\"]\n\
 [[instances]]\n\
 name = \"entry\"\n\
 package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
-bindings = { uppercase = \"shout\" }\n\
+bindings = { \"commands::Uppercase\" = \"shout\" }\n\
 \n\
 [[instances]]\n\
 name = \"shout\"\n\
@@ -278,7 +267,7 @@ max_history = 257\n\
 [[instances]]\n\
 name = \"entry\"\n\
 package = { id = \"example.greeter\", version = \"1.0.0\" }\n\
-bindings = { uppercase = \"shout\" }\n\
+bindings = { \"commands::Uppercase\" = \"shout\" }\n\
 \n\
 [[instances]]\n\
 name = \"shout\"\n\
@@ -360,6 +349,17 @@ fn componentize_requires_exactly_two_paths_and_rejects_bad_input_without_output(
         .output()
         .expect("run componentize with extra argument");
     assert!(!extra.status.success());
+
+    let collision = root.join("colliding-output.toml");
+    let _ = fs::remove_file(&collision);
+    let result = Command::new(&built.componentize)
+        .arg(&built.uppercase_core)
+        .arg(&collision)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("output paths must differ"));
+    assert!(!collision.exists());
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn greeter_requires_binding_and_delegates_under_the_nested_call_budget() {
     assert!(matches!(
         missing,
         Error::MissingDependency { instance, alias }
-            if instance == "greeter" && alias == "uppercase"
+            if instance == "greeter" && alias == "commands::Uppercase"
     ));
 
     let mut kernel = Kernel::new(Limits {
@@ -417,8 +417,10 @@ fn greeter_requires_binding_and_delegates_under_the_nested_call_budget() {
     let ids = activate(
         &mut kernel,
         vec![
-            InstanceSpec::new("greeter", greeter)
-                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
+            InstanceSpec::new("greeter", greeter).bind(
+                "commands::Uppercase",
+                BindingTarget::Batch("uppercase".into()),
+            ),
             InstanceSpec::new("uppercase", uppercase),
         ],
     )
@@ -459,8 +461,10 @@ fn failed_interaction_call_still_stops_consumer_before_provider_and_releases_res
     let ids = activate(
         &mut kernel,
         vec![
-            InstanceSpec::new("greeter", greeter)
-                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
+            InstanceSpec::new("greeter", greeter).bind(
+                "commands::Uppercase",
+                BindingTarget::Batch("uppercase".into()),
+            ),
             InstanceSpec::new("uppercase", uppercase),
         ],
     )
@@ -491,8 +495,10 @@ fn greeter_unknown_method_is_rejected_before_the_guest() {
     let ids = activate(
         &mut kernel,
         vec![
-            InstanceSpec::new("greeter", greeter)
-                .bind("uppercase", BindingTarget::Batch("uppercase".into())),
+            InstanceSpec::new("greeter", greeter).bind(
+                "commands::Uppercase",
+                BindingTarget::Batch("uppercase".into()),
+            ),
             InstanceSpec::new("uppercase", uppercase),
         ],
     )
@@ -557,4 +563,61 @@ fn interaction_rejects_illegal_limit_documents_without_a_guest_response() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+}
+
+#[test]
+fn example_manifests_are_derived_from_rust_artifacts_without_source_toml() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let built = artifacts();
+    for name in ["uppercase", "greeter"] {
+        assert!(
+            !root
+                .join(format!("examples/plugins/{name}/plugin.toml"))
+                .exists()
+        );
+        let embedded = Manifest::from_wasm(&component(
+            &built.components.join(format!("{name}.component.wasm")),
+        ))
+        .unwrap();
+        let generated = Manifest::parse(
+            &fs::read_to_string(built.components.join(format!("{name}.component.toml"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(generated, embedded);
+        if name == "greeter" {
+            assert_eq!(generated.dependencies.len(), 1);
+            assert_eq!(
+                generated.dependencies["commands::Uppercase"].id,
+                "example:uppercase"
+            );
+            assert_eq!(
+                generated.provides["example:greeter"].commands["greet"].dependencies,
+                ["commands::Uppercase"],
+            );
+        } else {
+            assert!(generated.dependencies.is_empty());
+        }
+    }
+}
+
+#[test]
+fn packaging_rejects_a_core_without_generated_contract_instead_of_falling_back() {
+    let built = artifacts();
+    let dir = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("componentize-no-contract");
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("bare.wasm");
+    let output = dir.join("missing.component.wasm");
+    let sidecar = output.with_extension("toml");
+    fs::write(&input, wat::parse_str("(module)").unwrap()).unwrap();
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&sidecar);
+    let result = Command::new(&built.componentize)
+        .arg(input)
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing embedded plugin manifest"));
+    assert!(!output.exists());
+    assert!(!sidecar.exists());
 }

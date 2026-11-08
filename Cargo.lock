@@ -584,6 +584,7 @@ dependencies = [
  "serde",
  "thiserror",
  "toml",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wat",
  "wit-component 0.263.0",
@@ -603,7 +604,18 @@ dependencies = [
 name = "kernel-sdk"
 version = "0.1.0"
 dependencies = [
+ "kernel-sdk-macros",
  "wit-bindgen",
+]
+
+[[package]]
+name = "kernel-sdk-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+ "toml",
 ]
 
 [[package]]
@@ -1124,6 +1136,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "semver",
+ "serde",
 ]
 
 [[package]]

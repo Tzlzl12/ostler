@@ -1,7 +1,8 @@
 //! Author-side API for plugins compiled independently from their host.
 //!
-//! Business contracts belong to plugins. This crate only supplies lifecycle,
-//! opaque capability calls, and the fixed Component Model wire interface.
+//! Business contracts belong to shared Rust interface crates. `interface` generates
+//! clients; `plugin` generates dispatch, dependency injection and artifact metadata.
+//! The fixed Component Model transport remains independent of business interfaces.
 
 #[doc(hidden)]
 pub mod bindings {
@@ -13,6 +14,10 @@ pub mod bindings {
 }
 
 pub use bindings::kernel::plugin::host::CallError;
+pub use kernel_sdk_macros::{interface, plugin};
+
+#[doc(hidden)]
+pub mod __private;
 
 /// A plugin instance. Expected business failures return `CallError::Application`.
 ///

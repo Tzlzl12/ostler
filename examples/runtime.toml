@@ -32,4 +32,4 @@ package = { id = "example.uppercase", version = "1.0.0" }
 
 # The greeter's required uppercase capability selects formatter automatically.
 # An explicit choice would be [instances.bindings] on the consumer's table, with
-# uppercase = "formatter". An invalid choice fails; it never silently falls back.
+# "commands::Uppercase" = "formatter". An invalid choice fails; it never silently falls back.

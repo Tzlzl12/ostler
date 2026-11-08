@@ -16,10 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: minimal [components-directory]".into());
     }
 
-    let manifest = Manifest::parse(&fs::read_to_string(
-        root.join("examples/plugins/uppercase/plugin.toml"),
-    )?)?;
     let component = fs::read(components.join("uppercase.component.wasm"))?;
+    let manifest = Manifest::from_wasm(&component)?;
     let mut kernel = Kernel::new(Limits::default())?;
     let artifact = kernel.install(manifest, &component)?;
 

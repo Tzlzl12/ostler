@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 kernel-sdk.workspace = true
+example-contracts.workspace = true
