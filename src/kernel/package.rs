@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use super::ManagementError;
 use crate::{ArtifactId, Manifest};
 
-pub(super) const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub(crate) const MANIFEST_FILE: &str = "plugin.toml";
+pub(crate) const COMPONENT_FILE: &str = "plugin.wasm";
 
 /// A plugin artifact identity, not an instance name or a business capability.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]

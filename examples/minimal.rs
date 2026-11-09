@@ -8,15 +8,15 @@ use kernel::{InstanceSpec, Kernel, Limits, Manifest};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut args = std::env::args_os().skip(1);
-    let components = args
+    let package = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/example-plugins"));
+        .unwrap_or_else(|| root.join("target/example-packages/formatter"));
     if args.next().is_some() {
-        return Err("usage: minimal [components-directory]".into());
+        return Err("usage: minimal [package-directory]".into());
     }
 
-    let component = fs::read(components.join("uppercase.component.wasm"))?;
+    let component = fs::read(package.join("plugin.wasm"))?;
     let manifest = Manifest::from_wasm(&component)?;
     let mut kernel = Kernel::new(Limits::default())?;
     let artifact = kernel.install(manifest, &component)?;

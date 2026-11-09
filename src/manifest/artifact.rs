@@ -3,10 +3,9 @@
 use wasmparser::{Parser, Payload};
 
 use super::Manifest;
-use crate::{Error, Result};
+use crate::{Error, Result, kernel::package::MAX_TEXT_BYTES};
 
 const SECTION: &str = "kernel.plugin.manifest.v1";
-const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 impl Manifest {
     /// Read the contract emitted by the Rust author macros from a core module or
@@ -26,7 +25,7 @@ impl Manifest {
                         "multiple embedded plugin manifests".into(),
                     ));
                 }
-                if section.data().len() > MAX_METADATA_BYTES {
+                if section.data().len() > MAX_TEXT_BYTES {
                     return Err(Error::InvalidManifest(
                         "embedded plugin manifest exceeds 64 KiB".into(),
                     ));
@@ -84,7 +83,7 @@ mod tests {
         assert!(
             matches!(Manifest::from_wasm(&wat::parse_str(ambiguous).unwrap()), Err(Error::InvalidManifest(message)) if message.contains("multiple"))
         );
-        let oversized = format!("#{}", "x".repeat(MAX_METADATA_BYTES));
+        let oversized = format!("#{}", "x".repeat(MAX_TEXT_BYTES));
         assert!(
             matches!(Manifest::from_wasm(&wat::parse_str(module(&oversized)).unwrap()), Err(Error::InvalidManifest(message)) if message.contains("64 KiB"))
         );

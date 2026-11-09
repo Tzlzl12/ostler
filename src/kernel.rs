@@ -31,7 +31,7 @@ mod builder;
 mod config;
 mod lifecycle;
 mod management;
-mod package;
+pub(crate) mod package;
 mod policy;
 pub(crate) mod profiler;
 

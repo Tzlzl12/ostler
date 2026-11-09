@@ -20,6 +20,7 @@
 src/
   lib.rs                   公共入口和概念说明
   manifest.rs              业务声明、配置及精确契约
+  packaging.rs             可选宿主侧打包 API，输出可直接登记的目录包
   assembly.rs              授权候选选择、依赖展开及无副作用装配计划
   kernel.rs                制品/实例状态、准入、FIFO 队列和宿主驱动
   kernel/builder.rs        一次性准备并交回 Kernel 和启动操作
@@ -53,11 +54,11 @@ Kernel 是唯一公共运行时所有者，不另套 Manager。目录来源元�
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo check --workspace --locked -j2
-cargo test --workspace --locked -j2
+cargo check --workspace --all-features --locked -j2
+cargo test --workspace --all-features --locked -j2
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -j2 -- -D warnings
-cargo doc --workspace --no-deps --locked -j2
+cargo clippy --workspace --all-targets --all-features --locked -j2 -- -D warnings
+cargo doc --workspace --all-features --no-deps --locked -j2
 ```
 
 测试会独立构建 Rust guest，然后使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。受限内存环境建议最多两个并行编译任务。
@@ -67,9 +68,9 @@ cargo doc --workspace --no-deps --locked -j2
 库的正式示例放在 [`examples/`](examples/README.md)，不依赖测试夹具。先在仓库根目录运行最小链路：
 
 ```sh
-cargo build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked -j2
-cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-plugins/uppercase.component.wasm
-cargo run --locked -j2 --example minimal
+scripts/cargo-safe build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked
+scripts/cargo-safe run --features packaging --locked --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter
+scripts/cargo-safe run --locked --example minimal
 ```
 
 预期 stdout 为 `HELLO`。
@@ -79,7 +80,7 @@ cargo run --locked -j2 --example minimal
 | [`minimal`](examples/minimal.rs) | 单个真实插件的安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 读取运行时配置及目录包，自动装配、互调并显式停止；源码不指定插件名单 |
 | [`profiler`](examples/profiler.rs) | 宿主启用生命周期观测、读取结构化快照并自行展示，失败后仍可查询 |
-| [`componentize`](examples/componentize.rs) | 包装组件并从嵌入元数据生成清单，不执行插件 |
+| [`componentize`](examples/componentize.rs) | 第二层工具调用 `PluginPackager` 的薄示例，输出固定目录包，不执行插件 |
 | [`plugins/`](examples/plugins/) | 共享 Rust 接口库和两个独立插件；无手写 plugin.toml |
 
 互调示例还需准备 greeter 与目录包；完整构建和配置命令见 [`examples/README.md`](examples/README.md)。`minimal` 保留低层单组件入门用途。
@@ -131,6 +132,22 @@ let ids = activation.wait().await?;
 ### 目录包与运行时配置
 
 目录包固定使用 `plugin.toml` 和 `plugin.wasm`。Rust 作者宏将身份、能力、命令和依赖嵌入编译产物，打包工具提取并生成清单；不维护第二份手写表，也不新增运行时 `describe()`。包目录名、插件身份、实例名和能力名是不同概念。
+
+第二层应用可启用宿主 crate 的 `packaging` feature，直接调用打包 API，再自行提供 CLI、构建入口或 UI；第三层插件开发者不必依赖 Kernel 的可执行工具：
+
+```rust
+use kernel::{Kernel, Limits, PluginPackager};
+
+let limits = Limits::default();
+let packager = PluginPackager {
+    max_component_bytes: limits.max_component_bytes,
+};
+let package = packager.package("plugin.core.wasm", "dist/greeter")?;
+let mut kernel = Kernel::new(limits)?;
+let registered = kernel.register(package.directory())?;
+```
+
+输出目录固定含 `plugin.toml` 和 `plugin.wasm`，不开放各自路径或文件名配置；`package.manifest()` 可查看生成身份。打包前验证嵌入清单、组件编码后的清单一致性及输出大小，失败时尚未写入目录；该大小限制不约束输入读取、编码 CPU 或宿主分配。有效输出覆盖同名文件，不触碰其他文件；两文件写入不保证原子发布，IO 失败可能留下部分输出，须完成打包后再登记／分发。实际 Kernel 仍检查其限额、ABI 和加载授权。`packaging` 不需要运行中的 Kernel，不调用 Cargo、不执行 guest；只消费包的应用无需启用它。
 
 宿主配置示例（路径相对于该配置文件）：
 
@@ -348,7 +365,7 @@ dependencies = ["convert"]
 
 普通调用的依赖列表是允许使用的上界，不是静态分析得到的实际调用图。核在 resolve 与每次资源调用时都检查当前能力与方法，不能把其他命令或初始化时取得的句柄用来绕过限制。生命周期 init/stop 保留使用实例已声明、合法绑定依赖的规则；普通方法恰好叫 init 或 stop 不会变成生命周期入口。
 
-上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`componentize` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
+上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。`componentize` 仅示范调用该 API。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
 
 ### CLI
 

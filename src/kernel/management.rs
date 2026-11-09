@@ -218,7 +218,7 @@ impl Kernel {
         profile.observe(ProfilePhase::PackageLoad, |context| {
             let directory = self.authorize_package_directory(directory.as_ref())?;
             let text = context.measure(ProfilePhase::ManifestRead, || {
-                package::read_text(&directory.join("plugin.toml"))
+                package::read_text(&directory.join(package::MANIFEST_FILE))
             })?;
             let manifest =
                 context.measure(ProfilePhase::ManifestValidate, || Manifest::parse(&text))?;
@@ -231,7 +231,7 @@ impl Kernel {
             }
             let bytes = context.measure(ProfilePhase::ComponentRead, || {
                 package::read_bytes(
-                    &directory.join("plugin.wasm"),
+                    &directory.join(package::COMPONENT_FILE),
                     self.shared.limits.max_component_bytes,
                 )
             })?;

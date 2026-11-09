@@ -4,7 +4,7 @@
 
 - `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
 - `interaction`：用编译期宿主策略授权行为，再读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
-- `componentize`：复用 `wit-component` 包装组件，并从 Wasm 嵌入的 Rust 契约生成清单；不执行插件、不下载安装。
+- `componentize`：第二层应用调用 `PluginPackager` 的薄 CLI 示例；输出固定的目录插件包，不执行插件、不下载安装。
 - `profiler`：读取相同运行配置，展示宿主持有的生命周期快照；成功或准备失败后都能查看已有记录。
 
 ## 从零构建并运行
@@ -15,7 +15,7 @@
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked -j2
+scripts/cargo-safe build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked
 ```
 
 `plugins/` 有自己的 workspace 和锁文件，包含共享 Rust 接口库 `contracts` 和两个独立 `cdylib`，不是测试夹具的 feature 变体。SDK 将固定 WIT 元数据和生成的契约元数据一起嵌入 **core module**；它不能直接作为 component 安装。
@@ -23,28 +23,28 @@ cargo build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-
 ### 2. 最小宿主
 
 ```sh
-cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-plugins/uppercase.component.wasm
-cargo run --locked -j2 --example minimal
+scripts/cargo-safe run --features packaging --locked --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter
+scripts/cargo-safe run --locked --example minimal
 ```
 
-stdout 为 `HELLO`。也可以将组件目录作为 minimal 的参数：
+打包命令打印输出包目录，minimal 的 stdout 为 `HELLO`。也可以将包目录作为 minimal 的参数：
 
 ```sh
-cargo run --locked -j2 --example minimal -- /path/to/components
+scripts/cargo-safe run --locked --example minimal -- /path/to/package
 ```
 
-该低层宿主直接从 `uppercase.component.wasm` 读取嵌入的契约，不读取仓库中的源清单。阅读 [`minimal.rs`](minimal.rs)：组件 → 提取 Manifest → install → activate → 应用驱动 → submit → 再次驱动 → 显式 stop。
+该低层宿主直接从包目录内的 `plugin.wasm` 读取嵌入契约，不读取源清单。阅读 [`minimal.rs`](minimal.rs)：组件 → 提取 Manifest → install → activate → 应用驱动 → submit → 再次驱动 → 显式 stop。
 
 ### 3. 准备目录插件包
 
 每个包目录固定使用 `plugin.toml` 和 `plugin.wasm`。目录名不代表插件身份：插件 id、精确版本、提供能力、命令及本地依赖都来自静态清单。提供能力下的 `commands.<方法名>.dependencies` 引用根 `dependencies` 中定义的本地名称；一个方法可以同时引用多个依赖。
 
 ```sh
-cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter/plugin.wasm
-cargo run --locked -j2 --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-packages/welcome/plugin.wasm
+scripts/cargo-safe run --features packaging --locked --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter
+scripts/cargo-safe run --features packaging --locked --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-packages/welcome
 ```
 
-`componentize` 自动创建输出目录，同时写组件和由嵌入元数据提取的清单（输出文件名换成 `.toml`，因此 `plugin.wasm` 对应 `plugin.toml`），覆盖同名生成物。两个插件目录中不再有手写 plugin.toml，也没有复制模板步骤。元数据缺失、重复、非法或编码后丢失会报错，不回退到手写清单；全过程不执行插件。Kernel 目录登记仍只读取包，不负责生成或修改。此入口用于可信本地构建产物，不承诺两文件原子发布、分发签名或编译硬配额。
+第二个参数是包目录，不是组件文件名。`PluginPackager` 在目录内固定写入 `plugin.wasm` 和 `plugin.toml`，与 `Kernel::register(directory)` 使用同一套文件名和清单大小规则，无需复制或改名。`componentize` 只解析参数、调用 API 并打印产物目录，第二层应用可以换成自己的入口；启用宿主 `packaging` feature 即可使用，普通 guest SDK 不增加打包依赖。两个插件没有手写 plugin.toml；元数据缺失、重复、非法或编码后丢失会在写文件前报错，不回退到手写清单。默认组件上限取 `Limits::default().max_component_bytes`，可通过结构体字段对齐目标 Kernel。有效输出覆盖同名生成物，不修改其他文件；IO 失败可能留下部分输出，不承诺两文件原子发布，须完成后再登记或分发。全过程不执行插件，Kernel 目录登记仍只读取包、不负责生成或修改。
 
 ### 4. 配置并运行多插件宿主
 
@@ -78,7 +78,7 @@ package = { id = "example-uppercase", version = "0.1.0" }
 相对包路径按**该配置文件所在目录**解析，与启动宿主的工作目录无关。实例名和包目录名可以独立修改；包身份按清单 id 和精确 version 匹配，不猜名字、不选最新。
 
 ```sh
-cargo run --locked -j2 --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
+scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
 ```
 
 stdout：
@@ -197,7 +197,7 @@ if !stopped.is_success() {
 按上面的步骤构建两个插件并准备目录包，然后运行：
 
 ```sh
-cargo run --locked -j2 --example profiler -- examples/runtime.toml
+scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
 ```
 
 示例通过 `.profiler(profiler.clone())` 显式启用；驱动并停止本批后，由宿主读取 `snapshot()`，打印阶段、关联关系、历时和结果。原始结构化记录可直接交给应用自己的 UI，不需要解析示例输出。失败时也先展示记录，再返回错误。
@@ -208,11 +208,11 @@ cargo run --locked -j2 --example profiler -- examples/runtime.toml
 ## 检查
 
 ```sh
-cargo test --locked -j2 --test management --test library_examples --test compiled_policy
-cargo clippy --workspace --all-targets --locked -j2 -- -D warnings
-cargo fmt --all --check
+scripts/cargo-safe test --features packaging --locked --test management --test library_examples --test compiled_policy
+scripts/cargo-safe clippy --workspace --all-targets --all-features --locked -- -D warnings
+scripts/cargo-safe fmt --all --check
 cargo fmt --manifest-path examples/plugins/Cargo.toml --all --check
-cargo clippy --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --workspace --all-targets --locked -j2 -- -D warnings
+scripts/cargo-safe clippy --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --workspace --all-targets --locked -- -D warnings
 ```
 
 宿主和 guest 编译目标不同，根 workspace 的检查不自动覆盖独立 guest workspace。

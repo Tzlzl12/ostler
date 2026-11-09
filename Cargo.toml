@@ -10,6 +10,13 @@ members = ["sdk", "sdk/macros", "policy-macros"]
 exclude = ["examples/plugins"]
 resolver = "3"
 
+[features]
+packaging = ["dep:wit-component"]
+
+[[example]]
+name = "componentize"
+required-features = ["packaging"]
+
 [dependencies]
 async-lock = "3.4.2"
 event-listener = "5.4.2"
@@ -20,6 +27,7 @@ semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "1"
+wit-component = { version = "=0.263.0", optional = true }
 wasmparser = "=0.263.0"
 wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "async", "component-model"] }
 

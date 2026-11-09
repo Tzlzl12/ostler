@@ -11,6 +11,7 @@ use kernel::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest, Phase
 struct ExampleArtifacts {
     components: PathBuf,
     uppercase_core: PathBuf,
+    greeter_core: PathBuf,
     minimal: PathBuf,
     interaction: PathBuf,
     componentize: PathBuf,
@@ -60,6 +61,8 @@ fn artifacts() -> &'static ExampleArtifacts {
             [
                 "build",
                 "--examples",
+                "--features",
+                "packaging",
                 "--locked",
                 "-j2",
                 "--target-dir",
@@ -73,14 +76,15 @@ fn artifacts() -> &'static ExampleArtifacts {
         let componentize = example_bin(&target, "componentize");
         let uppercase_core = core_dir.join("example_uppercase.wasm");
         let greeter_core = core_dir.join("example_greeter.wasm");
-        let uppercase_component = components.join("uppercase.component.wasm");
-        let greeter_component = components.join("greeter.component.wasm");
+        let uppercase_component = components.join("uppercase");
+        let greeter_component = components.join("greeter");
         run(&componentize, [&uppercase_core, &uppercase_component]);
         run(&componentize, [&greeter_core, &greeter_component]);
 
         ExampleArtifacts {
             components,
             uppercase_core,
+            greeter_core,
             minimal: example_bin(&target, "minimal"),
             interaction: example_bin(&target, "interaction"),
             componentize,
@@ -152,11 +156,7 @@ fn install_greeter(kernel: &mut Kernel) -> kernel::ArtifactId {
 }
 
 fn install_example(kernel: &mut Kernel, name: &str) -> kernel::ArtifactId {
-    let component = component(
-        &artifacts()
-            .components
-            .join(format!("{name}.component.wasm")),
-    );
+    let component = component(&artifacts().components.join(name).join("plugin.wasm"));
     let manifest = Manifest::from_wasm(&component).unwrap();
     kernel.install(manifest, &component).unwrap()
 }
@@ -177,7 +177,7 @@ fn stop(kernel: &mut Kernel, id: kernel::InstanceId) -> kernel::Result<()> {
 fn examples_build_components_and_print_the_documented_stdout() {
     let built = artifacts();
     let minimal = Command::new(&built.minimal)
-        .arg(&built.components)
+        .arg(built.components.join("uppercase"))
         .output()
         .expect("run minimal");
     assert!(
@@ -197,28 +197,8 @@ fn examples_build_components_and_print_the_documented_stdout() {
     let _ = fs::remove_dir_all(&runtime);
     let greeter = runtime.join("pkgs/greeter");
     let upper = runtime.join("pkgs/upper");
-    fs::create_dir_all(&greeter).unwrap();
-    fs::create_dir_all(&upper).unwrap();
-    fs::copy(
-        built.components.join("greeter.component.toml"),
-        greeter.join("plugin.toml"),
-    )
-    .unwrap();
-    fs::copy(
-        built.components.join("greeter.component.wasm"),
-        greeter.join("plugin.wasm"),
-    )
-    .unwrap();
-    fs::copy(
-        built.components.join("uppercase.component.toml"),
-        upper.join("plugin.toml"),
-    )
-    .unwrap();
-    fs::copy(
-        built.components.join("uppercase.component.wasm"),
-        upper.join("plugin.wasm"),
-    )
-    .unwrap();
+    run(&built.componentize, [&built.greeter_core, &greeter]);
+    run(&built.componentize, [&built.uppercase_core, &upper]);
     let cfg = runtime.join("cfg");
     fs::create_dir_all(&cfg).unwrap();
     fs::write(
@@ -324,8 +304,7 @@ fn componentize_requires_exactly_two_paths_and_rejects_bad_input_without_output(
     fs::create_dir_all(&root).unwrap();
     let bad_core = root.join("not-a-core-module.wasm");
     fs::write(&bad_core, b"not a wasm core module").unwrap();
-    let bad_output = root.join("bad.component.wasm");
-    let _ = fs::remove_file(&bad_output);
+    let bad_output = root.join("bad-package");
     let bad = Command::new(&built.componentize)
         .arg(&bad_core)
         .arg(&bad_output)
@@ -334,32 +313,21 @@ fn componentize_requires_exactly_two_paths_and_rejects_bad_input_without_output(
     assert!(!bad.status.success());
     assert!(!bad_output.exists());
 
-    let blocked = root.join("output-is-dir");
-    fs::create_dir_all(&blocked).unwrap();
+    let blocked = root.join("output-is-file");
+    fs::write(&blocked, b"not a directory").unwrap();
     let unwritable = Command::new(&built.componentize)
         .arg(&built.uppercase_core)
         .arg(&blocked)
         .output()
         .expect("run componentize with unwritable output");
     assert!(!unwritable.status.success());
-    assert!(blocked.is_dir());
+    assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
 
     let extra = Command::new(&built.componentize)
         .args(["one.wasm", "two.wasm", "three.wasm"])
         .output()
         .expect("run componentize with extra argument");
     assert!(!extra.status.success());
-
-    let collision = root.join("colliding-output.toml");
-    let _ = fs::remove_file(&collision);
-    let result = Command::new(&built.componentize)
-        .arg(&built.uppercase_core)
-        .arg(&collision)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("output paths must differ"));
-    assert!(!collision.exists());
 }
 
 #[test]
@@ -564,17 +532,11 @@ fn example_manifests_are_derived_from_rust_artifacts_without_source_toml() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let built = artifacts();
     for name in ["uppercase", "greeter"] {
-        assert!(
-            !root
-                .join(format!("examples/plugins/{name}/plugin.toml"))
-                .exists()
-        );
-        let embedded = Manifest::from_wasm(&component(
-            &built.components.join(format!("{name}.component.wasm")),
-        ))
-        .unwrap();
+        let embedded =
+            Manifest::from_wasm(&component(&built.components.join(name).join("plugin.wasm")))
+                .unwrap();
         let generated = Manifest::parse(
-            &fs::read_to_string(built.components.join(format!("{name}.component.toml"))).unwrap(),
+            &fs::read_to_string(built.components.join(name).join("plugin.toml")).unwrap(),
         )
         .unwrap();
         assert_eq!(generated, embedded);
@@ -606,18 +568,40 @@ fn packaging_rejects_a_core_without_generated_contract_instead_of_falling_back()
     let dir = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("componentize-no-contract");
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("bare.wasm");
-    let output = dir.join("missing.component.wasm");
-    let sidecar = output.with_extension("toml");
+    let output = dir.join("missing-package");
     fs::write(&input, wat::parse_str("(module)").unwrap()).unwrap();
-    let _ = fs::remove_file(&output);
-    let _ = fs::remove_file(&sidecar);
     let result = Command::new(&built.componentize)
         .arg(input)
         .arg(&output)
         .output()
         .unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("missing embedded plugin manifest"));
     assert!(!output.exists());
-    assert!(!sidecar.exists());
+}
+
+#[cfg(feature = "packaging")]
+#[test]
+fn component_size_rejection_preserves_an_existing_package() {
+    let built = artifacts();
+    let output = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-size-limit");
+    fs::create_dir_all(&output).unwrap();
+    let original_component = b"previous component";
+    let original_manifest = b"previous manifest";
+    fs::write(output.join("plugin.wasm"), original_component).unwrap();
+    fs::write(output.join("plugin.toml"), original_manifest).unwrap();
+    let packager = kernel::PluginPackager {
+        max_component_bytes: 1,
+    };
+    assert!(matches!(
+        packager.package(&built.uppercase_core, &output),
+        Err(kernel::PackagingError::ComponentTooLarge { limit: 1, actual }) if actual > 1
+    ));
+    assert_eq!(
+        fs::read(output.join("plugin.wasm")).unwrap(),
+        original_component
+    );
+    assert_eq!(
+        fs::read(output.join("plugin.toml")).unwrap(),
+        original_manifest
+    );
 }

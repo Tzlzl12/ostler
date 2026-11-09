@@ -14,6 +14,8 @@ mod error;
 mod kernel;
 mod manifest;
 mod operation;
+#[cfg(feature = "packaging")]
+mod packaging;
 mod runtime;
 
 pub use assembly::{AssemblyError, AssemblyPlan, AssemblyRequest, ProviderCandidate};
@@ -30,6 +32,8 @@ pub use manifest::{
     ProvidedCapability,
 };
 pub use operation::{CancelResult, Operation};
+#[cfg(feature = "packaging")]
+pub use packaging::{PackagedPlugin, PackagingError, PluginPackager};
 
 #[doc(hidden)]
 pub use kernel_policy_macros::__behavior_policy;
