@@ -1,8 +1,6 @@
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
+mod support;
+
+use std::{fs, path::Path, process::Output};
 
 use futures::executor::block_on;
 use kernel::{BindingTarget, InstanceSpec, Kernel, Limits, Manifest};
@@ -93,12 +91,11 @@ mod provider {
 "#;
 
 fn cargo(project: &Path, target: &Path, args: &[&str]) -> Output {
-    Command::new("cargo")
+    support::cargo_command()
         .current_dir(project)
         .args(args)
         .args([
             "--offline",
-            "-j2",
             "--target",
             "wasm32-unknown-unknown",
             "--target-dir",

@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
@@ -51,7 +53,6 @@ fn artifacts() -> &'static ExampleArtifacts {
                 "--target",
                 "wasm32-unknown-unknown",
                 "--locked",
-                "-j2",
                 "--target-dir",
                 target.to_str().expect("target path"),
             ],
@@ -64,7 +65,6 @@ fn artifacts() -> &'static ExampleArtifacts {
                 "--features",
                 "packaging",
                 "--locked",
-                "-j2",
                 "--target-dir",
                 target.to_str().unwrap(),
             ],
@@ -112,7 +112,7 @@ fn example_bin(target: &Path, name: &str) -> PathBuf {
 }
 
 fn run_cargo<const N: usize>(root: &Path, args: [&str; N]) {
-    let output = Command::new("cargo")
+    let output = support::cargo_command()
         .current_dir(root)
         .args(args)
         .output()

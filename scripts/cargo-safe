@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Bound the entire Cargo process tree, including builds spawned by integration tests.
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+    printf 'usage: %s <cargo arguments...>\n' "$0" >&2
+    exit 2
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cargo=$(command -v cargo)
+mkdir -p "$root/target"
+exec 9>"$root/target/cargo-safe.lock"
+if ! flock --nonblock 9; then
+    printf 'another bounded Cargo command is already running for this repository\n' >&2
+    exit 75
+fi
+
+unit="kernel-cargo-safe-$$.service"
+cleanup() {
+    systemctl --user stop "$unit" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Keep the caller's build/network/toolchain environment, overriding concurrency only.
+environment=()
+while IFS= read -r variable; do
+    environment+=("--setenv=$variable")
+done < <(compgen -e)
+
+# Fail closed if the user manager or memory controller is unavailable. No unbounded fallback.
+systemd-run --user --wait --pipe --collect \
+    --unit="$unit" \
+    --working-directory="$PWD" \
+    --property=MemoryMax=3G \
+    --property=MemorySwapMax=256M \
+    --property=OOMPolicy=kill \
+    "${environment[@]}" \
+    --setenv=CARGO_BUILD_JOBS=1 \
+    --setenv=RUST_TEST_THREADS=1 \
+    -- bash -c '
+        IFS=: read -r hierarchy controllers relative < /proc/self/cgroup
+        group="/sys/fs/cgroup$relative"
+        if [[ $(< "$group/memory.max") != 3221225472 ||
+              $(< "$group/memory.swap.max") != 268435456 ||
+              $(< "$group/memory.oom.group") != 1 ]]; then
+            printf "required cgroup memory limits were not applied; refusing to run Cargo\n" >&2
+            exit 1
+        fi
+        exec "$@"
+    ' cargo-safe "$cargo" "$@"

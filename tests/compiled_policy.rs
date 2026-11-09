@@ -106,8 +106,7 @@ fn lock_cargo() -> (BuildLock, PathBuf) {
 }
 
 fn cargo(manifest: &Path, target: &Path, subcommand: &str, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new("cargo");
-    command.env("CARGO_BUILD_JOBS", "2");
+    let mut command = support::cargo_command();
     command.env("CARGO_TERM_COLOR", "never");
     command.env("CARGO_TARGET_DIR", target);
     command.arg("--offline");
@@ -115,7 +114,7 @@ fn cargo(manifest: &Path, target: &Path, subcommand: &str, args: &[&str]) -> std
     command.arg("--manifest-path").arg(manifest);
     command.args(args);
     if subcommand != "generate-lockfile" {
-        command.args(["-j2", "--target-dir"]).arg(target);
+        command.arg("--target-dir").arg(target);
     }
     command.output().expect("spawn cargo")
 }

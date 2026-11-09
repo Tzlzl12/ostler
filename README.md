@@ -61,7 +61,20 @@ cargo clippy --workspace --all-targets --all-features --locked -j2 -- -D warning
 cargo doc --workspace --all-features --no-deps --locked -j2
 ```
 
-测试会独立构建 Rust guest，然后使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。受限内存环境建议最多两个并行编译任务。
+测试会独立构建 Rust guest，然后使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。嵌套构建继承 `CARGO_BUILD_JOBS`，未设置时默认一个编译任务；外层 `-j` 不等于测试线程数，也不能约束其他进程。
+
+### WSL／受限内存环境
+
+推荐使用仓库提供的受限入口，而不是同时启动多个 Cargo 验证进程：
+
+```sh
+scripts/cargo-safe check --workspace --locked
+scripts/cargo-safe test --workspace --locked
+```
+
+该入口要求 Bash、flock、启用 memory controller 的 cgroup v2 和可用的 systemd 用户管理器。它为 Cargo 及其全部子进程设置 **3 GiB 内存、256 MiB swap** 上限；组内进程触发 OOM 时终止整个服务，失败通过退出码返回，不降级为无限制执行。默认设置 `CARGO_BUILD_JOBS=1`、`RUST_TEST_THREADS=1`，不要再传入扩大并发的 `-j` 或 `--test-threads`。
+
+同一仓库的受限入口使用非阻塞文件锁互斥；重复启动会立即失败。命令退出或收到 INT／TERM 后停止对应服务。入口保留调用方的环境和工作目录，不修改 WSL、编辑器或系统全局配置。独立运行的语言服务器、模型服务及绕过此入口的 Cargo 不在其限制内。
 
 ## 可运行示例
 

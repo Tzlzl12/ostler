@@ -21,6 +21,16 @@ impl Drop for BuildLock {
     }
 }
 
+/// Nested builds inherit the runner's budget; direct test runs default to one job.
+pub fn cargo_command() -> Command {
+    let mut command = Command::new("cargo");
+    command.env(
+        "CARGO_BUILD_JOBS",
+        std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| "1".into()),
+    );
+    command
+}
+
 pub fn component(feature: &str) -> Vec<u8> {
     let key = feature_key(feature);
     if let Some(bytes) = cached(&key) {
@@ -40,14 +50,11 @@ pub fn component(feature: &str) -> Vec<u8> {
     if let Some(bytes) = cached(&key) {
         return bytes;
     }
-    let mut command = Command::new("cargo");
-    command.env("CARGO_BUILD_JOBS", "2");
+    let mut command = cargo_command();
     command.current_dir(root.join("tests/fixture"));
     command.args([
         "build",
         "--locked",
-        "--jobs",
-        "2",
         "--target-dir",
         target_dir.to_str().expect("target dir"),
         "--target",
