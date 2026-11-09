@@ -6,7 +6,7 @@
 
 ## 第一版范围
 
-已实现的代码路径包括目录插件包登记、运行时配置驱动管理、声明驱动装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果以 `records/pi/reports/` 中的报告为准。
+已实现的代码路径包括目录插件包登记、运行时配置驱动管理、声明驱动装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果见 `records/pi/reports/` 与 `records/omp/reports/` 中对应报告。
 
 - 每实例一个 Store；普通调用只能使用当前能力与方法声明允许的依赖，缓存的 WIT capability resource 也逐次复核。
 - 不提供 WASI、文件、网络、进程或任意宿主回调。
@@ -34,15 +34,21 @@ src/
   runtime.rs               Wasmtime、Store、生成绑定及宿主 imports
   operation.rs             操作观察者、结果及排队取消
   error.rs                 调用方可区分的错误
-  main.rs                  附带的单组件 CLI，不是库的必需入口
 wit/plugin.wit           唯一的固定动态交换协议
 sdk/                     guest 作者接口；macros/ 生成客户端、注入、分发及产物元数据
 policy-macros/           仅在编译期解析宿主策略、生成现有授权调用
+cli/                     独立 kernel-cli crate，生成 kernel bin，仅向下依赖库
+  src/main.rs              薄入口、参数错误与进程退出
+  src/args.rs              clap 类型化命令及互斥输入
+  src/commands.rs          package / inspect / call 的宿主编排
+  tests/                   真实 guest 的命令行行为验证
 examples/                可运行宿主、组件打包入口和独立 SDK 插件
 tests/                   子代理编写的集成测试与真实 guest 夹具
 ```
 
 核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`sdk/macros` 属于作者接口，`policy-macros` 只适配宿主策略；单独成包是 Rust 过程宏的编译要求，两者都不依赖 Wasmtime 或增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
+
+CLI 的 clap、JSON 展示和命令行生命周期编排只存在于 `kernel-cli`，不进入核心库依赖。workspace 默认成员为根 `kernel` 包；普通根目录 `cargo build` 只构建库，CLI 使用 `-p kernel-cli` 显式构建。`--workspace` 才覆盖全部成员；原根包二进制入口已移除，不保留旧位置参数协议。
 
 Kernel 是唯一公共运行时所有者，不另套 Manager。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
@@ -382,15 +388,32 @@ dependencies = ["convert"]
 
 ### CLI
 
-单组件且无依赖的插件可以直接调用：
+独立 `kernel-cli` crate 生成一个名为 `kernel` 的可执行文件：
 
 ```sh
-cargo run --locked -- manifest.toml plugin.component.wasm example:echo echo hello
+scripts/cargo-safe build -p kernel-cli --locked
+target/debug/kernel --help
 ```
 
-CLI 的第五个参数使用 UTF-8 字节作为载荷，返回字节写到 stdout。多插件绑定使用库 API。CLI 只负责读取有大小上限的文件、驱动生命周期和错误退出，不承担插件发现。
+以下 `kernel` 指该二进制，可使用绝对路径调用或自行加入 PATH。命令行使用 clap，首批只提供三个子命令：
 
-stderr 诊断转义控制字符；stdout 为保持业务字节协议不做终端过滤。不要把不可信插件的原始输出直接显示到交互终端。
+```sh
+# 在插件工程根目录执行，直接生成 ./plugin.toml 和 ./plugin.wasm。
+kernel package path/to/plugin.core.wasm
+
+# 只读取包清单；不编译或运行组件，不证明包可运行。
+kernel inspect . --json
+
+kernel call --config runtime.toml --instance welcome \
+  --capability example:greeter --method greet --data Ada
+```
+
+- `package` 默认输出当前工作目录，不追加 `dist/`、插件名或其他子目录。可选 `--out-dir <directory>` 显式覆盖；复用库的 `PluginPackager`，不调用 Cargo。覆盖和非原子写入边界与库 API 相同。
+- `inspect <package-directory>` 默认显示身份、能力、命令、依赖及命令授权；`--json` 输出 Manifest。它复用 `read_package_manifest` 的固定文件名、64 KiB 限长和普通文件检查，只读 `plugin.toml`，不读取或核对 `plugin.wasm`。
+- `call` 读取运行配置并驱动启动、一次调用和本批显式停止。`--data`、`--input-file`、`--stdin` 互斥；全部省略时发送空字节，不隐式等待标准输入。按配置实际 `max_payload_bytes` 检查输入，文件和 stdin 有界读取；启动准备可同步读取和编译组件，但输入错误在 guest 执行前返回。
+- CLI 程序固定授予读取所选配置、加载显式包目录和补充依赖的行为；运行文档不能授予权限，不扫描、下载或热更新插件。实例仅在该进程内存在，无后台服务或独立 start/stop 命令。
+- 调用或本地准入失败仍尝试清理；清理失败不返回成功。清理成功后才将响应原始字节写到 stdout，不追加换行、不自动包 JSON。声明查询的文本／JSON 和打包产物目录同样写到 stdout，诊断仅写 stderr。
+- 退出码为成功 `0`、操作失败 `1`、参数错误 `2`；`--help`、`--version` 正常退出。无交互确认；stderr 诊断转义控制字符，不输出 ANSI 颜色。为保持业务协议，call 的 stdout 不做终端过滤，不要直接显示不可信原始字节。
 
 ## 编写插件
 

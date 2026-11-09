@@ -26,6 +26,7 @@ pub use kernel::{
     ManagementError, PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport, Phase,
     ProfileBinding, ProfileOptions, ProfileOutcome, ProfilePhase, ProfileProvider, ProfileRecord,
     ProfileSnapshot, Profiler, RuntimeConfig, RuntimeInstance, StopReport, Termination,
+    read_package_manifest,
 };
 pub use manifest::{
     BindingTarget, CapabilityDecl, CommandDecl, Dependency, InstanceSpec, Manifest,

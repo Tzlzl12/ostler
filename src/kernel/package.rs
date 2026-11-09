@@ -53,6 +53,17 @@ impl PackageInfo {
     }
 }
 
+/// Read a directory package's declaration without compiling or executing its component.
+///
+/// Uses the same fixed manifest name, regular-file checks, text bound and parser
+/// as directory registration. It does not read `plugin.wasm`, check its ABI or
+/// prove that the package is loadable. Paths must be trusted and stable; symlinks
+/// follow operating-system rules, as they do during registration.
+pub fn read_package_manifest(directory: impl AsRef<Path>) -> Result<Manifest, ManagementError> {
+    let text = read_text(&directory.as_ref().join(MANIFEST_FILE))?;
+    Ok(Manifest::parse(&text)?)
+}
+
 pub(super) fn read_text(path: &Path) -> Result<String, ManagementError> {
     String::from_utf8(read_bytes(path, MAX_TEXT_BYTES)?).map_err(|source| ManagementError::Utf8 {
         path: path.to_owned(),

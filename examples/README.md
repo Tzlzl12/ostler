@@ -7,6 +7,8 @@
 - `componentize`：第二层应用调用 `PluginPackager` 的薄 CLI 示例；输出固定的目录插件包，不执行插件、不下载安装。
 - `profiler`：读取相同运行配置，展示宿主持有的生命周期快照；成功或准备失败后都能查看已有记录。
 
+正式 CLI 位于独立的 `kernel-cli` crate，使用方式见[根 README 的 CLI 章节](../README.md#cli)。这里的 examples 保留库 API 消费者定位；`componentize` 仍显式接收包目录，而正式 `kernel package` 默认直接输出当前目录的 `plugin.toml`、`plugin.wasm`，两者共享同一目录包格式。
+
 ## 从零构建并运行
 
 在**仓库根目录**依次执行。需要 Rust 1.97 或更新版本；首次构建需要下载锁定依赖。内存受限时保持最多两个并行编译任务。
@@ -209,6 +211,7 @@ scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
 
 ```sh
 scripts/cargo-safe test --features packaging --locked --test management --test library_examples --test compiled_policy
+scripts/cargo-safe test -p kernel-cli --locked --test commands
 scripts/cargo-safe clippy --workspace --all-targets --all-features --locked -- -D warnings
 scripts/cargo-safe fmt --all --check
 cargo fmt --manifest-path examples/plugins/Cargo.toml --all --check

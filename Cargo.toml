@@ -6,7 +6,8 @@ rust-version = "1.97"
 description = "A capability-oriented host for runtime-loaded WebAssembly plugins"
 
 [workspace]
-members = ["sdk", "sdk/macros", "policy-macros"]
+members = ["cli", "sdk", "sdk/macros", "policy-macros"]
+default-members = ["."]
 exclude = ["examples/plugins"]
 resolver = "3"
 

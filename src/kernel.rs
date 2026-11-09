@@ -47,7 +47,7 @@ pub use management::{
     EnabledPlugins, InstanceStopResult, ManagementError, PackageLoadFailure, PackageLoadReport,
     StopReport,
 };
-pub use package::{PackageId, PackageInfo};
+pub use package::{PackageId, PackageInfo, read_package_manifest};
 pub use policy::BehaviorPolicy;
 
 #[cfg(test)]
