@@ -5,24 +5,132 @@ use std::{
     sync::Arc,
 };
 
-use super::{Artifact, CallContext, Entry, GuestSlot, Limits, Phase, Shared, State, Target};
+use futures::FutureExt;
+
+use super::{
+    Kernel,
+    artifact::{Artifact, ArtifactId},
+    calls::{CallContext, Target},
+    slot::GuestSlot,
+    state::{Entry, Phase, Shared, State},
+};
 use crate::{
-    BindingTarget, Error, InstanceId, InstanceSpec, Result,
+    BindingTarget, Error, InstanceId, InstanceSpec, Limits, Operation, Result,
+    component::{Guest, Invocation},
     manifest::validate_name,
-    runtime::{Guest, Invocation},
+    operation::Completion,
 };
 
-use super::profiler::{ProfileContext, ProfileOutcome, ProfilePhase};
+use crate::profiler::{ProfileContext, ProfileOutcome, ProfilePhase};
+
+impl Kernel {
+    pub(crate) fn validate_activation(&self, specs: &[InstanceSpec]) -> Result<Vec<usize>> {
+        let state = self.shared.state();
+        Ok(validate(&state, &self.shared.limits, specs)?.order)
+    }
+
+    /// Publish a batch only after every new instance has initialized. Errors
+    /// occurring after admission are reported by the returned operation.
+    pub fn activate(&mut self, specs: Vec<InstanceSpec>) -> Result<Operation<Vec<InstanceId>>> {
+        if specs.is_empty() {
+            self.shared
+                .profile
+                .begin(ProfilePhase::Activate)
+                .finish(ProfileOutcome::Failed);
+            return Err(Error::InvalidManifest("empty activation plan".into()));
+        }
+        self.enqueue_activation(specs, |ids| ids, &self.shared.profile.clone())
+    }
+
+    pub(crate) fn enqueue_activation<T: Send + 'static>(
+        &mut self, specs: Vec<InstanceSpec>,
+        publish: impl FnOnce(Vec<InstanceId>) -> T + Send + 'static, profile: &ProfileContext,
+    ) -> Result<Operation<T>> {
+        let total = profile.clone().deferred().begin(ProfilePhase::Activate);
+        let context = total.context();
+        for spec in &specs {
+            for target in spec.bindings.values() {
+                if let crate::BindingTarget::Existing(id) = target
+                    && let Err(error) = self.authorize_existing(*id)
+                {
+                    total.finish(ProfileOutcome::Failed);
+                    return Err(error);
+                }
+            }
+        }
+        let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
+        if specs.is_empty() {
+            completion.finish(Ok(publish(Vec::new())));
+            total.finish(ProfileOutcome::Success);
+            return Ok(operation);
+        }
+        let queue = context.begin(ProfilePhase::QueueWait);
+        let shared = self.shared.clone();
+        self.work.push(
+            async move {
+                if !completion.start() {
+                    queue.finish(ProfileOutcome::Cancelled);
+                    total.finish(ProfileOutcome::Cancelled);
+                    completion.finish(Err(Error::Cancelled));
+                    return;
+                }
+                queue.finish(ProfileOutcome::Success);
+                let result = activate(shared, specs, context).await.map(publish);
+                total.finish_result(&result);
+                completion.finish(result);
+            }
+            .boxed(),
+        );
+        Ok(operation)
+    }
+
+    /// Refuse implicit cascading. An ended instance is an idempotent stop.
+    pub fn stop(&mut self, instance: InstanceId) -> Result<Operation<()>> {
+        let total = self.shared.profile.begin(ProfilePhase::Stop);
+        total.instance(instance, "");
+        let admitted = (|| {
+            let state = self.shared.state();
+            if !state.instances.contains_key(&instance) {
+                return Err(Error::UnknownInstance);
+            }
+            let consumers = state.consumers(instance);
+            if !consumers.is_empty() && state.instances[&instance].phase != Phase::Ended {
+                return Err(Error::HasConsumers(consumers));
+            }
+            Ok(())
+        })();
+        if let Err(error) = admitted {
+            total.finish(ProfileOutcome::Failed);
+            return Err(error);
+        }
+        let (operation, mut completion) = Completion::pair(self.shared.changed.clone());
+        let shared = self.shared.clone();
+        self.work.push(
+            async move {
+                if !completion.start() {
+                    total.finish(ProfileOutcome::Cancelled);
+                    completion.finish(Err(Error::Cancelled));
+                    return;
+                }
+                let result = stop(shared, instance).await;
+                total.finish_result(&result);
+                completion.finish(result);
+            }
+            .boxed(),
+        );
+        Ok(operation)
+    }
+}
 
 struct Planned {
     id: InstanceId,
-    artifact_id: super::ArtifactId,
+    artifact_id: ArtifactId,
     name: String,
     artifact: Artifact,
     bindings: BTreeMap<String, Option<Target>>,
 }
 
-pub(super) async fn activate(
+async fn activate(
     shared: Arc<Shared>, specs: Vec<InstanceSpec>, profile: ProfileContext,
 ) -> Result<Vec<InstanceId>> {
     let waiting = profile.begin(ProfilePhase::LifecycleWait);
@@ -187,15 +295,13 @@ async fn rollback(
     }
 }
 
-pub(super) struct Validated {
+struct Validated {
     artifacts: Vec<Artifact>,
-    pub(super) order: Vec<usize>,
+    order: Vec<usize>,
 }
 
 /// Shared pure preflight for explicit activation and capability assembly.
-pub(super) fn validate(
-    state: &State, limits: &Limits, specs: &[InstanceSpec],
-) -> Result<Validated> {
+fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Validated> {
     if specs.is_empty() {
         return Err(Error::InvalidManifest("empty activation plan".into()));
     }
@@ -336,7 +442,7 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
     Ok((batch, plans, ids))
 }
 
-pub(super) async fn stop(shared: Arc<Shared>, id: InstanceId) -> Result<()> {
+async fn stop(shared: Arc<Shared>, id: InstanceId) -> Result<()> {
     let _lifecycle = shared.lifecycle.lock().await;
     {
         let state = shared.state();

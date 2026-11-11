@@ -3,7 +3,7 @@
 use wasmparser::{Parser, Payload};
 
 use super::Manifest;
-use crate::{Error, Result, kernel::package::MAX_TEXT_BYTES};
+use crate::{Error, Result, package::MAX_TEXT_BYTES};
 
 const SECTION: &str = "kernel.plugin.manifest.v1";
 

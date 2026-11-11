@@ -9,8 +9,15 @@ use std::{
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use super::ManagementError;
-use crate::{ArtifactId, Manifest};
+use crate::{ArtifactId, ManagementError, Manifest};
+
+#[cfg(feature = "packaging")]
+mod build;
+mod registry;
+
+#[cfg(feature = "packaging")]
+pub use build::{PackagedPlugin, PackagingError, PluginPackager};
+pub use registry::{PackageLoadFailure, PackageLoadReport};
 
 pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub(crate) const MANIFEST_FILE: &str = "plugin.toml";

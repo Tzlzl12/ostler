@@ -16,11 +16,14 @@ use std::{
 use semver::Version;
 
 use super::{
-    Entry, GuestSlot, InstanceId, InvocationScope, Kernel, Limits, Phase, Request, Target,
+    Kernel,
+    calls::{InvocationScope, Request, Target},
     lifecycle::Reservation,
+    slot::GuestSlot,
+    state::{Entry, InstanceId, Phase},
 };
 use crate::{
-    CancelResult, Error, Manifest, Result,
+    CancelResult, Error, Limits, Manifest, Result,
     manifest::{CommandDecl, Dependency, ProvidedCapability},
     operation::Completion,
 };

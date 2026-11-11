@@ -1,6 +1,8 @@
 //! Errors callers can distinguish without parsing runtime diagnostics.
 
-use crate::InstanceId;
+use std::path::PathBuf;
+
+use crate::{AssemblyError, InstanceId, PackageId, PackageLoadReport};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -80,4 +82,72 @@ pub enum Error {
         cause: Box<Error>,
         cleanup: Vec<Error>,
     },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManagementError {
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("not a regular file: {0}")]
+    NotRegularFile(PathBuf),
+    /// `actual` is the observed limit+1 prefix, not the complete file size.
+    #[error("{path} exceeds {limit} bytes (observed at least {actual})")]
+    TooLarge {
+        path: PathBuf,
+        limit: usize,
+        actual: usize,
+    },
+    #[error("not UTF-8: {path}")]
+    Utf8 {
+        path: PathBuf,
+        #[source]
+        source: std::string::FromUtf8Error,
+    },
+    #[error("invalid runtime configuration: {0}")]
+    ConfigSyntax(#[source] Box<toml::de::Error>),
+    #[error("invalid runtime configuration: {0}")]
+    InvalidConfig(String),
+    #[error("requested runtime values differ from this Kernel; construct a new Kernel")]
+    RequiresNewKernel,
+    /// Successful registrations remain in an existing Kernel. On failed initial
+    /// preparation the temporary Kernel is dropped, so reported IDs are unusable.
+    #[error("package loading failed: {0}")]
+    PackageLoadingFailed(Box<PackageLoadReport>),
+    #[error("configuration limit {field} must be positive")]
+    InvalidLimit { field: &'static str },
+    #[error("host does not permit an override for {field}")]
+    LimitNotAllowed { field: &'static str },
+    /// Values use `unit`; time is reported in nanoseconds to preserve host precision.
+    #[error("configuration limit {field} requests {requested} {unit}, maximum is {maximum} {unit}")]
+    LimitExceeded {
+        field: &'static str,
+        requested: u128,
+        maximum: u128,
+        unit: &'static str,
+    },
+    #[error("package already registered: {0:?}")]
+    DuplicatePackage(PackageId),
+    #[error("package not registered for {instance}: {package:?}")]
+    UnknownPackage {
+        instance: String,
+        package: PackageId,
+    },
+    #[error("unknown existing instance name: {0}")]
+    UnknownExisting(String),
+    #[error("existing instance is not Running: {0}")]
+    ExistingNotRunning(String),
+    #[error("binding target {target} is not authorized for {instance}.{alias}")]
+    TargetNotAllowed {
+        instance: String,
+        alias: String,
+        target: String,
+    },
+    #[error(transparent)]
+    Assembly(#[from] AssemblyError),
+    #[error(transparent)]
+    Kernel(#[from] Error),
 }

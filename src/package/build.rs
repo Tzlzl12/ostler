@@ -5,10 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    Error, Limits, Manifest,
-    kernel::package::{COMPONENT_FILE, MANIFEST_FILE, MAX_TEXT_BYTES},
-};
+use super::{COMPONENT_FILE, MANIFEST_FILE, MAX_TEXT_BYTES};
+use crate::{Error, Limits, Manifest};
 
 /// Failures while validating or writing a directory package.
 #[derive(Debug, thiserror::Error)]

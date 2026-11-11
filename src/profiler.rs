@@ -9,8 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ArtifactId, InstanceId};
-use crate::BindingTarget;
+use crate::{ArtifactId, BindingTarget, InstanceId};
 
 /// Storage limits independent of execution limits and instance diagnostic history.
 #[derive(Clone, Copy, Debug)]
@@ -186,7 +185,7 @@ impl Profiler {
         }
     }
 
-    pub(super) fn session(&self) -> ProfileContext {
+    pub(crate) fn session(&self) -> ProfileContext {
         ProfileContext {
             profiler: Some(self.clone()),
             session: self.0.next_id(),

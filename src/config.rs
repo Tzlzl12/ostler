@@ -7,16 +7,18 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{ManagementError, PackageId, package};
-use crate::kernel::profiler::{ProfileContext, ProfilePhase};
 use crate::{
-    AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, Limits, Phase,
+    AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, LimitAllowance,
+    LimitOverrides, Limits, ManagementError, PackageId, Phase,
     manifest::validate_name,
+    package,
+    profiler::{ProfileContext, ProfilePhase},
 };
 
-mod limits;
+mod application;
+mod builder;
 
-pub use limits::{LimitAllowance, LimitOverrides};
+pub use builder::KernelBuilder;
 
 /// A candidate for this request, not an instruction to start or a behavior grant.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -73,7 +75,7 @@ impl RuntimeConfig {
         Self::read_profiled(path, &ProfileContext::default())
     }
 
-    pub(super) fn read_profiled(
+    fn read_profiled(
         path: impl AsRef<Path>, profile: &ProfileContext,
     ) -> Result<Self, ManagementError> {
         let path = path.as_ref();
@@ -179,7 +181,7 @@ impl RuntimeConfig {
         Ok(request)
     }
 
-    pub(super) fn validate(&self) -> Result<(), ManagementError> {
+    pub(crate) fn validate(&self) -> Result<(), ManagementError> {
         let check_name = |name: &str| {
             validate_name(name).map_err(|error| ManagementError::InvalidConfig(error.to_string()))
         };

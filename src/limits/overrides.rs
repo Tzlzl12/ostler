@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::ManagementError;
-use crate::Limits;
+use super::Limits;
+use crate::ManagementError;
 
 /// Optional runtime values, whether constructed in Rust or read from a document.
 /// Absence preserves defaults, including precision. Only these six settings are
@@ -44,7 +44,7 @@ pub struct LimitAllowance {
 }
 
 impl LimitOverrides {
-    pub(super) fn validate(&self) -> Result<(), ManagementError> {
+    pub(crate) fn validate(&self) -> Result<(), ManagementError> {
         for (field, value) in [
             ("max_instances", self.max_instances),
             ("queue_capacity", self.queue_capacity),
@@ -58,7 +58,7 @@ impl LimitOverrides {
         Ok(())
     }
 
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         &self, defaults: &Limits, allowed: Option<&LimitAllowance>,
     ) -> Result<Limits, ManagementError> {
         defaults.validate()?;

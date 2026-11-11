@@ -97,7 +97,7 @@ impl BehaviorPolicy {
         self
     }
 
-    pub(super) fn grant_existing(&mut self, instance: InstanceId, live: &BTreeSet<InstanceId>) {
+    pub(crate) fn grant_existing(&mut self, instance: InstanceId, live: &BTreeSet<InstanceId>) {
         if let Scope::Only(instances) = &mut self.existing_instances {
             // Bound retained grants by live instances, not lifetime activations.
             instances.retain(|instance| live.contains(instance));
@@ -105,7 +105,7 @@ impl BehaviorPolicy {
         }
     }
 
-    pub(super) fn freeze(mut self) -> Result<Self> {
+    pub(crate) fn freeze(mut self) -> Result<Self> {
         if let Scope::Only(directories) = self.package_directories {
             let mut absolute = BTreeSet::new();
             for directory in directories {
@@ -121,7 +121,7 @@ impl BehaviorPolicy {
         Ok(self)
     }
 
-    pub(super) fn check_config_read(&self) -> Result<()> {
+    pub(crate) fn check_config_read(&self) -> Result<()> {
         if self.config_read {
             Ok(())
         } else {
@@ -129,7 +129,7 @@ impl BehaviorPolicy {
         }
     }
 
-    pub(super) fn check_package(&self, directory: &Path) -> Result<()> {
+    pub(crate) fn check_package(&self, directory: &Path) -> Result<()> {
         let allowed = match &self.package_directories {
             Scope::All => true,
             Scope::Only(directories) => directories.contains(directory),
@@ -144,7 +144,7 @@ impl BehaviorPolicy {
         }
     }
 
-    pub(super) fn check_dependency_start(&self, name: &str) -> Result<()> {
+    pub(crate) fn check_dependency_start(&self, name: &str) -> Result<()> {
         if self.dependency_start {
             Ok(())
         } else {
@@ -152,7 +152,7 @@ impl BehaviorPolicy {
         }
     }
 
-    pub(super) fn check_existing(&self, instance: InstanceId) -> Result<()> {
+    pub(crate) fn check_existing(&self, instance: InstanceId) -> Result<()> {
         if self.existing_instances.contains(&instance) {
             Ok(())
         } else {

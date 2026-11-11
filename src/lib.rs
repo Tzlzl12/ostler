@@ -10,31 +10,42 @@
 //! the fixed transport; the host does not decode unknown business payloads.
 
 mod assembly;
+mod component;
+mod config;
 mod error;
 mod kernel;
+mod limits;
 mod manifest;
 mod operation;
-#[cfg(feature = "packaging")]
-mod packaging;
-mod runtime;
+mod package;
+mod policy;
+mod profiler;
 
-pub use assembly::{AssemblyError, AssemblyPlan, AssemblyRequest, ProviderCandidate};
-pub use error::{Error, FaultKind, Result};
-pub use kernel::{
-    ArtifactId, BehaviorPolicy, CapabilityHandle, EnabledPlugins, InstanceId, InstanceSnapshot,
-    InstanceStopResult, Kernel, KernelBuilder, LimitAllowance, LimitOverrides, Limits,
-    ManagementError, PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport, Phase,
-    ProfileBinding, ProfileOptions, ProfileOutcome, ProfilePhase, ProfileProvider, ProfileRecord,
-    ProfileSnapshot, Profiler, RuntimeConfig, RuntimeInstance, StopReport, Termination,
-    read_package_manifest,
+pub use assembly::{
+    AssemblyError, AssemblyPlan, AssemblyRequest, EnabledPlugins, InstanceStopResult,
+    ProviderCandidate, StopReport,
 };
+pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
+pub use error::{Error, FaultKind, ManagementError, Result};
+pub use kernel::{
+    ArtifactId, CapabilityHandle, InstanceId, InstanceSnapshot, Kernel, Phase, Termination,
+};
+pub use limits::{LimitAllowance, LimitOverrides, Limits};
 pub use manifest::{
     BindingTarget, CapabilityDecl, CommandDecl, Dependency, InstanceSpec, Manifest,
     ProvidedCapability,
 };
 pub use operation::{CancelResult, Operation};
+pub use package::{
+    PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport, read_package_manifest,
+};
 #[cfg(feature = "packaging")]
-pub use packaging::{PackagedPlugin, PackagingError, PluginPackager};
+pub use package::{PackagedPlugin, PackagingError, PluginPackager};
+pub use policy::BehaviorPolicy;
+pub use profiler::{
+    ProfileBinding, ProfileOptions, ProfileOutcome, ProfilePhase, ProfileProvider, ProfileRecord,
+    ProfileSnapshot, Profiler,
+};
 
 #[doc(hidden)]
 pub use kernel_policy_macros::__behavior_policy;

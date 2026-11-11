@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use super::{
-    LimitAllowance, RuntimeConfig,
+use super::RuntimeConfig;
+use crate::{
+    BehaviorPolicy, EnabledPlugins, Kernel, LimitAllowance, Limits, ManagementError, Operation,
     profiler::{ProfileContext, ProfilePhase, Profiler},
 };
-use crate::{BehaviorPolicy, EnabledPlugins, Kernel, Limits, ManagementError, Operation};
 
 #[derive(Debug)]
 enum Source {

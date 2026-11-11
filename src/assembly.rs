@@ -2,11 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::kernel::profiler::{ProfileContext, ProfilePhase};
+use crate::profiler::{ProfileContext, ProfilePhase};
 use crate::{
     BindingTarget, CapabilityDecl, Error, InstanceId, InstanceSpec, Kernel, Manifest, Phase,
     manifest::validate_name,
 };
+
+mod activation;
+
+pub use activation::{EnabledPlugins, InstanceStopResult, StopReport};
 
 /// A per-request allowlist, not a scan of all installed plugins.
 ///
