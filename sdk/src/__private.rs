@@ -1,4 +1,11 @@
 //! Cross-crate expansion support, not a second author API or an authority boundary.
+//!
+//! Manifest-generated source also implements `Contract` and `ContractClient`.
+//! Their hidden location does not make them freely changeable implementation
+//! details: they are a source-compatibility boundary for distributed clients.
+//! Breaking changes must coordinate SDK, generator and release guidance updates,
+//! including whether existing clients need regeneration. The currently verified
+//! generator/SDK combination uses kernel-sdk 0.1.0; other versions are not implied.
 
 use crate::CallError;
 
