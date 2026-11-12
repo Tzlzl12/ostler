@@ -1,5 +1,5 @@
-//! One `#[provider]` struct owns every require client. `#[export]` keeps a real
-//! trait impl; dispatch and the manifest are derived from those same fields.
+//! One `#[provider]` struct owns every require client. Trait and inherent exports
+//! share manifest generation and dispatch; inherent exports use plugin identity.
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{quote, quote_spanned};
@@ -65,7 +65,7 @@ struct ExportMethod {
 
 struct Export {
     self_ty: Type,
-    trait_path: syn::Path,
+    trait_path: Option<syn::Path>,
     cfg: Vec<Attribute>,
     methods: Vec<ExportMethod>,
 }
@@ -103,7 +103,7 @@ pub(super) fn expand(args: TokenStream, input: TokenStream) -> syn::Result<Token
                 _ => {
                     return Err(syn::Error::new_spanned(
                         attr,
-                        "#[export] must be a trait impl for the #[provider] struct",
+                        "#[export] must be an impl for the #[provider] struct",
                     ));
                 }
             }
@@ -161,7 +161,7 @@ pub(super) fn expand(args: TokenStream, input: TokenStream) -> syn::Result<Token
         &requires,
         &plains,
         &exports,
-    );
+    )?;
     items.push(Item::Verbatim(generated));
     Ok(quote!(#module))
 }
@@ -202,7 +202,7 @@ fn take_provider(
         {
             return Err(syn::Error::new_spanned(
                 field,
-                "#[provider] and #[export] belong on the struct and trait impl, not a field",
+                "#[provider] and #[export] belong on the struct and impl, not a field",
             ));
         }
         let required = take_marker(&mut field.attrs, "require")?;
@@ -240,22 +240,18 @@ fn take_export(item: &mut ItemImpl) -> syn::Result<Export> {
     {
         return Err(syn::Error::new_spanned(
             item,
-            "export impl must be a safe, non-generic trait impl; put #[cfg] on the impl or its methods",
+            "export impl must be safe and non-generic; put #[cfg] on the impl or its methods",
         ));
     }
-    let Some((trait_path, _)) = item.trait_.clone() else {
-        return Err(syn::Error::new_spanned(
-            item,
-            "#[export] must be a trait impl; inherent helpers stay unexported",
-        ));
-    };
-    if trait_path
-        .segments
-        .iter()
-        .any(|segment| !segment.arguments.is_empty())
+    let trait_path = item.trait_.as_ref().map(|(path, _)| path.clone());
+    if let Some(path) = &trait_path
+        && path
+            .segments
+            .iter()
+            .any(|segment| !segment.arguments.is_empty())
     {
         return Err(syn::Error::new_spanned(
-            &trait_path,
+            path,
             "exported traits must be non-generic interface traits",
         ));
     }
@@ -263,11 +259,17 @@ fn take_export(item: &mut ItemImpl) -> syn::Result<Export> {
     let mut methods = Vec::new();
     for method in &item.items {
         let syn::ImplItem::Fn(method) = method else {
+            if trait_path.is_none() {
+                continue;
+            }
             return Err(syn::Error::new_spanned(
                 method,
                 "export impl contains methods only; put helpers in an inherent impl",
             ));
         };
+        if trait_path.is_none() && !matches!(method.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
         reject_removed_markers(&method.attrs)?;
         check_method(&method.sig)?;
         let conditions = cfg(&method.attrs)?;
@@ -311,15 +313,16 @@ fn take_export(item: &mut ItemImpl) -> syn::Result<Export> {
 fn generate(
     options: &PluginOptions, provider: &Ident, named: bool, requires: &[RequireField],
     plains: &[PlainField], exports: &[Export],
-) -> TokenStream {
-    let mut parts = identity_parts("id", options.id.as_ref(), "CARGO_PKG_NAME");
-    parts.push(quote!("\n"));
-    parts.extend(identity_parts(
-        "version",
-        options.version.as_ref(),
-        "CARGO_PKG_VERSION",
-    ));
-    parts.push(quote!("\n"));
+) -> syn::Result<TokenStream> {
+    let (plugin_id, plugin_id_toml) = identity(options.id.as_ref(), "CARGO_PKG_NAME");
+    let (_, plugin_version_toml) = identity(options.version.as_ref(), "CARGO_PKG_VERSION");
+    let mut parts = vec![
+        quote!("id = "),
+        plugin_id_toml.clone(),
+        quote!("\nversion = "),
+        plugin_version_toml.clone(),
+        quote!("\n"),
+    ];
     for field in requires {
         let conditions = &field.cfg;
         let header = format!("\n[dependencies.{}]\nid = ", quoted(&field.alias));
@@ -333,6 +336,8 @@ fn generate(
     }
     let mut dispatch = Vec::new();
     let mut provider_checks = Vec::new();
+    let mut inherent_arms = Vec::new();
+    let mut inherent_conditions = Vec::new();
     for export in exports {
         let impl_cfg = &export.cfg;
         let trait_path = &export.trait_path;
@@ -345,18 +350,32 @@ fn generate(
                     ::core::option::Option::<#self_ty>::None;
             };
         });
-        let id_toml = quote!(<dyn #trait_path as ::kernel_sdk::__private::Contract>::ID_TOML);
-        let version_toml =
-            quote!(<dyn #trait_path as ::kernel_sdk::__private::Contract>::VERSION_TOML);
-        parts.push(quote!(#(#impl_cfg)* "\n[provides."));
-        parts.push(quote!(#(#impl_cfg)* #id_toml));
-        parts.push(quote!(#(#impl_cfg)* "]\nversion = "));
-        parts.push(quote!(#(#impl_cfg)* #version_toml));
-        parts.push(quote!(#(#impl_cfg)* "\n"));
+        let (id_toml, version_toml) = if let Some(path) = trait_path {
+            (
+                quote!(<dyn #path as ::kernel_sdk::__private::Contract>::ID_TOML),
+                quote!(<dyn #path as ::kernel_sdk::__private::Contract>::VERSION_TOML),
+            )
+        } else {
+            (plugin_id_toml.clone(), plugin_version_toml.clone())
+        };
+        if trait_path.is_some() {
+            parts.push(quote!(#(#impl_cfg)* "\n[provides."));
+            parts.push(quote!(#(#impl_cfg)* #id_toml));
+            parts.push(quote!(#(#impl_cfg)* "]\nversion = "));
+            parts.push(quote!(#(#impl_cfg)* #version_toml));
+            parts.push(quote!(#(#impl_cfg)* "\n"));
+        }
         let mut arms = Vec::new();
         for method in &export.methods {
             let mut method_cfg = impl_cfg.clone();
             method_cfg.extend(method.cfg.iter().cloned());
+            if trait_path.is_none() {
+                let predicates = method_cfg
+                    .iter()
+                    .map(|attr| attr.parse_args::<TokenStream>())
+                    .collect::<syn::Result<Vec<_>>>()?;
+                inherent_conditions.push(quote!(all(#(#predicates),*)));
+            }
             let suffix = format!(".commands.{}]\ndependencies = [", quoted(&method.name));
             parts.push(quote!(#(#method_cfg)* "\n[provides."));
             parts.push(quote!(#(#method_cfg)* #id_toml));
@@ -370,16 +389,43 @@ fn generate(
             parts.push(quote!(#(#method_cfg)* "]\n"));
             let method_name = &method.name;
             let method_ident = &method.ident;
+            let call = if let Some(path) = trait_path {
+                quote!(<#provider as #path>::#method_ident(state, payload))
+            } else {
+                quote!(<#self_ty>::#method_ident(state, payload))
+            };
             arms.push(quote! {
                 #(#method_cfg)*
-                #method_name => <#provider as #trait_path>::#method_ident(state, payload),
+                #method_name => #call,
             });
         }
-        let capability = quote!(<dyn #trait_path as ::kernel_sdk::__private::Contract>::ID);
+        if let Some(path) = trait_path {
+            let capability = quote!(<dyn #path as ::kernel_sdk::__private::Contract>::ID);
+            dispatch.push(quote! {
+                #(#impl_cfg)*
+                value if value == #capability => match method {
+                    #(#arms)*
+                    _ => ::core::result::Result::Err(::kernel_sdk::CallError::Fault(
+                        "unknown provided method".into(),
+                    )),
+                },
+            });
+        } else {
+            inherent_arms.extend(arms);
+        }
+    }
+
+    if !inherent_conditions.is_empty() {
+        let active = quote!(#[cfg(any(#(#inherent_conditions),*))]);
+        parts.push(quote!(#active "\n[provides."));
+        parts.push(quote!(#active #plugin_id_toml));
+        parts.push(quote!(#active "]\nversion = "));
+        parts.push(quote!(#active #plugin_version_toml));
+        parts.push(quote!(#active "\n"));
         dispatch.push(quote! {
-            #(#impl_cfg)*
-            value if value == #capability => match method {
-                #(#arms)*
+            #active
+            value if value == #plugin_id => match method {
+                #(#inherent_arms)*
                 _ => ::core::result::Result::Err(::kernel_sdk::CallError::Fault(
                     "unknown provided method".into(),
                 )),
@@ -414,7 +460,7 @@ fn generate(
         quote!(#provider)
     };
 
-    quote! {
+    Ok(quote! {
         #(#provider_checks)*
         struct __KernelPluginAdapter(::core::option::Option<#provider>);
 
@@ -449,20 +495,20 @@ fn generate(
         static __KERNEL_MANIFEST: [u8; ::kernel_sdk::__private::concat_len(__KERNEL_MANIFEST_PARTS)] =
             ::kernel_sdk::__private::concat(__KERNEL_MANIFEST_PARTS);
         ::kernel_sdk::register_plugin!(__KernelPluginAdapter);
-    }
+    })
 }
 
-fn identity_parts(key: &str, explicit: Option<&LitStr>, env_key: &str) -> Vec<TokenStream> {
+fn identity(explicit: Option<&LitStr>, env_key: &str) -> (TokenStream, TokenStream) {
     if let Some(value) = explicit {
-        let prefix = format!("{key} = ");
         let rendered = quoted(&value.value());
-        vec![quote!(#prefix), quote!(#rendered)]
+        (quote!(#value), quote!(#rendered))
     } else {
         // Cargo package names and semver cannot contain quotes or control
-        // characters, so the user crate's env! value can be wrapped directly.
-        // Explicit overrides still go through the TOML serializer above.
-        let open = format!("{key} = \"");
-        vec![quote!(#open), quote!(env!(#env_key)), quote!("\"")]
+        // characters. Explicit overrides use the existing TOML serializer.
+        (
+            quote!(env!(#env_key)),
+            quote!(concat!("\"", env!(#env_key), "\"")),
+        )
     }
 }
 

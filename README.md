@@ -425,10 +425,11 @@ kernel call --config runtime.toml --instance welcome \
 
 ## 编写插件
 
-独立 guest crate 依赖 `kernel-sdk`。共享接口库用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。完整代码见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
+独立 guest crate 依赖 `kernel-sdk`。专有功能可以直接导出结构体的普通 impl，无需业务 trait 或共享接口 crate。需要共享契约、多方实现时，用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。完整接口示例见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
 
-- `#[kernel_sdk::plugin] mod plugin` 默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。能力 id/协议版本仍由 interface 明确定义。
+- `#[kernel_sdk::plugin] mod plugin` 默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。普通 impl 导出的能力使用该插件的 id 和版本；trait 导出的能力 id/协议版本仍由 interface 独立定义。
 - `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段，例如 `uppercase: UppercaseClient`。字段名就是绑定名，字段同时作为依赖来源与实际可调用对象。普通字段以各自 `Default` 初始化，不要求 provider 或客户端实现 `Default`。
+- `#[export] impl Provider` 仅导出其中的 `pub` 方法；私有方法、`pub(crate)` 方法、关联常量及未标记 impl 中的公开方法都不导出。多个导出普通 impl 合并到插件身份对应的同一能力下，所有公开方法都被 cfg 禁用时不声明该能力。同一能力内的方法不能重复，普通导出身份不能与 trait 导出身份重合；重复身份会导致生成清单被拒绝。
 - `#[export] impl Greeting for Greeter` 直接导出真实 Rust trait 实现，不再嵌套命令模块、重复 provide 别名或 state 参数。签名和缺失/多余方法由 Rust 编译器约束；不同 trait 的同名方法以 UFCS 分发，不生成私有命令 trait。
 - 采用 provider 统一权限：所有导出命令都引用其全部依赖字段。客户端在 init 注入并持有到实例停止，缓存调用仍受核的当前命令授权与撤销检查；不推导任意方法体调用图。
 - 元数据通过 Rust 解析跨 crate trait/Client 类型，支持导入重命名和类型别名，不猜测客户端路径。漏标 require 的生成客户端字段因不能默认构造而编译失败。不要求手写 WIT、resolve 字符串或依赖表。
@@ -438,6 +439,31 @@ kernel call --config runtime.toml --instance welcome \
 trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步执行栈让出给应用驱动；本版同实例仍串行，不把这一策略描述成 Wasmtime 的普遍并发限制。
 
 普通作者直接调用字段上的客户端方法（如 `self.uppercase.convert(payload)`）；解析与构造由 init 适配器完成，宿主无业务分支。低层 `Client::resolve` / `call` 仍接受核授权检查。
+
+不需要公共接口的插件可以直接写：
+
+```rust
+#[kernel_sdk::plugin(id = "example:counter", version = "1.0.0")]
+mod plugin {
+    use kernel_sdk::CallError;
+
+    #[provider]
+    struct Counter {
+        count: usize,
+    }
+
+    #[export]
+    impl Counter {
+        pub fn add(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+            self.count += payload.len();
+            Ok(self.count.to_string().into_bytes())
+        }
+    }
+}
+```
+
+宿主仍通过 `kernel.capability(instance_id, "example:counter")` 取得句柄，再提交 `add` 方法；普通 impl 与 trait impl 复用清单、依赖授权、调用队列和实例状态，不引入第二套 WIT 协议。跨 Wasm 边界仍调用代理，而非引用提供者结构体；普通 impl 不自动生成可供独立消费者使用的类型化客户端。
+
 
 本 profile 的 guest 编译目标是 `wasm32-unknown-unknown`。wit-bindgen 将组件元数据嵌入 core module，随后由 `wit-component::ComponentEncoder` 包装成 Component。不能直接把未包装的 core module 当作 component 安装。
 

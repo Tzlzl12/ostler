@@ -5,8 +5,8 @@ use std::{fs, path::Path, process::Output};
 use futures::executor::block_on;
 use kernel::{BindingTarget, InstanceSpec, Kernel, Limits, Manifest};
 
-// A real state implements two real traits with the same method name. Contract
-// identity follows Rust's trait resolution, including imports renamed by `use`.
+// Trait and inherent exports share one real state. Contract identity follows
+// Rust's trait resolution, including imports renamed by `use`.
 const SOURCE: &str = r#"
 use kernel_sdk::CallError;
 #[kernel_sdk::interface(id="test:left", version="1.0.0")]
@@ -60,6 +60,39 @@ mod consumer {
             Ok(result)
         }
     }
+    #[export]
+    impl State {
+        pub fn run(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+            self.calls += 1;
+            let mut result = self.first.convert(payload)?;
+            result.extend(format!(":{}", self.calls).into_bytes());
+            Ok(result)
+        }
+        fn helper<T>(&self, value: T) -> T { value }
+        pub(crate) fn local(&self) -> usize { self.calls }
+        #[cfg(any())]
+        pub fn hidden(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+            Ok(payload.to_vec())
+        }
+    }
+    #[export]
+    impl StateAlias {
+        const INTERNAL: usize = 1;
+        pub fn r#type(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+            self.calls += Self::INTERNAL;
+            Ok(self.helper(format!("{}:{}", String::from_utf8_lossy(payload), self.calls).into_bytes()))
+        }
+    }
+    impl State {
+        pub fn unexported(&self) -> usize { self.calls }
+    }
+    #[cfg(any())]
+    #[export]
+    impl nonexistent::State {
+        pub fn absent(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+            Ok(payload.to_vec())
+        }
+    }
     #[cfg(any())]
     #[export]
     impl nonexistent::Trait for State {
@@ -85,6 +118,13 @@ mod provider {
     impl crate::Raw for State {
         fn r#type(&mut self, payload: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
             <Self as ExternalProtocol>::convert(self, payload)
+        }
+    }
+    #[export]
+    impl State {
+        #[cfg(any())]
+        pub fn absent(&mut self, payload: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+            Ok(payload.to_vec())
         }
     }
 }
@@ -177,14 +217,31 @@ lto = "fat"
         "1.0.0"
     );
     assert_eq!(caller_manifest.dependencies["shared"].id, "test:raw");
-    for capability in ["test:left", "test:right"] {
+    let direct = &caller_manifest.provides["author-contract-test"];
+    assert_eq!(direct.version.to_string(), "0.7.3");
+    assert_eq!(
+        direct
+            .commands
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["run", "type"]
+    );
+    for capability in ["test:left", "test:right", "author-contract-test"] {
         assert_eq!(
             caller_manifest.provides[capability].commands["run"].dependencies,
             ["first", "second", "shared"]
         );
-        assert_eq!(caller_manifest.provides[capability].commands.len(), 1);
+        assert_eq!(
+            caller_manifest.provides[capability].commands.len(),
+            if capability == "author-contract-test" {
+                2
+            } else {
+                1
+            }
+        );
     }
-    assert_eq!(caller_manifest.provides.len(), 2);
+    assert_eq!(caller_manifest.provides.len(), 3);
     let caller = component(&caller_core);
     assert_eq!(Manifest::from_wasm(&caller).unwrap(), caller_manifest);
 
@@ -204,6 +261,7 @@ lto = "fat"
         "1.0.0"
     );
     assert!(provider_manifest.dependencies.is_empty());
+    assert!(!provider_manifest.provides.contains_key("test.provider"));
     let mut kernel = Kernel::new(Limits::default()).unwrap();
     let provider = kernel
         .install(provider_manifest, &component(&provider_core))
@@ -220,15 +278,24 @@ lto = "fat"
         ])
         .unwrap();
     let ids = block_on(async { futures::join!(kernel.drive(), activation.wait()).1 }).unwrap();
-    for (capability, expected) in [
-        ("test:left", &b"ADA:1|ADA:1:1"[..]),
-        ("test:right", &b"ADA:2:2"[..]),
+    for (capability, method, expected) in [
+        ("test:left", "run", &b"ADA:1|ADA:1:1"[..]),
+        ("test:right", "run", &b"ADA:2:2"[..]),
+        ("author-contract-test", "run", &b"ADA:3:3"[..]),
+        ("author-contract-test", "type", &b"Ada:4"[..]),
     ] {
         let handle = kernel.capability(ids[0], capability).unwrap();
-        let operation = kernel.submit(&handle, "run", b"Ada".to_vec()).unwrap();
+        let operation = kernel.submit(&handle, method, b"Ada".to_vec()).unwrap();
         let response =
             block_on(async { futures::join!(kernel.drive(), operation.wait()).1 }).unwrap();
         assert_eq!(response, expected);
+    }
+    let direct = kernel.capability(ids[0], "author-contract-test").unwrap();
+    for hidden in ["helper", "local", "hidden", "unexported", "absent"] {
+        assert!(matches!(
+            kernel.submit(&direct, hidden, Vec::new()),
+            Err(kernel::Error::UnknownCommand { .. })
+        ));
     }
     for id in ids {
         let operation = kernel.stop(id).unwrap();
@@ -245,7 +312,7 @@ lto = "fat"
     success(cargo(&project, &build, &["build", "--locked", "--release"]));
     let updated = Manifest::from_wasm(&fs::read(&wasm).unwrap()).unwrap();
     assert_eq!(updated.dependencies.len(), 4);
-    for capability in ["test:left", "test:right"] {
+    for capability in ["test:left", "test:right", "author-contract-test"] {
         assert_eq!(
             updated.provides[capability].commands["run"].dependencies,
             ["first", "second", "shared", "extra"]
@@ -253,8 +320,8 @@ lto = "fat"
     }
     assert!(!project.join("plugin.toml").exists());
 
-    // Defaults and each explicit override are independent; protocol version is not
-    // the Cargo release version. No proc-macro-crate environment is consulted.
+    // Overrides apply independently. Inherent exports follow plugin identity;
+    // trait protocol versions remain independent of the Cargo release version.
     for (attribute, id, version) in [
         ("#[kernel_sdk::plugin(id=\"custom\")]", "custom", "0.7.3"),
         (
@@ -275,6 +342,10 @@ lto = "fat"
         let manifest = Manifest::from_wasm(&fs::read(&wasm).unwrap()).unwrap();
         assert_eq!(manifest.id, id);
         assert_eq!(manifest.version.to_string(), version);
+        assert_eq!(manifest.provides[id].version.to_string(), version);
+        if id != "author-contract-test" {
+            assert!(!manifest.provides.contains_key("author-contract-test"));
+        }
     }
     fs::write(&source, SOURCE).unwrap();
     fs::write(
@@ -286,6 +357,12 @@ lto = "fat"
     let manifest = Manifest::from_wasm(&fs::read(&wasm).unwrap()).unwrap();
     assert_eq!(manifest.version.to_string(), "0.8.4");
     assert_eq!(manifest.provides["test:left"].version.to_string(), "1.0.0");
+    assert_eq!(
+        manifest.provides["author-contract-test"]
+            .version
+            .to_string(),
+        "0.8.4"
+    );
 
     // These are real Rust compiler failures, not expansion-string assertions.
     for (bad_source, diagnostic) in [
@@ -294,6 +371,20 @@ lto = "fat"
         ("#[kernel_sdk::plugin] mod missing { struct State; }".to_owned(), "exactly one #[provider]"),
         (SOURCE.replace("#[provider]", ""), "#[require] belongs on a field"),
         (SOURCE.replace("#[kernel_sdk::plugin]\nmod consumer", "#[kernel_sdk::plugin(state=State)]\nmod consumer"), "state is no longer"),
+        (SOURCE.replace("pub fn run(&mut self, payload: &[u8])", "pub fn run(&mut self, payload: &str)"), "this protocol profile takes &[u8]"),
+        (SOURCE.replace("pub fn r#type", "pub async fn r#type"), "safe, synchronous and non-generic"),
+        (SOURCE.replace("pub fn r#type", "pub fn run"), "duplicate definitions"),
+        (r#"
+            #[kernel_sdk::plugin] mod wrong {
+                #[provider] struct Actual;
+                struct Other;
+                #[export] impl Other {
+                    pub fn call(&mut self, p: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+                        Ok(p.to_vec())
+                    }
+                }
+            }
+        "#.to_owned(), "mismatched types"),
         (r#"
             #[kernel_sdk::interface(id="test:wrong", version="1.0.0")]
             pub trait Api { fn call(&mut self, p: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError>; }
@@ -315,5 +406,41 @@ lto = "fat"
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(diagnostic), "expected {diagnostic}: {stderr}");
     }
+    // A standalone plugin needs neither a business trait nor a contracts crate.
+    fs::write(
+        &source,
+        r#"
+        #[kernel_sdk::plugin(id="standalone", version="1.2.3")]
+        mod standalone {
+            #[provider] struct Counter { count: usize }
+            #[export] impl Counter {
+                pub fn add(&mut self, p: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+                    self.count += p.len();
+                    Ok(self.count.to_string().into_bytes())
+                }
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    success(cargo(&project, &build, &["build", "--locked", "--release"]));
+    let core = fs::read(&wasm).unwrap();
+    let manifest = Manifest::from_wasm(&core).unwrap();
+    assert_eq!(manifest.provides["standalone"].version.to_string(), "1.2.3");
+    let mut standalone = Kernel::new(Limits::default()).unwrap();
+    let artifact = standalone.install(manifest, &component(&core)).unwrap();
+    let activation = standalone
+        .activate(vec![InstanceSpec::new("counter", artifact)])
+        .unwrap();
+    let ids = block_on(async { futures::join!(standalone.drive(), activation.wait()).1 }).unwrap();
+    let handle = standalone.capability(ids[0], "standalone").unwrap();
+    for (payload, expected) in [(vec![1, 2], b"2".to_vec()), (vec![3], b"3".to_vec())] {
+        let operation = standalone.submit(&handle, "add", payload).unwrap();
+        let response =
+            block_on(async { futures::join!(standalone.drive(), operation.wait()).1 }).unwrap();
+        assert_eq!(response, expected);
+    }
+    let stop = standalone.stop(ids[0]).unwrap();
+    block_on(async { futures::join!(standalone.drive(), stop.wait()).1 }).unwrap();
     fs::write(&source, SOURCE).unwrap();
 }
