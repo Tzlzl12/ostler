@@ -1,0 +1,230 @@
+//! Pure source generation for named guest clients declared by a manifest.
+
+use quote::quote;
+use syn::Ident;
+
+use crate::Manifest;
+
+/// A manifest or Rust name cannot describe a generated guest client.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientGenerationError {
+    #[error("cannot generate a guest client from an invalid manifest: {0}")]
+    InvalidManifest(#[source] crate::Error),
+    #[error(
+        "manifest does not provide capability {capability:?}; select a name from manifest.provides"
+    )]
+    UnknownCapability { capability: String },
+    #[error(
+        "invalid Rust client type name {name:?}; use a single identifier without an r# prefix (keywords are escaped automatically)"
+    )]
+    InvalidClientName { name: String },
+    #[error(
+        "command {method:?} in capability {capability:?} cannot be a Rust method name; use a single identifier without an r# prefix (keywords are escaped automatically)"
+    )]
+    InvalidMethodName { capability: String, method: String },
+}
+
+/// Generate a named, byte-oriented guest client for one provided capability.
+///
+/// The returned source can be used as a normal Rust module or with `include!`.
+/// It depends on `kernel-sdk` in the consuming guest, not on this host crate.
+/// Commands retain their exact wire names and appear in manifest key order.
+/// Rust keywords are raw-escaped automatically; already raw-prefixed names and
+/// names that cannot be Rust identifiers are rejected rather than renamed.
+/// The complete manifest is validated, including programmatically built values.
+/// No files are read or written, and no runtime or plugin is instantiated.
+pub fn generate_guest_client(
+    manifest: &Manifest, capability: &str, client_name: &str,
+) -> Result<String, ClientGenerationError> {
+    manifest
+        .validate()
+        .map_err(ClientGenerationError::InvalidManifest)?;
+    let provided = manifest.provides.get(capability).ok_or_else(|| {
+        ClientGenerationError::UnknownCapability {
+            capability: capability.to_owned(),
+        }
+    })?;
+    let client =
+        rust_identifier(client_name).ok_or_else(|| ClientGenerationError::InvalidClientName {
+            name: client_name.to_owned(),
+        })?;
+    let mut methods = Vec::with_capacity(provided.commands.len());
+    for method in provided.commands.keys() {
+        let name =
+            rust_identifier(method).ok_or_else(|| ClientGenerationError::InvalidMethodName {
+                capability: capability.to_owned(),
+                method: method.clone(),
+            })?;
+        methods.push(quote! {
+            pub fn #name(
+                &self, payload: &[::core::primitive::u8],
+            ) -> ::core::result::Result<
+                ::std::vec::Vec<::core::primitive::u8>, ::kernel_sdk::CallError,
+            > {
+                self.0.call(#method, payload)
+            }
+        });
+    }
+    let version = provided.version.to_string();
+    let id_toml = toml::Value::String(capability.to_owned()).to_string();
+    let version_toml = toml::Value::String(version.clone()).to_string();
+    let source = quote! {
+        pub struct #client(::kernel_sdk::Client);
+
+        impl #client {
+            #(#methods)*
+        }
+
+        impl ::kernel_sdk::__private::Contract for #client {
+            const ID: &'static ::core::primitive::str = #capability;
+            const VERSION: &'static ::core::primitive::str = #version;
+            const ID_TOML: &'static ::core::primitive::str = #id_toml;
+            const VERSION_TOML: &'static ::core::primitive::str = #version_toml;
+        }
+
+        impl ::kernel_sdk::__private::ContractClient for #client {
+            fn __resolve(
+                alias: &::core::primitive::str,
+            ) -> ::core::result::Result<Self, ::kernel_sdk::CallError> {
+                ::kernel_sdk::Client::resolve(alias)?
+                    .map(Self)
+                    .ok_or_else(|| ::kernel_sdk::CallError::NotBound(
+                        ::std::string::String::from(alias),
+                    ))
+            }
+        }
+    };
+    Ok(format!("{source}\n"))
+}
+
+fn rust_identifier(name: &str) -> Option<Ident> {
+    // Comparing the parsed spelling also rejects whitespace and comments that
+    // parse_str would otherwise accept around a single identifier.
+    if name.starts_with("r#") {
+        return None;
+    }
+    // syn's identifier keyword table predates the Rust 2024 `gen` keyword.
+    if name != "gen"
+        && let Ok(ident) = syn::parse_str::<Ident>(name)
+        && ident.to_string() == name
+    {
+        return Some(ident);
+    }
+    // Let Rust's parser decide which keywords may be raw identifiers. In
+    // particular crate, self, Self, super and _ cannot be made legal this way.
+    let raw = format!("r#{name}");
+    syn::parse_str::<Ident>(&raw)
+        .ok()
+        .filter(|ident| ident.to_string() == raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{ClientGenerationError, generate_guest_client};
+    use crate::{CommandDecl, Manifest, ProvidedCapability};
+
+    fn manifest(methods: &[&str]) -> Manifest {
+        Manifest {
+            id: "provider".into(),
+            version: "9.0.0".parse().unwrap(),
+            provides: BTreeMap::from([(
+                "counter".into(),
+                ProvidedCapability {
+                    version: "1.2.3".parse().unwrap(),
+                    commands: methods
+                        .iter()
+                        .map(|name| ((*name).into(), CommandDecl::default()))
+                        .collect(),
+                },
+            )]),
+            dependencies: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_raw_aliases_and_non_identifier_wire_names() {
+        for method in [
+            "_",
+            "crate",
+            "self",
+            "Self",
+            "super",
+            "r#run",
+            "r#type",
+            "two-words",
+            "1run",
+            "run()",
+            "run/**/",
+        ] {
+            let error = generate_guest_client(&manifest(&[method]), "counter", "CounterClient")
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ClientGenerationError::InvalidMethodName { method: rejected, .. }
+                        if rejected == method
+                ),
+                "accepted method {method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_client_names_without_normalizing_them() {
+        for name in [
+            "",
+            "_",
+            "crate",
+            "self",
+            "Self",
+            "super",
+            "r#Counter",
+            "r#type",
+            "Counter<T>",
+            "counter::Client",
+            "Counter Client",
+            "Counter/**/",
+            " Counter",
+        ] {
+            assert!(
+                matches!(
+                    generate_guest_client(&manifest(&[]), "counter", name),
+                    Err(ClientGenerationError::InvalidClientName { name: rejected })
+                        if rejected == name
+                ),
+                "accepted client name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_programmatic_manifests_before_generation() {
+        let mut manifest = manifest(&["run"]);
+        manifest
+            .provides
+            .get_mut("counter")
+            .unwrap()
+            .commands
+            .get_mut("run")
+            .unwrap()
+            .dependencies
+            .push("missing".into());
+        assert!(matches!(
+            generate_guest_client(&manifest, "counter", "CounterClient"),
+            Err(ClientGenerationError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn never_selects_a_capability_implicitly() {
+        for capability in ["", "absent"] {
+            assert!(matches!(
+                generate_guest_client(&manifest(&[]), capability, "CounterClient"),
+                Err(ClientGenerationError::UnknownCapability { capability: rejected })
+                    if rejected == capability
+            ));
+        }
+    }
+}

@@ -8,6 +8,228 @@ use fixtures::{
 };
 use serde_json::{Value, json};
 
+fn generate_client_manifest(directory: &TempDir) {
+    let text = r#"
+id = "client-fixture"
+version = "9.8.7"
+
+[provides."example:counter"]
+version = "2.3.4"
+[provides."example:counter".commands.increment]
+dependencies = []
+
+[provides."example:other"]
+version = "5.6.7"
+[provides."example:other".commands.reset]
+dependencies = []
+"#;
+    fs::write(directory.path().join("plugin.toml"), text).unwrap();
+}
+
+fn generate_client_command(directory: &TempDir) -> std::process::Command {
+    let mut command = cli(directory.path());
+    command.args([
+        "generate-client",
+        ".",
+        "--capability",
+        "example:counter",
+        "--client-name",
+        "CounterClient",
+        "--output",
+        "counter.rs",
+    ]);
+    command
+}
+
+#[test]
+fn generate_client_writes_selected_capability_and_version_without_wasm() {
+    let directory = TempDir::new("generate-client-selected");
+    generate_client_manifest(&directory);
+    let generated = output(&mut generate_client_command(&directory));
+    success(&generated);
+    assert_eq!(generated.stdout, b"counter.rs\n");
+    // Compile the actual CLI output in a separate guest with only an SDK
+    // dependency. A wrong capability, method or client name breaks this consumer.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    fs::create_dir(directory.path().join("src")).unwrap();
+    fs::write(
+        directory.path().join("Cargo.toml"),
+        format!(
+            r#"
+[package]
+name = "cli-generated-consumer"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+kernel-sdk = {{ path = {:?} }}
+"#,
+            root.join("sdk")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("src/lib.rs"),
+        r#"
+        #[path = "../counter.rs"]
+        mod counter_api;
+        #[kernel_sdk::plugin]
+        mod consumer {
+            #[provider]
+            struct Caller {
+                #[require]
+                counter: crate::counter_api::CounterClient,
+            }
+            #[export]
+            impl Caller {
+                pub fn run(&self, p: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+                    self.counter.increment(p)
+                }
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    let target = root.join("target/authoring-build");
+    let compiled = std::process::Command::new("cargo")
+        .current_dir(directory.path())
+        .env("CARGO_BUILD_JOBS", "1")
+        .args([
+            "build",
+            "--offline",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--target-dir",
+        ])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let core = fs::read(target.join("wasm32-unknown-unknown/release/cli_generated_consumer.wasm"))
+        .unwrap();
+    let consumer = kernel::Manifest::from_wasm(&core).unwrap();
+    assert_eq!(consumer.dependencies["counter"].id, "example:counter");
+    assert_eq!(
+        consumer.dependencies["counter"].version.to_string(),
+        "2.3.4"
+    );
+    assert!(!directory.path().join("plugin.wasm").exists());
+}
+
+#[test]
+fn generate_client_rejects_unknown_capability_and_illegal_names_without_output() {
+    let directory = TempDir::new("generate-client-invalid");
+    generate_client_manifest(&directory);
+    for (capability, name) in [
+        ("example:missing", "CounterClient"),
+        ("example:counter", "not-a-type"),
+        ("example:counter", "Self"),
+        ("example:counter", "r#CounterClient"),
+    ] {
+        let rejected = output(cli(directory.path()).args([
+            "generate-client",
+            ".",
+            "--capability",
+            capability,
+            "--client-name",
+            name,
+            "--output",
+            "counter.rs",
+        ]));
+        failure(&rejected, 1);
+        assert!(!directory.path().join("counter.rs").exists());
+    }
+}
+
+#[test]
+fn generate_client_rejects_invalid_declaration_without_output() {
+    let directory = TempDir::new("generate-client-declaration");
+    generate_client_manifest(&directory);
+    let path = directory.path().join("plugin.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replacen("dependencies = []", "dependencies = [\"missing\"]", 1),
+    )
+    .unwrap();
+    let rejected = output(&mut generate_client_command(&directory));
+    failure(&rejected, 1);
+    assert!(!directory.path().join("counter.rs").exists());
+}
+
+#[test]
+fn generate_client_requires_all_flags_before_io() {
+    let directory = TempDir::new("generate-client-required");
+    let flags = [
+        ("--capability", "example:counter"),
+        ("--client-name", "CounterClient"),
+        ("--output", "counter.rs"),
+    ];
+    for missing in 0..flags.len() {
+        let mut command = cli(directory.path());
+        command.args(["generate-client", "."]);
+        for (index, (flag, value)) in flags.iter().enumerate() {
+            if index != missing {
+                command.args([*flag, *value]);
+            }
+        }
+        failure(&output(&mut command), 2);
+        assert!(!directory.path().join("counter.rs").exists());
+    }
+}
+
+#[test]
+fn generate_client_preserves_existing_output() {
+    let directory = TempDir::new("generate-client-existing");
+    generate_client_manifest(&directory);
+    let path = directory.path().join("counter.rs");
+    fs::write(&path, b"keep this existing file\n").unwrap();
+    failure(&output(&mut generate_client_command(&directory)), 1);
+    assert_eq!(fs::read(path).unwrap(), b"keep this existing file\n");
+}
+
+#[test]
+fn generate_client_does_not_create_missing_parent_directories() {
+    let directory = TempDir::new("generate-client-parent");
+    generate_client_manifest(&directory);
+    let rejected = output(cli(directory.path()).args([
+        "generate-client",
+        ".",
+        "--capability",
+        "example:counter",
+        "--client-name",
+        "CounterClient",
+        "--output",
+        "missing/counter.rs",
+    ]));
+    failure(&rejected, 1);
+    assert!(!directory.path().join("missing").exists());
+}
+
+#[test]
+fn generate_client_rejects_unrepresentable_method_without_output() {
+    let directory = TempDir::new("generate-client-method");
+    generate_client_manifest(&directory);
+    let path = directory.path().join("plugin.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replace(".commands.increment]", ".commands.not-a-method]"),
+    )
+    .unwrap();
+    failure(&output(&mut generate_client_command(&directory)), 1);
+    assert!(!directory.path().join("counter.rs").exists());
+}
+
 fn uppercase_manifest() -> Value {
     json!({
         "id": "example-uppercase",

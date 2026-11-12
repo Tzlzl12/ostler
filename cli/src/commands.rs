@@ -27,6 +27,23 @@ pub(crate) fn run(command: Command) -> CommandResult<()> {
             )?;
             Ok(())
         }
+        Command::GenerateClient {
+            directory,
+            capability,
+            client_name,
+            output,
+        } => {
+            let manifest = kernel::read_package_manifest(directory)?;
+            let source = kernel::generate_guest_client(&manifest, &capability, &client_name)?;
+            let mut file = File::options().write(true).create_new(true).open(&output)?;
+            file.write_all(source.as_bytes())?;
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                output.as_os_str().to_string_lossy().escape_debug()
+            )?;
+            Ok(())
+        }
         Command::Inspect { directory, json } => {
             let manifest = kernel::read_package_manifest(directory)?;
             let mut stdout = io::stdout().lock();

@@ -1,7 +1,7 @@
 //! Author-side API for plugins compiled independently from their host.
 //!
-//! Business contracts belong to shared Rust interface crates. `interface` generates
-//! clients; `plugin` generates dispatch, dependency injection and artifact metadata.
+//! Business contracts may be shared Rust interfaces or manifest-generated clients.
+//! `plugin` derives dispatch and metadata, and injects either kind of client.
 //! The fixed Component Model transport remains independent of business interfaces.
 
 #[doc(hidden)]

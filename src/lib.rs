@@ -10,6 +10,8 @@
 //! the fixed transport; the host does not decode unknown business payloads.
 
 mod assembly;
+#[cfg(feature = "client-generation")]
+mod client_generation;
 mod component;
 mod config;
 mod error;
@@ -25,6 +27,8 @@ pub use assembly::{
     AssemblyError, AssemblyPlan, AssemblyRequest, EnabledPlugins, InstanceStopResult,
     ProviderCandidate, StopReport,
 };
+#[cfg(feature = "client-generation")]
+pub use client_generation::{ClientGenerationError, generate_guest_client};
 pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
 pub use error::{Error, FaultKind, ManagementError, Result};
 pub use kernel::{

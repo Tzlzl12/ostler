@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, ColorChoice, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "kernel", version, about = "Package, inspect, and call kernel plugins", color = ColorChoice::Never)]
+#[command(name = "kernel", version, about = "Package plugins, generate clients, inspect declarations, and call instances", color = ColorChoice::Never)]
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -19,6 +19,17 @@ pub(crate) enum Command {
         /// Output directory; defaults to the current working directory.
         #[arg(long, default_value = ".", value_name = "directory")]
         out_dir: PathBuf,
+    },
+    /// Generate a named byte client from manifest declarations without running a guest.
+    GenerateClient {
+        #[arg(value_name = "package-directory")]
+        directory: PathBuf,
+        #[arg(long, value_name = "name")]
+        capability: String,
+        #[arg(long, value_name = "RustType")]
+        client_name: String,
+        #[arg(long, value_name = "path")]
+        output: PathBuf,
     },
     /// Inspect manifest declarations, not proof that the package can run.
     Inspect {

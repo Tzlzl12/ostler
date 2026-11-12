@@ -37,6 +37,7 @@ src/
   package.rs               目录包协议、限长读取及不可变描述
   package/registry.rs      目录授权、制品登记、包查询及批量加载回执
   package/build.rs         可选打包 API，不创建 Kernel 或执行插件
+  client_generation.rs     可选具名 guest 客户端生成，纯清单到源码转换
   manifest.rs              业务声明及精确契约
   manifest/artifact.rs     Wasm 产物中的声明元数据提取
   profiler.rs              可选生命周期记录、有界存储和宿主快照
@@ -403,7 +404,7 @@ scripts/cargo-safe build -p kernel-cli --locked
 target/debug/kernel --help
 ```
 
-以下 `kernel` 指该二进制，可使用绝对路径调用或自行加入 PATH。命令行使用 clap，首批只提供三个子命令：
+以下 `kernel` 指该二进制，可使用绝对路径调用或自行加入 PATH。命令行使用 clap，提供以下子命令：
 
 ```sh
 # 在插件工程根目录执行，直接生成 ./plugin.toml 和 ./plugin.wasm。
@@ -412,12 +413,17 @@ kernel package path/to/plugin.core.wasm
 # 只读取包清单；不编译或运行组件，不证明包可运行。
 kernel inspect . --json
 
+# 从已打包插件的清单生成消费端源码；输出父目录必须已存在。
+kernel generate-client ./counter-package --capability example:counter \
+  --client-name CounterClient --output ./consumer/src/counter_api.rs
+
 kernel call --config runtime.toml --instance welcome \
   --capability example:greeter --method greet --data Ada
 ```
 
 - `package` 默认输出当前工作目录，不追加 `dist/`、插件名或其他子目录。可选 `--out-dir <directory>` 显式覆盖；复用库的 `PluginPackager`，不调用 Cargo。覆盖和非原子写入边界与库 API 相同。
 - `inspect <package-directory>` 默认显示身份、能力、命令、依赖及命令授权；`--json` 输出 Manifest。它复用 `read_package_manifest` 的固定文件名、64 KiB 限长和普通文件检查，只读 `plugin.toml`，不读取或核对 `plugin.wasm`。
+- `generate-client <package-directory>` 同样只读取清单，必须显式指定 `--capability`、`--client-name` 和 `--output`。复用库生成器，不运行 Wasm 或 Cargo。完成校验和源码生成后才创建输出文件；不创建父目录、不覆盖已有文件，IO 写入失败可能留下新建的部分文件。成功时 stdout 输出文件路径。
 - `call` 读取运行配置并驱动启动、一次调用和本批显式停止。`--data`、`--input-file`、`--stdin` 互斥；全部省略时发送空字节，不隐式等待标准输入。按配置实际 `max_payload_bytes` 检查输入，文件和 stdin 有界读取；启动准备可同步读取和编译组件，但输入错误在 guest 执行前返回。
 - CLI 程序固定授予读取所选配置、加载显式包目录和补充依赖的行为；运行文档不能授予权限，不扫描、下载或热更新插件。实例仅在该进程内存在，无后台服务或独立 start/stop 命令。
 - 调用或本地准入失败仍尝试清理；清理失败不返回成功。清理成功后才将响应原始字节写到 stdout，不追加换行、不自动包 JSON。声明查询的文本／JSON 和打包产物目录同样写到 stdout，诊断仅写 stderr。
@@ -462,8 +468,41 @@ mod plugin {
 }
 ```
 
-宿主仍通过 `kernel.capability(instance_id, "example:counter")` 取得句柄，再提交 `add` 方法；普通 impl 与 trait impl 复用清单、依赖授权、调用队列和实例状态，不引入第二套 WIT 协议。跨 Wasm 边界仍调用代理，而非引用提供者结构体；普通 impl 不自动生成可供独立消费者使用的类型化客户端。
+宿主仍通过 `kernel.capability(instance_id, "example:counter")` 取得句柄，再提交 `add` 方法；普通 impl 与 trait impl 复用清单、依赖授权、调用队列和实例状态，不引入第二套 WIT 协议。跨 Wasm 边界仍调用代理，而非引用提供者结构体；消费端代理由显式客户端生成步骤交付。
 
+### 生成消费端客户端
+
+启用宿主库的 `client-generation` feature 可调用 `generate_guest_client(&manifest, capability, client_name)`，返回完整的 Rust 源码或 `ClientGenerationError`。该函数是纯转换，不读取目录、创建 Kernel 或写文件；CLI 负责 IO。生成器复用已有的 quote/syn 语法能力，依赖仅在启用该 feature 时加入，不另写 Rust 标识符解析器。
+
+生成源依据所选 capability 的身份、版本和按名称排序的方法，不取包版本代替接口版本。它定义一个包装 `kernel_sdk::Client` 的具名结构体、具名的字节方法及 SDK 元数据/注入实现，不生成业务 trait。关键字方法自动使用 raw identifier；非法名称、不能转义的保留字、预加 `r#` 的名称和无效清单均被拒绝，不静默改名或默认选取接口。
+
+以上命令生成 `counter_api.rs` 后，消费端只需依赖 `kernel-sdk` 并将该文件作为普通模块编译：
+
+```rust
+mod counter_api;
+
+#[kernel_sdk::plugin(id = "example:report", version = "1.0.0")]
+mod plugin {
+    #[provider]
+    struct Report {
+        #[require]
+        counter: crate::counter_api::CounterClient,
+    }
+
+    #[export]
+    impl Report {
+        pub fn run(&self, payload: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+            self.counter.add(payload)
+        }
+    }
+}
+```
+
+`counter` 是宿主装配使用的依赖别名；身份与版本由生成客户端携带，无需重复声明或手写方法字符串。宿主仍须将其绑定到允许的具体实例，不自动查找、下载或启动包。客户端持有到实例停止，缓存调用仍逐次经过当前方法授权检查。
+
+插件发布时可同时交付对应客户端源码，也可由消费者从指定包生成；不要求独立 API crate，也不在过程宏中隐式读盘或运行构建。更新时生成到新路径并审阅替换已有模块。清单声明不证明组件实际实现了全部方法，调用仍受运行时检查；生成客户端仅面向 guest，不是宿主 Kernel 句柄的替代品。
+
+本版仍是字节协议：方法名可在消费者编译期检查，具体载荷结构与语义不因此得到校验。版本精确匹配；提供方不升级版本而改变协议的情况，不能靠生成器自动识别。
 
 本 profile 的 guest 编译目标是 `wasm32-unknown-unknown`。wit-bindgen 将组件元数据嵌入 core module，随后由 `wit-component::ComponentEncoder` 包装成 Component。不能直接把未包装的 core module 当作 component 安装。
 
