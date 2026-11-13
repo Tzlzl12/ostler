@@ -1,28 +1,25 @@
 # 开始
 
-- [外聘师傅，厨房不改建](intro.md)
+- [这个库解决什么问题](intro.md)
 
-# 为什么这样切
+# 设计
 
-- [不能把人写进店里](design/problem.md)
-- [传菜口不尝菜](design/boundary.md)
-- [班表只准有一份](design/kernel.md)
-- [进库、排班、上灶分开](design/three-steps.md)
+- [为什么不能直接调用插件里的函数](design/problem.md)
+- [宿主和插件之间传什么](design/boundary.md)
+- [为什么状态只放在 Kernel 里](design/kernel.md)
+- [为什么安装、允许、启动要分开](design/three-steps.md)
 
-# 认这些东西
+# 类型和流程
 
-- [几张名片不是同一个人](names.md)
-- [每个名字是生活里的什么](types.md)
+- [这些名字为什么不能混](names.md)
+- [这些类型分别是什么](types.md)
+- [插件是怎么启动的](startup.md)
+- [一次调用中间发生了什么](calls.md)
+- [停止的时候会怎样](lifecycle.md)
 
-# 一场怎么走
+# 使用
 
-- [从进店到第一道菜](startup.md)
-- [传菜单不是进厨房](calls.md)
-- [一个人下班，别人还在](lifecycle.md)
-
-# 谁说了算
-
-- [三张纸管三件事](config.md)
-- [师傅交的是手艺说明](authoring.md)
-- [前台窗口不是后厨](cli.md)
-- [这家店现在不做什么](not-this.md)
+- [授权、配置、限额各管什么](config.md)
+- [写插件的人要准备什么](authoring.md)
+- [命令行工具管什么](cli.md)
+- [现在不做什么](not-this.md)

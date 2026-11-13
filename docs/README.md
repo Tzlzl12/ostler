@@ -11,4 +11,4 @@ mdbook build docs
 
 `serve` 会在本地打开可浏览的书。`build` 把 HTML 生成到 `docs/book/`，这个目录不提交。
 
-这本书用一家店讲设计，不讲代码，也不代替 `cargo doc`。
+这里讲设计和类型，不代替 `cargo doc`。
