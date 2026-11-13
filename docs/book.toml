@@ -1,6 +1,6 @@
 [book]
 title = "kernel 设计说明"
-description = "这个库为什么这样设计，类型各自代表什么，一次启动怎么走完。"
+description = "用一家店讲清：为什么这样分，那些名字在生活里是什么，一场怎么从进店走到第一道菜。"
 language = "zh"
 src = "src"
 
