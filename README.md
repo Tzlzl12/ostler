@@ -4,6 +4,8 @@
 
 作者接口是 Rust trait；动态边界是 WIT / Component Model，不传 Rust vtable，也不使用跨制品 `TypeId`。业务能力名、精确版本和字节协议由插件双方约定，宿主不包含 echo、搜索、UI 等业务分支。
 
+设计说明在 [`docs/`](docs/src/SUMMARY.md)。用 mdbook 打开：`mdbook serve docs`。那本书讲为什么这样设计、类型各自代表什么、一次启动怎么走；API 细节仍以源码和 `cargo doc` 为准。
+
 ## 第一版范围
 
 已实现的代码路径包括目录插件包登记、运行时配置驱动管理、声明驱动装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果见 `records/pi/reports/` 与 `records/omp/reports/` 中对应报告。

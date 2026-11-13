@@ -1,0 +1,14 @@
+[book]
+title = "kernel 设计说明"
+description = "这个库为什么这样设计，类型各自代表什么，一次启动怎么走完。"
+language = "zh"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+no-section-label = true
