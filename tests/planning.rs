@@ -1,6 +1,6 @@
 mod support;
 
-use kernel::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest};
+use ostler::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest};
 use support::*;
 
 #[test]

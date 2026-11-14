@@ -3,7 +3,7 @@ mod support;
 use std::{fs, path::Path, process::Output};
 
 use futures::executor::block_on;
-use kernel::{BindingTarget, InstanceSpec, Kernel, Limits, Manifest};
+use ostler::{BindingTarget, InstanceSpec, Kernel, Limits, Manifest};
 
 // Trait and inherent exports share one real state. Contract identity follows
 // Rust's trait resolution, including imports renamed by `use`.
@@ -294,7 +294,7 @@ lto = "fat"
     for hidden in ["helper", "local", "hidden", "unexported", "absent"] {
         assert!(matches!(
             kernel.submit(&direct, hidden, Vec::new()),
-            Err(kernel::Error::UnknownCommand { .. })
+            Err(ostler::Error::UnknownCommand { .. })
         ));
     }
     for id in ids {

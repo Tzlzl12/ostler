@@ -1,5 +1,5 @@
 [book]
-title = "kernel 设计说明"
+title = "ostler 设计说明"
 description = "这个库为什么这样分，类型各自是什么，一次启动怎么走完。"
 language = "zh"
 src = "src"

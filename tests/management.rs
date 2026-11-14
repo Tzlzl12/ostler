@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::{
+use ostler::{
     AssemblyError, AssemblyPlan, AssemblyRequest, BindingTarget, CancelResult, EnabledPlugins,
     Error, FaultKind, InstanceId, InstanceSpec, Kernel, Limits, ManagementError, PackageId, Phase,
     RuntimeConfig, RuntimeInstance, StopReport, Termination,

@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::{
+use ostler::{
     AssemblyError, AssemblyRequest, BehaviorPolicy, BindingTarget, EnabledPlugins, Error,
     InstanceId, Kernel, LimitAllowance, Limits, ManagementError, PackageId, Phase, RuntimeConfig,
     RuntimeInstance,
@@ -1088,7 +1088,7 @@ fn configuration_operation_outlives_the_observer_and_cancel_keeps_the_package() 
         .unwrap();
     assert!(cancelled.instances().is_empty());
     assert_eq!(cancelled.packages().len(), 1);
-    assert_eq!(operation.cancel(), kernel::CancelResult::QueuedCancelled);
+    assert_eq!(operation.cancel(), ostler::CancelResult::QueuedCancelled);
     block_on(cancelled.drive());
     match block_on(operation.wait()) {
         Err(Error::Cancelled) => {}

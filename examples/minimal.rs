@@ -3,7 +3,7 @@
 use std::{fs, path::PathBuf};
 
 use futures::executor::block_on;
-use kernel::{InstanceSpec, Kernel, Limits, Manifest};
+use ostler::{InstanceSpec, Kernel, Limits, Manifest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = block_on(activation.wait())?[0];
 
     // Keep the call result until cleanup, including local admission failures.
-    let response = (|| -> kernel::Result<Vec<u8>> {
+    let response = (|| -> ostler::Result<Vec<u8>> {
         let capability = kernel.capability(id, "example:uppercase")?;
         let call = kernel.submit(&capability, "convert", b"hello".to_vec())?;
         block_on(kernel.drive());

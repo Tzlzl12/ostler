@@ -1,6 +1,6 @@
 //! A host-owned CLI adapter for the library's directory-package build API.
 
-use kernel::PluginPackager;
+use ostler::PluginPackager;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);

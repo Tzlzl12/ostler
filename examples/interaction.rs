@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::Kernel;
+use ostler::Kernel;
 
 const USAGE: &str =
     "usage: interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]";
@@ -41,7 +41,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Parsed during compilation; this file is not read when the host runs.
-    let policy = kernel::behavior_policy!("examples/host-policy.toml");
+    let policy = ostler::behavior_policy!("examples/host-policy.toml");
     let (mut kernel, startup) = Kernel::builder()
         .policy(policy)
         .config_file(config_path)

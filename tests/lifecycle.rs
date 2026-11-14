@@ -1,6 +1,6 @@
 mod support;
 
-use kernel::{BindingTarget, Error, FaultKind, InstanceSpec, Kernel, Limits, Phase, Termination};
+use ostler::{BindingTarget, Error, FaultKind, InstanceSpec, Kernel, Limits, Phase, Termination};
 use support::*;
 
 fn slow() -> Limits {
@@ -364,6 +364,6 @@ fn instance_limit_and_invalid_limits_are_distinct() {
     );
 }
 
-fn block_on_wait<T>(k: &mut Kernel, op: kernel::Operation<T>) -> kernel::Result<T> {
+fn block_on_wait<T>(k: &mut Kernel, op: ostler::Operation<T>) -> ostler::Result<T> {
     futures::executor::block_on(wait(k, op))
 }

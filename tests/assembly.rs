@@ -1,6 +1,6 @@
 mod support;
 
-use kernel::{
+use ostler::{
     AssemblyError, AssemblyPlan, AssemblyRequest, BindingTarget, Dependency, Error, InstanceSpec,
     Kernel, Limits, Manifest, Phase, ProviderCandidate,
 };

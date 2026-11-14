@@ -3,7 +3,7 @@ mod support;
 use std::{task::Context, time::Duration};
 
 use futures::{executor::block_on, task::noop_waker};
-use kernel::{
+use ostler::{
     BindingTarget, CancelResult, Error, FaultKind, InstanceId, InstanceSpec, Kernel, Limits, Phase,
     Termination,
 };

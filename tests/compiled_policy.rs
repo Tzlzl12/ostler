@@ -7,7 +7,7 @@ use std::{
     time::SystemTime,
 };
 
-use kernel::{
+use ostler::{
     AssemblyError, BehaviorPolicy, BindingTarget, Error, Kernel, Limits, ManagementError,
     RuntimeConfig, RuntimeInstance,
 };
@@ -65,7 +65,7 @@ fn write_package(dir: &Path, manifest: &str, wasm: &[u8]) {
 fn candidate(name: &str, id: &str, bindings: &[(&str, &str)]) -> RuntimeInstance {
     RuntimeInstance {
         name: name.into(),
-        package: kernel::PackageId {
+        package: ostler::PackageId {
             id: id.into(),
             version: Version::new(1, 0, 0),
         },
@@ -125,10 +125,10 @@ fn assert_no_build_script(dir: &Path) {
 
 #[test]
 fn default_false_and_empty_grants_match_and_deny_before_io() {
-    let closed = kernel::behavior_policy!("tests/policy-fixtures/policies/closed.toml");
-    let falses = kernel::behavior_policy!("tests/policy-fixtures/policies/false.toml");
-    let empty = kernel::behavior_policy!("tests/policy-fixtures/policies/empty-list.toml",);
-    let open = kernel::behavior_policy!("tests/policy-fixtures/policies/open.toml");
+    let closed = ostler::behavior_policy!("tests/policy-fixtures/policies/closed.toml");
+    let falses = ostler::behavior_policy!("tests/policy-fixtures/policies/false.toml");
+    let empty = ostler::behavior_policy!("tests/policy-fixtures/policies/empty-list.toml",);
+    let open = ostler::behavior_policy!("tests/policy-fixtures/policies/open.toml");
     same_policy(&closed, BehaviorPolicy::default());
     same_policy(&falses, BehaviorPolicy::default());
     same_policy(&empty, BehaviorPolicy::default());
@@ -155,7 +155,7 @@ fn default_false_and_empty_grants_match_and_deny_before_io() {
         other => panic!("default macro policy must deny before Io: {other:?}"),
     }
     match Kernel::builder()
-        .policy(kernel::behavior_policy!(
+        .policy(ostler::behavior_policy!(
             "tests/policy-fixtures/policies/open.toml"
         ))
         .config_file(&missing_config)
@@ -196,7 +196,7 @@ fn default_false_and_empty_grants_match_and_deny_before_io() {
     }
     let mut opened = Kernel::with_policy(
         Limits::default(),
-        kernel::behavior_policy!("tests/policy-fixtures/policies/open.toml"),
+        ostler::behavior_policy!("tests/policy-fixtures/policies/open.toml"),
     )
     .unwrap();
     match opened.register(&absent) {
@@ -225,7 +225,7 @@ fn exact_appended_and_open_grants_match_and_run_record_count() {
     write_package(&extra, &provider_toml("pkg.extra"), &wasm);
     write_package(&fourth, &provider_toml("pkg.fourth"), &wasm);
 
-    let dirs = kernel::behavior_policy!("tests/policy-fixtures/policies/dirs.toml");
+    let dirs = ostler::behavior_policy!("tests/policy-fixtures/policies/dirs.toml");
     same_policy(
         &dirs,
         BehaviorPolicy::default()
@@ -233,7 +233,7 @@ fn exact_appended_and_open_grants_match_and_run_record_count() {
             .allow_package_directory(CALLER)
             .allow_dependency_start(),
     );
-    let appended = kernel::behavior_policy!("tests/policy-fixtures/policies/dirs.toml")
+    let appended = ostler::behavior_policy!("tests/policy-fixtures/policies/dirs.toml")
         .allow_package_directory(EXTRA);
     same_policy(
         &appended,
@@ -243,7 +243,7 @@ fn exact_appended_and_open_grants_match_and_run_record_count() {
             .allow_package_directory(EXTRA)
             .allow_dependency_start(),
     );
-    let not_narrowed = kernel::behavior_policy!("tests/policy-fixtures/policies/open.toml")
+    let not_narrowed = ostler::behavior_policy!("tests/policy-fixtures/policies/open.toml")
         .allow_package_directory(COUNTER);
     same_policy(
         &not_narrowed,
@@ -296,11 +296,11 @@ fn exact_appended_and_open_grants_match_and_run_record_count() {
     };
     let mut loading = Kernel::with_policy(
         Limits::default(),
-        kernel::behavior_policy!("tests/policy-fixtures/policies/loading.toml"),
+        ostler::behavior_policy!("tests/policy-fixtures/policies/loading.toml"),
     )
     .unwrap();
     same_policy(
-        &kernel::behavior_policy!("tests/policy-fixtures/policies/loading.toml"),
+        &ostler::behavior_policy!("tests/policy-fixtures/policies/loading.toml"),
         BehaviorPolicy::default().allow_package_loading(),
     );
     match loading.configure(requested.clone()) {
@@ -313,7 +313,7 @@ fn exact_appended_and_open_grants_match_and_run_record_count() {
 
     let mut started = Kernel::with_policy(
         Limits::default(),
-        kernel::behavior_policy!("tests/policy-fixtures/policies/dirs.toml"),
+        ostler::behavior_policy!("tests/policy-fixtures/policies/dirs.toml"),
     )
     .unwrap();
     let operation = started.configure(requested).expect("dependency grant");
@@ -342,7 +342,7 @@ fn runtime_config_cannot_self_authorize_existing_ids() {
 
     let mut kernel = Kernel::with_policy(
         Limits::default(),
-        kernel::behavior_policy!("tests/policy-fixtures/policies/closed.toml"),
+        ostler::behavior_policy!("tests/policy-fixtures/policies/closed.toml"),
     )
     .unwrap();
     let provider = kernel
@@ -404,7 +404,7 @@ fn directory_escapes_match_independent_rust_strings() {
     assert!(raw.contains('Δ') && raw.contains('你'));
     let expected_dirs = ["say \"hi\"", "a\\b", "line\nbreak", "Δ你"];
     assert_ne!(raw, expected_dirs.join("\n"));
-    let compiled = kernel::behavior_policy!("tests/policy-fixtures/policies/escapes.toml");
+    let compiled = ostler::behavior_policy!("tests/policy-fixtures/policies/escapes.toml");
     let mut built = BehaviorPolicy::default();
     for directory in expected_dirs {
         built = built.allow_package_directory(directory);
@@ -417,11 +417,11 @@ fn renamed_dependency_runs_the_compiled_policy() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/policy-fixtures/renamed");
     assert_no_build_script(&fixture);
     let manifest_text = fs::read_to_string(fixture.join("Cargo.toml")).unwrap();
-    assert!(manifest_text.contains("package = \"kernel\""));
+    assert!(manifest_text.contains("package = \"ostler\""));
     assert!(manifest_text.contains("host ="));
     let source = fs::read_to_string(fixture.join("src/main.rs")).unwrap();
     assert!(source.contains("host::behavior_policy!"));
-    assert!(!source.contains("kernel::behavior_policy!"));
+    assert!(!source.contains("ostler::behavior_policy!"));
     let (_lock, target) = lock_cargo();
     let manifest = fixture.join("Cargo.toml");
     let built = cargo(&manifest, &target, "build", &["--locked"]);
@@ -456,7 +456,7 @@ fn reexported_macro_runs_without_a_direct_kernel_dependency() {
     assert_no_build_script(&consumer);
     assert!(!library.join("policy.toml").exists());
     let manifest_text = fs::read_to_string(consumer.join("Cargo.toml")).unwrap();
-    assert!(!manifest_text.contains("kernel"), "{manifest_text}");
+    assert!(!manifest_text.contains("ostler"), "{manifest_text}");
     let source = fs::read_to_string(consumer.join("src/main.rs")).unwrap();
     assert!(source.contains("policy_reexport::behavior_policy!"));
     let (_lock, target) = lock_cargo();
@@ -497,7 +497,7 @@ fn policy_file_edits_rebuild_without_rewriting_a_finished_binary() {
     fs::write(
         scratch.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"policy-rebuild-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\nkernel = {{ path = {} }}\n\n[profile.dev]\ndebug = 1\n",
+            "[package]\nname = \"policy-rebuild-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\nostler = {{ path = {} }}\n\n[profile.dev]\ndebug = 1\n",
             kernel_path_toml()
         ),
     )
@@ -505,7 +505,7 @@ fn policy_file_edits_rebuild_without_rewriting_a_finished_binary() {
     assert_no_build_script(&scratch);
     let policy = scratch.join("policy.toml");
     let source = format!(
-        "fn main() {{\n    let policy = kernel::behavior_policy!({:?});\n    let missing = std::path::Path::new(\"rebuild-missing-runtime.toml\");\n    match kernel::Kernel::builder().policy(policy).config_file(missing).prepare() {{\n        Err(kernel::ManagementError::Kernel(kernel::Error::BehaviorDenied {{ behavior, .. }})) => {{\n            assert_eq!(behavior, \"configuration file reading\");\n            assert!(!missing.exists());\n            println!(\"config-denied\");\n        }}\n        Err(kernel::ManagementError::Io {{ source, .. }}) => {{\n            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);\n            assert!(!missing.exists());\n            println!(\"config-io\");\n        }}\n        other => panic!(\"{{other:?}}\"),\n    }}\n}}\n",
+        "fn main() {{\n    let policy = ostler::behavior_policy!({:?});\n    let missing = std::path::Path::new(\"rebuild-missing-runtime.toml\");\n    match ostler::Kernel::builder().policy(policy).config_file(missing).prepare() {{\n        Err(ostler::ManagementError::Kernel(ostler::Error::BehaviorDenied {{ behavior, .. }})) => {{\n            assert_eq!(behavior, \"configuration file reading\");\n            assert!(!missing.exists());\n            println!(\"config-denied\");\n        }}\n        Err(ostler::ManagementError::Io {{ source, .. }}) => {{\n            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);\n            assert!(!missing.exists());\n            println!(\"config-io\");\n        }}\n        other => panic!(\"{{other:?}}\"),\n    }}\n}}\n",
         policy,
     );
     fs::write(scratch.join("src/main.rs"), source).unwrap();
@@ -600,7 +600,7 @@ fn rejected_policy_sources_fail_with_stable_diagnostics() {
     fs::write(
         scratch.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"policy-reject-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\nkernel = {{ path = {} }}\n\n[profile.dev]\ndebug = 1\n",
+            "[package]\nname = \"policy-reject-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\nostler = {{ path = {} }}\n\n[profile.dev]\ndebug = 1\n",
             kernel_path_toml()
         ),
     )
@@ -609,8 +609,8 @@ fn rejected_policy_sources_fail_with_stable_diagnostics() {
     let manifest = scratch.join("Cargo.toml");
     let policy = scratch.join("policy.toml");
     let literal_main =
-        "fn main() {\n    let _policy = kernel::behavior_policy!(\"policy.toml\");\n}\n";
-    let non_literal = "fn main() {\n    let path = \"policy.toml\";\n    let _policy = kernel::behavior_policy!(path);\n}\n";
+        "fn main() {\n    let _policy = ostler::behavior_policy!(\"policy.toml\");\n}\n";
+    let non_literal = "fn main() {\n    let path = \"policy.toml\";\n    let _policy = ostler::behavior_policy!(path);\n}\n";
     fs::write(scratch.join("src/main.rs"), literal_main).unwrap();
     fs::write(&policy, "config_read = false\n").unwrap();
     let locked = cargo(&manifest, &target, "generate-lockfile", &[]);
@@ -697,7 +697,7 @@ fn rejected_policy_sources_fail_with_stable_diagnostics() {
 fn compiled_open_policy_reuses_existing_without_grant_existing() {
     let mut kernel = Kernel::with_policy(
         Limits::default(),
-        kernel::behavior_policy!("tests/policy-fixtures/policies/open.toml"),
+        ostler::behavior_policy!("tests/policy-fixtures/policies/open.toml"),
     )
     .unwrap();
     let provider = kernel

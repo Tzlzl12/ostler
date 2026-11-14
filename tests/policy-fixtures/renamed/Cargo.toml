@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-host = { package = "kernel", path = "../../.." }
+host = { package = "ostler", path = "../../.." }
 
 [profile.dev]
 debug = 1

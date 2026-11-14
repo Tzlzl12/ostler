@@ -116,7 +116,7 @@ kernel-sdk = {{ path = {:?} }}
     );
     let core = fs::read(target.join("wasm32-unknown-unknown/release/cli_generated_consumer.wasm"))
         .unwrap();
-    let consumer = kernel::Manifest::from_wasm(&core).unwrap();
+    let consumer = ostler::Manifest::from_wasm(&core).unwrap();
     assert_eq!(consumer.dependencies["counter"].id, "example:counter");
     assert_eq!(
         consumer.dependencies["counter"].version.to_string(),
@@ -407,7 +407,7 @@ fn input_sources_are_pairwise_exclusive_argument_errors() {
 #[test]
 fn inspect_only_validates_declarations_and_keeps_bad_manifest_diagnostics_off_stdout() {
     let directory = TempDir::new("declaration-only");
-    let manifest: kernel::Manifest = serde_json::from_value(uppercase_manifest()).unwrap();
+    let manifest: ostler::Manifest = serde_json::from_value(uppercase_manifest()).unwrap();
     fs::write(
         directory.path().join("plugin.toml"),
         toml::to_string(&manifest).unwrap(),
@@ -492,7 +492,7 @@ fn every_input_source_obeys_the_configured_payload_limit() {
 #[test]
 fn a_configured_limit_above_the_library_default_is_not_replaced_by_a_cli_default() {
     let directory = TempDir::new("large-payload-limit");
-    let size = kernel::Limits::default().max_payload_bytes + 1;
+    let size = ostler::Limits::default().max_payload_bytes + 1;
     // Echo isolates payload admission from the uppercase guest's computation budget.
     let config = cleanup_runtime(directory.path(), false);
     let mut document: Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();

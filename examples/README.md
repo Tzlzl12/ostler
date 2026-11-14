@@ -1,6 +1,6 @@
 # 库使用示例
 
-这里的宿主是库的消费者，不接管你的应用主循环。两个插件分别编译为独立 Wasm 组件，宿主只用 `kernel` 公共 API，插件只用 `kernel-sdk`。
+这里的宿主是库的消费者，不接管你的应用主循环。两个插件分别编译为独立 Wasm 组件，宿主只用 `ostler` 公共 API，插件只用 `kernel-sdk`。
 
 - `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
 - `interaction`：用编译期宿主策略授权行为，再读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
@@ -116,7 +116,7 @@ interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]
 `interaction.rs` 通过 [`host-policy.toml`](host-policy.toml) 在编译期授予配置文件读取、显式包目录加载和额外依赖启动，不授予 Existing 复用。运行参数仍来自另一个文件 `runtime.toml`，省略使用库默认；不需要第二张同名参数许可表。
 
 ```rust
-let policy = kernel::behavior_policy!("examples/host-policy.toml");
+let policy = ostler::behavior_policy!("examples/host-policy.toml");
 ```
 
 这个源路径相对调用包的 Cargo.toml，不相对 `interaction.rs` 或运行期 cwd。无需宿主 `build.rs`；坏策略直接导致编译失败，修改后须重编译。已构建二进制运行时不读取策略源，但 `cargo run` 会先进行构建检查。
@@ -154,7 +154,7 @@ let policy = kernel::behavior_policy!("examples/host-policy.toml");
 只有一个运行对象，不需要先建 Kernel 再套管理器。下面是单包调用片段，`package_path` 和 `instance_name` 由应用提供：
 
 ```rust
-use kernel::{AssemblyRequest, InstanceSpec, Kernel, Limits};
+use ostler::{AssemblyRequest, InstanceSpec, Kernel, Limits};
 
 let mut kernel = Kernel::new(Limits::default())?;
 let registered = kernel.register(package_path)?; // 只登记时到这里即可

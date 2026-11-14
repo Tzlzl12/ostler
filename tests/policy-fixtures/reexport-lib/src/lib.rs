@@ -1,13 +1,13 @@
-pub use kernel::behavior_policy;
+pub use ostler::behavior_policy;
 
-pub fn config_probe(policy: kernel::BehaviorPolicy) -> &'static str {
+pub fn config_probe(policy: ostler::BehaviorPolicy) -> &'static str {
     let missing = std::path::PathBuf::from("reexport-missing-runtime.toml");
-    match kernel::Kernel::builder()
+    match ostler::Kernel::builder()
         .policy(policy)
         .config_file(&missing)
         .prepare()
     {
-        Err(kernel::ManagementError::Io { path, source }) => {
+        Err(ostler::ManagementError::Io { path, source }) => {
             assert_eq!(path, std::path::absolute(&missing).expect("absolute"));
             assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
             assert!(!missing.exists());

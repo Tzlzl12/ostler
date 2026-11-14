@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kernel::{
+use ostler::{
     AssemblyError, Error, FaultKind, InstanceId, Kernel, LimitAllowance, LimitOverrides, Limits,
     ManagementError, Phase, RuntimeConfig, Termination,
 };

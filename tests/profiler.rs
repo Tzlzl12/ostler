@@ -3,7 +3,7 @@ mod support;
 use std::{collections::BTreeSet, fs, hint::black_box, path::PathBuf, time::Instant};
 
 use futures::executor::block_on;
-use kernel::{
+use ostler::{
     AssemblyRequest, BehaviorPolicy, CancelResult, Error, Kernel, Limits, ProfileOptions,
     ProfileOutcome as Outcome, ProfilePhase as Stage, ProfileProvider, ProfileRecord, Profiler,
     RuntimeConfig,
@@ -505,7 +505,7 @@ fn graph_errors_and_execution_revalidation_do_not_create_startup_records() {
         .install(consumer_manifest("p", false), &component(""))
         .unwrap();
     let request = AssemblyRequest::new(["self"]).allow_start(
-        spec("self", artifact).bind("dep", kernel::BindingTarget::Batch("self".into())),
+        spec("self", artifact).bind("dep", ostler::BindingTarget::Batch("self".into())),
     );
     assert!(k.assemble(request).is_err());
     assert_eq!(

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use futures::executor::block_on;
-use kernel::{Kernel, Profiler};
+use ostler::{Kernel, Profiler};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run(config: PathBuf, profiler: Profiler) -> Result<(), Box<dyn std::error::Error>> {
     let (mut kernel, startup) = Kernel::builder()
         .profiler(profiler)
-        .policy(kernel::behavior_policy!("examples/host-policy.toml"))
+        .policy(ostler::behavior_policy!("examples/host-policy.toml"))
         .config_file(config)
         .prepare()?;
     block_on(async {

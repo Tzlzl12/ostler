@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::{BehaviorPolicy, Kernel, Manifest, PluginPackager};
+use ostler::{BehaviorPolicy, Kernel, Manifest, PluginPackager};
 
 use crate::args::{CallArgs, Command};
 
@@ -33,8 +33,8 @@ pub(crate) fn run(command: Command) -> CommandResult<()> {
             client_name,
             output,
         } => {
-            let manifest = kernel::read_package_manifest(directory)?;
-            let source = kernel::generate_guest_client(&manifest, &capability, &client_name)?;
+            let manifest = ostler::read_package_manifest(directory)?;
+            let source = ostler::generate_guest_client(&manifest, &capability, &client_name)?;
             let mut file = File::options().write(true).create_new(true).open(&output)?;
             file.write_all(source.as_bytes())?;
             writeln!(
@@ -45,7 +45,7 @@ pub(crate) fn run(command: Command) -> CommandResult<()> {
             Ok(())
         }
         Command::Inspect { directory, json } => {
-            let manifest = kernel::read_package_manifest(directory)?;
+            let manifest = ostler::read_package_manifest(directory)?;
             let mut stdout = io::stdout().lock();
             if json {
                 serde_json::to_writer_pretty(&mut stdout, &manifest)?;

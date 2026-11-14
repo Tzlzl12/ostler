@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use kernel::{
+use ostler::{
     CapabilityDecl, CommandDecl, Dependency, InstanceId, InstanceSpec, Kernel, Manifest,
     ProvidedCapability,
 };
@@ -167,27 +167,27 @@ pub fn consumer_manifest(name: &str, optional: bool) -> Manifest {
     }
 }
 
-pub fn spec(name: &str, artifact: kernel::ArtifactId) -> InstanceSpec {
+pub fn spec(name: &str, artifact: ostler::ArtifactId) -> InstanceSpec {
     InstanceSpec::new(name, artifact)
 }
 
-pub async fn wait<T>(kernel: &mut Kernel, op: kernel::Operation<T>) -> kernel::Result<T> {
+pub async fn wait<T>(kernel: &mut Kernel, op: ostler::Operation<T>) -> ostler::Result<T> {
     futures::join!(kernel.drive(), op.wait()).1
 }
 
-pub fn activate(k: &mut Kernel, specs: Vec<InstanceSpec>) -> kernel::Result<Vec<InstanceId>> {
+pub fn activate(k: &mut Kernel, specs: Vec<InstanceSpec>) -> ostler::Result<Vec<InstanceId>> {
     let op = k.activate(specs)?;
     futures::executor::block_on(wait(k, op))
 }
 
-pub fn stop(k: &mut Kernel, id: InstanceId) -> kernel::Result<()> {
+pub fn stop(k: &mut Kernel, id: InstanceId) -> ostler::Result<()> {
     let op = k.stop(id)?;
     futures::executor::block_on(wait(k, op))
 }
 
 pub fn call(
     k: &mut Kernel, id: InstanceId, method: &str, payload: &[u8],
-) -> kernel::Result<Vec<u8>> {
+) -> ostler::Result<Vec<u8>> {
     let handle = k.capability(id, "echo")?;
     let op = k.submit(&handle, method, payload.to_vec())?;
     futures::executor::block_on(wait(k, op))

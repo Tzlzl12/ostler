@@ -1,5 +1,5 @@
 # Trusted host build input, NOT the runtime user's parameter document.
-# Parsed and checked by kernel::behavior_policy! during compilation.
+# Parsed and checked by ostler::behavior_policy! during compilation.
 # All omitted grants default to false. This matches the former function chain.
 config_read = true
 package_loading = true

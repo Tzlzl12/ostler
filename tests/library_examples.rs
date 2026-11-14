@@ -8,7 +8,7 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kernel::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest, Phase, Termination};
+use ostler::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest, Phase, Termination};
 
 struct ExampleArtifacts {
     components: PathBuf,
@@ -139,7 +139,7 @@ fn run<const N: usize>(program: &Path, args: [&Path; N]) {
     );
 }
 
-fn wait<T>(kernel: &mut Kernel, operation: kernel::Operation<T>) -> kernel::Result<T> {
+fn wait<T>(kernel: &mut Kernel, operation: ostler::Operation<T>) -> ostler::Result<T> {
     block_on(async { futures::join!(kernel.drive(), operation.wait()).1 })
 }
 
@@ -147,15 +147,15 @@ fn component(path: &Path) -> Vec<u8> {
     fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
-fn install_uppercase(kernel: &mut Kernel) -> kernel::ArtifactId {
+fn install_uppercase(kernel: &mut Kernel) -> ostler::ArtifactId {
     install_example(kernel, "uppercase")
 }
 
-fn install_greeter(kernel: &mut Kernel) -> kernel::ArtifactId {
+fn install_greeter(kernel: &mut Kernel) -> ostler::ArtifactId {
     install_example(kernel, "greeter")
 }
 
-fn install_example(kernel: &mut Kernel, name: &str) -> kernel::ArtifactId {
+fn install_example(kernel: &mut Kernel, name: &str) -> ostler::ArtifactId {
     let component = component(&artifacts().components.join(name).join("plugin.wasm"));
     let manifest = Manifest::from_wasm(&component).unwrap();
     kernel.install(manifest, &component).unwrap()
@@ -163,12 +163,12 @@ fn install_example(kernel: &mut Kernel, name: &str) -> kernel::ArtifactId {
 
 fn activate(
     kernel: &mut Kernel, specs: Vec<InstanceSpec>,
-) -> kernel::Result<Vec<kernel::InstanceId>> {
+) -> ostler::Result<Vec<ostler::InstanceId>> {
     let operation = kernel.activate(specs)?;
     wait(kernel, operation)
 }
 
-fn stop(kernel: &mut Kernel, id: kernel::InstanceId) -> kernel::Result<()> {
+fn stop(kernel: &mut Kernel, id: ostler::InstanceId) -> ostler::Result<()> {
     let operation = kernel.stop(id)?;
     wait(kernel, operation)
 }
@@ -589,12 +589,12 @@ fn component_size_rejection_preserves_an_existing_package() {
     let original_manifest = b"previous manifest";
     fs::write(output.join("plugin.wasm"), original_component).unwrap();
     fs::write(output.join("plugin.toml"), original_manifest).unwrap();
-    let packager = kernel::PluginPackager {
+    let packager = ostler::PluginPackager {
         max_component_bytes: 1,
     };
     assert!(matches!(
         packager.package(&built.uppercase_core, &output),
-        Err(kernel::PackagingError::ComponentTooLarge { limit: 1, actual }) if actual > 1
+        Err(ostler::PackagingError::ComponentTooLarge { limit: 1, actual }) if actual > 1
     ));
     assert_eq!(
         fs::read(output.join("plugin.wasm")).unwrap(),

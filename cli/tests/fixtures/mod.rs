@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use kernel::{CommandDecl, Manifest, ProvidedCapability};
+use ostler::{CommandDecl, Manifest, ProvidedCapability};
 use serde_json::json;
 
 pub struct TempDir(PathBuf);

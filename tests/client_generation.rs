@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kernel::{
+use ostler::{
     BindingTarget, Error, InstanceSpec, Kernel, Limits, PluginPackager,
     generate_guest_client, read_package_manifest,
 };
@@ -180,8 +180,8 @@ impl Drop for Project {
 }
 
 fn invoke(
-    kernel: &mut Kernel, id: kernel::InstanceId, capability: &str, method: &str, payload: &[u8],
-) -> kernel::Result<Vec<u8>> {
+    kernel: &mut Kernel, id: ostler::InstanceId, capability: &str, method: &str, payload: &[u8],
+) -> ostler::Result<Vec<u8>> {
     let handle = kernel.capability(id, capability)?;
     let operation = kernel.submit(&handle, method, payload.to_vec())?;
     futures::executor::block_on(support::wait(kernel, operation))

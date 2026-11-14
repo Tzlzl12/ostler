@@ -3,7 +3,7 @@ name = "kernel-cli"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-description = "Host-owned command-line tooling for kernel plugin packages"
+description = "Host-owned command-line tooling for ostler plugin packages"
 
 [[bin]]
 name = "kernel"
@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 futures = "0.3"
-kernel = { path = "..", features = ["packaging", "client-generation"] }
+ostler = { path = "..", features = ["packaging", "client-generation"] }
 serde_json = "1"
 
 [dev-dependencies]

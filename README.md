@@ -1,4 +1,4 @@
-# kernel
+# ostler
 
 一个可嵌入应用的 Rust / WebAssembly 插件宿主库原型。插件独立编译，宿主在运行时接收并启用组件，不为新业务能力重新编译。附带的 CLI 和 examples 是库的消费者，不接管你的应用主循环。
 
@@ -59,7 +59,7 @@ tests/                   子代理编写的集成测试与真实 guest 夹具
 
 核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`sdk/macros` 属于作者接口，`policy-macros` 只适配宿主策略；单独成包是 Rust 过程宏的编译要求，两者都不依赖 Wasmtime 或增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
-CLI 的 clap、JSON 展示和命令行生命周期编排只存在于 `kernel-cli`，不进入核心库依赖。workspace 默认成员为根 `kernel` 包；普通根目录 `cargo build` 只构建库，CLI 使用 `-p kernel-cli` 显式构建。`--workspace` 才覆盖全部成员；原根包二进制入口已移除，不保留旧位置参数协议。
+CLI 的 clap、JSON 展示和命令行生命周期编排只存在于 `kernel-cli`，不进入核心库依赖。workspace 默认成员为根 `ostler` 包；普通根目录 `cargo build` 只构建库，CLI 使用 `-p kernel-cli` 显式构建。`--workspace` 才覆盖全部成员；原根包二进制入口已移除，不保留旧位置参数协议。
 
 Kernel 是唯一公共运行时所有者，不另套 Manager。`kernel/` 只承载运行机制；配置、目录包、装配、限额、策略和观测各有独立归属，通过同一个 Kernel 应用操作，不维护平行的运行状态。`impl Kernel` 随职责放在对应模块，而不是全部堆在 `kernel.rs`。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
@@ -133,7 +133,7 @@ scripts/cargo-safe run --locked --example minimal
 启用根、候选实例及允许复用的 ID 都可以来自运行时输入；宿主无需在源码中预先知道两个插件之间的依赖边。以下是库调用片段，`allowed_new_instances` 是宿主允许启动的 `InstanceSpec` 集合，不是所有已安装制品的隐式授权：
 
 ```rust
-use kernel::AssemblyRequest;
+use ostler::AssemblyRequest;
 
 let mut request = AssemblyRequest::new([requested_root]);
 for spec in allowed_new_instances {
@@ -166,7 +166,7 @@ let ids = activation.wait().await?;
 第二层应用可启用宿主 crate 的 `packaging` feature，直接调用打包 API，再自行提供 CLI、构建入口或 UI；第三层插件开发者不必依赖 Kernel 的可执行工具：
 
 ```rust
-use kernel::{Kernel, Limits, PluginPackager};
+use ostler::{Kernel, Limits, PluginPackager};
 
 let limits = Limits::default();
 let packager = PluginPackager {
@@ -206,7 +206,7 @@ package = { id = "example-uppercase", version = "0.1.0" }
 在应用自己的 async 流程中使用；只有一个 Kernel：
 
 ```rust
-use kernel::{BehaviorPolicy, Kernel};
+use ostler::{BehaviorPolicy, Kernel};
 
 let policy = BehaviorPolicy::default()
     .allow_config_read()
@@ -279,9 +279,9 @@ if !stopped.is_success() {
 行为策略既可以继续用 Rust 函数构造，也可以使用下面的编译期宏，无需宿主编写 `build.rs`：
 
 ```rust
-let policy = kernel::behavior_policy!("host-policy.toml")
+let policy = ostler::behavior_policy!("host-policy.toml")
     .allow_dependency_start(); // 可选：像函数入口一样继续追加授权
-let (mut kernel, startup) = kernel::Kernel::builder()
+let (mut kernel, startup) = ostler::Kernel::builder()
     .policy(policy)
     .config_file("runtime.toml")
     .prepare()?;
@@ -313,7 +313,7 @@ existing_instances = false
 观测默认关闭，只能由宿主程序显式启用，不增加运行配置或授权字段：
 
 ```rust
-use kernel::{Kernel, Profiler};
+use ostler::{Kernel, Profiler};
 
 let profiler = Profiler::default();
 let prepared = Kernel::builder()

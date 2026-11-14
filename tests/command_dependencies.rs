@@ -1,12 +1,12 @@
 mod support;
 
-use kernel::{BindingTarget, CommandDecl, Dependency, Error, InstanceId, Kernel, Limits};
+use ostler::{BindingTarget, CommandDecl, Dependency, Error, InstanceId, Kernel, Limits};
 use semver::Version;
 use support::*;
 
 fn call_at(
     kernel: &mut Kernel, instance: InstanceId, capability: &str, method: &str, payload: &[u8],
-) -> kernel::Result<Vec<u8>> {
+) -> ostler::Result<Vec<u8>> {
     let handle = kernel.capability(instance, capability)?;
     let operation = kernel.submit(&handle, method, payload.to_vec())?;
     futures::executor::block_on(wait(kernel, operation))
