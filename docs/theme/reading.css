@@ -219,10 +219,26 @@ body {
 .nav-wrapper,
 #mdbook-sidebar-toggle-anchor:checked ~ .page-wrapper .nav-wrapper {
     display: flex;
-    justify-content: space-between;
     align-items: center;
-    gap: 12px;
-    margin: 2.8em 0 0;
+    width: 100%;
+    max-width: var(--content-max-width);
+    margin: 2.8em auto 0;
+}
+
+.nav-wrapper > div {
+    display: none;
+}
+
+.nav-wrapper .previous,
+.nav-wrapper .next {
+    float: none;
+    position: static;
+    right: auto;
+    left: auto;
+}
+
+.nav-wrapper .next {
+    margin-inline-start: auto;
 }
 
 .mobile-nav-chapters {
