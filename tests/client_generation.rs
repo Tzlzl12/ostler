@@ -16,7 +16,7 @@ const COUNTER: &str = "test:counter\"\\api";
 const REPORT: &str = "test:generated-report";
 
 const PROVIDER: &str = r#"
-#[kernel_sdk::plugin(id = "test:counter\"\\api", version = "1.2.3")]
+#[kernel_sdk::plugin(id = "test:counter\"\\api", version = "1.2.3", api_version = "4.5.6")]
 mod provider {
     use kernel_sdk::CallError;
     #[provider]
@@ -57,7 +57,7 @@ mod client_api;
 mod std_api;
 mod sdk_api;
 
-#[kernel_sdk::plugin(id = "test:generated-report", version = "2.0.0")]
+#[kernel_sdk::plugin(id = "test:generated-report", version = "2.0.0", api_version = "1.0.0")]
 mod consumer {
     use kernel_sdk::CallError;
     #[provider]
@@ -193,6 +193,11 @@ fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
     let provider = project.guest("generated-provider", PROVIDER);
     let provider_package = project.package(&provider, "generated-provider");
     let provider_manifest = read_package_manifest(&provider_package).unwrap();
+    assert_eq!(provider_manifest.version.to_string(), "1.2.3");
+    assert_eq!(
+        provider_manifest.provides[COUNTER].version.to_string(),
+        "4.5.6"
+    );
     let provider_component = fs::read(provider_package.join("plugin.wasm")).unwrap();
     let consumer = project.guest("generated-consumer", CONSUMER);
 
@@ -279,29 +284,77 @@ fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
         b"type:9"
     );
 
-    // A consumer compiled against a stale generated version is rejected at binding.
-    catalog.provides.get_mut(COUNTER).unwrap().version = "0.9.0".parse().unwrap();
-    fs::write(
-        consumer.join("src/counter_api.rs"),
-        generate_guest_client(&catalog, COUNTER, "CounterClient").unwrap(),
-    )
-    .unwrap();
-    let stale_package = project.package(&consumer, "generated-consumer");
-    let stale_manifest = read_package_manifest(&stale_package).unwrap();
-    let stale = kernel
+    // Change only the implementation version, rebuilding in the same cached guest project.
+    let upgraded_source = PROVIDER.replace("version = \"1.2.3\"", "version = \"1.2.4\"");
+    fs::write(provider.join("src/lib.rs"), &upgraded_source).unwrap();
+    let upgraded_package = project.package(&provider, "generated-provider");
+    let upgraded_manifest = read_package_manifest(&upgraded_package).unwrap();
+    assert_eq!(upgraded_manifest.version.to_string(), "1.2.4");
+    assert_eq!(upgraded_manifest.provides[COUNTER].version.to_string(), "4.5.6");
+    let upgraded_artifact = kernel
         .install(
-            stale_manifest,
-            &fs::read(stale_package.join("plugin.wasm")).unwrap(),
+            upgraded_manifest,
+            &fs::read(upgraded_package.join("plugin.wasm")).unwrap(),
         )
         .unwrap();
+    let upgraded_provider = support::activate(
+        &mut kernel,
+        vec![InstanceSpec::new("upgraded-counter", upgraded_artifact)],
+    )
+    .unwrap()[0];
+    // Reuse the already installed consumer's exact Wasm bytes, without regenerating
+    // its client or rebuilding it, and explicitly bind it to the new instance.
+    let upgraded_consumer = support::activate(
+        &mut kernel,
+        vec![
+            InstanceSpec::new("upgraded-report", consumer_artifact)
+                .bind("counter", BindingTarget::Existing(upgraded_provider)),
+        ],
+    )
+    .unwrap()[0];
+    assert_eq!(
+        invoke(&mut kernel, upgraded_consumer, REPORT, "accumulate", b"new").unwrap(),
+        b"3|type:3"
+    );
+    assert_eq!(
+        invoke(&mut kernel, ids[1], COUNTER, "type", &[]).unwrap(),
+        b"type:9"
+    );
+
+    // Keep that implementation version, but compile a genuinely different API
+    // version into the provider rather than editing its packaged manifest.
+    fs::write(
+        provider.join("src/lib.rs"),
+        upgraded_source.replace("api_version = \"4.5.6\"", "api_version = \"4.5.7\""),
+    )
+    .unwrap();
+    let incompatible_package = project.package(&provider, "generated-provider");
+    let incompatible_manifest = read_package_manifest(&incompatible_package).unwrap();
+    assert_eq!(incompatible_manifest.version.to_string(), "1.2.4");
+    assert_eq!(
+        incompatible_manifest.provides[COUNTER].version.to_string(),
+        "4.5.7"
+    );
+    let incompatible_artifact = kernel
+        .install(
+            incompatible_manifest,
+            &fs::read(incompatible_package.join("plugin.wasm")).unwrap(),
+        )
+        .unwrap();
+    let incompatible_provider = support::activate(
+        &mut kernel,
+        vec![InstanceSpec::new("incompatible-counter", incompatible_artifact)],
+    )
+    .unwrap()[0];
     assert!(matches!(
         support::activate(
             &mut kernel,
             vec![
-                InstanceSpec::new("stale", stale).bind("counter", BindingTarget::Existing(ids[1]))
+                InstanceSpec::new("stale-report", consumer_artifact)
+                    .bind("counter", BindingTarget::Existing(incompatible_provider)),
             ]
         ),
-        Err(Error::Incompatible(_))
+        Err(Error::Incompatible(id)) if id == COUNTER
     ));
 
     // Missing named methods fail in the independently compiled consumer, not at runtime.
@@ -327,4 +380,15 @@ fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
         kernel.submit(&stale_handle, "add", vec![]).unwrap_err(),
         Error::Revoked
     );
+    assert!(matches!(
+        kernel.stop(upgraded_provider),
+        Err(Error::HasConsumers(_))
+    ));
+    support::stop(&mut kernel, upgraded_consumer).unwrap();
+    assert_eq!(
+        kernel.snapshot(upgraded_consumer).unwrap().resource_handles,
+        0
+    );
+    support::stop(&mut kernel, upgraded_provider).unwrap();
+    support::stop(&mut kernel, incompatible_provider).unwrap();
 }

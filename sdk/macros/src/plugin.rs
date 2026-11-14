@@ -1,5 +1,5 @@
 //! One `#[provider]` struct owns every require client. Trait and inherent exports
-//! share manifest generation and dispatch; inherent exports use plugin identity.
+//! share manifest generation and dispatch; inherent API versions are explicit.
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{quote, quote_spanned};
@@ -14,24 +14,26 @@ use crate::{cfg, check_method, is_bytes, quoted};
 struct PluginOptions {
     id: Option<LitStr>,
     version: Option<LitStr>,
+    api_version: Option<LitStr>,
 }
 
 impl Parse for PluginOptions {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let (mut id, mut version) = (None, None);
+        let (mut id, mut version, mut api_version) = (None, None, None);
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             let duplicate = match key.to_string().as_str() {
                 "id" => id.replace(input.parse::<LitStr>()?).is_some(),
                 "version" => version.replace(input.parse::<LitStr>()?).is_some(),
+                "api_version" => api_version.replace(input.parse::<LitStr>()?).is_some(),
                 "state" => {
                     return Err(syn::Error::new(
                         key.span(),
                         "state is no longer a plugin option; declare exactly one #[provider] struct",
                     ));
                 }
-                _ => return Err(syn::Error::new(key.span(), "expected id or version")),
+                _ => return Err(syn::Error::new(key.span(), "expected id, version or api_version")),
             };
             if duplicate {
                 return Err(syn::Error::new(key.span(), "duplicate option"));
@@ -41,7 +43,7 @@ impl Parse for PluginOptions {
             }
             input.parse::<Token![,]>()?;
         }
-        Ok(Self { id, version })
+        Ok(Self { id, version, api_version })
     }
 }
 
@@ -338,6 +340,7 @@ fn generate(
     let mut provider_checks = Vec::new();
     let mut inherent_arms = Vec::new();
     let mut inherent_conditions = Vec::new();
+    let mut missing_api_version = None;
     for export in exports {
         let impl_cfg = &export.cfg;
         let trait_path = &export.trait_path;
@@ -350,21 +353,19 @@ fn generate(
                     ::core::option::Option::<#self_ty>::None;
             };
         });
-        let (id_toml, version_toml) = if let Some(path) = trait_path {
-            (
-                quote!(<dyn #path as ::kernel_sdk::__private::Contract>::ID_TOML),
-                quote!(<dyn #path as ::kernel_sdk::__private::Contract>::VERSION_TOML),
-            )
-        } else {
-            (plugin_id_toml.clone(), plugin_version_toml.clone())
-        };
-        if trait_path.is_some() {
+        let id_toml = if let Some(path) = trait_path {
+            let id_toml = quote!(<dyn #path as ::kernel_sdk::__private::Contract>::ID_TOML);
+            let version_toml =
+                quote!(<dyn #path as ::kernel_sdk::__private::Contract>::VERSION_TOML);
             parts.push(quote!(#(#impl_cfg)* "\n[provides."));
             parts.push(quote!(#(#impl_cfg)* #id_toml));
             parts.push(quote!(#(#impl_cfg)* "]\nversion = "));
             parts.push(quote!(#(#impl_cfg)* #version_toml));
             parts.push(quote!(#(#impl_cfg)* "\n"));
-        }
+            id_toml
+        } else {
+            plugin_id_toml.clone()
+        };
         let mut arms = Vec::new();
         for method in &export.methods {
             let mut method_cfg = impl_cfg.clone();
@@ -417,11 +418,20 @@ fn generate(
 
     if !inherent_conditions.is_empty() {
         let active = quote!(#[cfg(any(#(#inherent_conditions),*))]);
-        parts.push(quote!(#active "\n[provides."));
-        parts.push(quote!(#active #plugin_id_toml));
-        parts.push(quote!(#active "]\nversion = "));
-        parts.push(quote!(#active #plugin_version_toml));
-        parts.push(quote!(#active "\n"));
+        if let Some(api_version) = &options.api_version {
+            let version_toml = quoted(&api_version.value());
+            parts.push(quote!(#active "\n[provides."));
+            parts.push(quote!(#active #plugin_id_toml));
+            parts.push(quote!(#active "]\nversion = "));
+            parts.push(quote!(#active #version_toml));
+            parts.push(quote!(#active "\n"));
+        } else {
+            // The compiler, not the procedural macro, evaluates guest cfg.
+            missing_api_version = Some(quote_spanned! {provider.span()=>
+                #active
+                compile_error!("api_version is required when exporting inherent methods");
+            });
+        }
         dispatch.push(quote! {
             #active
             value if value == #plugin_id => match method {
@@ -462,6 +472,7 @@ fn generate(
 
     Ok(quote! {
         #(#provider_checks)*
+        #missing_api_version
         struct __KernelPluginAdapter(::core::option::Option<#provider>);
 
         impl ::core::default::Default for __KernelPluginAdapter {

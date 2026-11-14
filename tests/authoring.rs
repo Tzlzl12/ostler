@@ -21,7 +21,7 @@ pub trait Right { fn run(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError
 pub trait Raw { fn r#type(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError>; }
 
 #[cfg(not(feature="provider"))]
-#[kernel_sdk::plugin]
+#[kernel_sdk::plugin(api_version="4.5.6")]
 mod consumer {
     use crate::{Left as First, Right};
     use kernel_sdk::CallError;
@@ -218,7 +218,7 @@ lto = "fat"
     );
     assert_eq!(caller_manifest.dependencies["shared"].id, "test:raw");
     let direct = &caller_manifest.provides["author-contract-test"];
-    assert_eq!(direct.version.to_string(), "0.7.3");
+    assert_eq!(direct.version.to_string(), "4.5.6");
     assert_eq!(
         direct
             .commands
@@ -320,12 +320,11 @@ lto = "fat"
     }
     assert!(!project.join("plugin.toml").exists());
 
-    // Overrides apply independently. Inherent exports follow plugin identity;
-    // trait protocol versions remain independent of the Cargo release version.
+    // Plugin identity and release overrides do not change either API version.
     for (attribute, id, version) in [
-        ("#[kernel_sdk::plugin(id=\"custom\")]", "custom", "0.7.3"),
+        ("#[kernel_sdk::plugin(id=\"custom\", api_version=\"4.5.6\")]", "custom", "0.7.3"),
         (
-            "#[kernel_sdk::plugin(version=\"3.2.1\")]",
+            "#[kernel_sdk::plugin(version=\"3.2.1\", api_version=\"4.5.6\")]",
             "author-contract-test",
             "3.2.1",
         ),
@@ -333,7 +332,7 @@ lto = "fat"
         fs::write(
             &source,
             SOURCE.replace(
-                "#[kernel_sdk::plugin]\nmod consumer",
+                "#[kernel_sdk::plugin(api_version=\"4.5.6\")]\nmod consumer",
                 &format!("{attribute}\nmod consumer"),
             ),
         )
@@ -342,7 +341,9 @@ lto = "fat"
         let manifest = Manifest::from_wasm(&fs::read(&wasm).unwrap()).unwrap();
         assert_eq!(manifest.id, id);
         assert_eq!(manifest.version.to_string(), version);
-        assert_eq!(manifest.provides[id].version.to_string(), version);
+        assert_eq!(manifest.provides[id].version.to_string(), "4.5.6");
+        assert_eq!(manifest.provides["test:left"].version.to_string(), "1.0.0");
+        assert_eq!(manifest.provides["test:right"].version.to_string(), "2.0.0");
         if id != "author-contract-test" {
             assert!(!manifest.provides.contains_key("author-contract-test"));
         }
@@ -361,21 +362,57 @@ lto = "fat"
         manifest.provides["author-contract-test"]
             .version
             .to_string(),
-        "0.8.4"
+        "4.5.6"
     );
+
+    // Disabled inherent exports need no API version and produce no empty capability.
+    let disabled_source = r#"
+        #[kernel_sdk::plugin]
+        mod disabled {
+            #[provider] struct State;
+            #[export] impl State {
+                #[cfg(any())]
+                pub fn hidden(&self, p: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+                    Ok(p.to_vec())
+                }
+            }
+            #[cfg(any())]
+            #[export] impl State {
+                pub fn absent(&self, p: &[u8]) -> Result<Vec<u8>, kernel_sdk::CallError> {
+                    Ok(p.to_vec())
+                }
+            }
+        }
+    "#;
+    for source_text in [
+        disabled_source.to_owned(),
+        disabled_source.replace(
+            "#[kernel_sdk::plugin]",
+            "#[kernel_sdk::plugin(api_version=\"6.7.8\")]",
+        ),
+    ] {
+        fs::write(&source, source_text).unwrap();
+        success(cargo(&project, &build, &["build", "--locked", "--release"]));
+        let manifest = Manifest::from_wasm(&fs::read(&wasm).unwrap()).unwrap();
+        assert!(manifest.provides.is_empty());
+    }
 
     // These are real Rust compiler failures, not expansion-string assertions.
     for (bad_source, diagnostic) in [
+        (SOURCE.replace("api_version=\"4.5.6\"", ""), "api_version is required"),
+        (SOURCE.replace("api_version=\"4.5.6\"", "api_version=\"4.5.6\", api_version=\"4.5.6\""), "duplicate option"),
+        (SOURCE.replace("api_version=\"4.5.6\"", "api_version=123"), "expected string literal"),
+        (disabled_source.replace("#[cfg(any())]", "#[cfg(all())]"), "api_version is required"),
         (SOURCE.replace("#[require] first:", "first:"), "Default"),
         (SOURCE.replacen("fn run(&mut self", "fn missing(&mut self", 1), "not all trait items implemented"),
         ("#[kernel_sdk::plugin] mod missing { struct State; }".to_owned(), "exactly one #[provider]"),
         (SOURCE.replace("#[provider]", ""), "#[require] belongs on a field"),
-        (SOURCE.replace("#[kernel_sdk::plugin]\nmod consumer", "#[kernel_sdk::plugin(state=State)]\nmod consumer"), "state is no longer"),
+        (SOURCE.replace("#[kernel_sdk::plugin(api_version=\"4.5.6\")]\nmod consumer", "#[kernel_sdk::plugin(state=State, api_version=\"4.5.6\")]\nmod consumer"), "state is no longer"),
         (SOURCE.replace("pub fn run(&mut self, payload: &[u8])", "pub fn run(&mut self, payload: &str)"), "this protocol profile takes &[u8]"),
         (SOURCE.replace("pub fn r#type", "pub async fn r#type"), "safe, synchronous and non-generic"),
         (SOURCE.replace("pub fn r#type", "pub fn run"), "duplicate definitions"),
         (r#"
-            #[kernel_sdk::plugin] mod wrong {
+            #[kernel_sdk::plugin(api_version="1.0.0")] mod wrong {
                 #[provider] struct Actual;
                 struct Other;
                 #[export] impl Other {
@@ -410,7 +447,7 @@ lto = "fat"
     fs::write(
         &source,
         r#"
-        #[kernel_sdk::plugin(id="standalone", version="1.2.3")]
+        #[kernel_sdk::plugin(id="standalone", version="1.2.3", api_version="2.3.4")]
         mod standalone {
             #[provider] struct Counter { count: usize }
             #[export] impl Counter {
@@ -426,7 +463,8 @@ lto = "fat"
     success(cargo(&project, &build, &["build", "--locked", "--release"]));
     let core = fs::read(&wasm).unwrap();
     let manifest = Manifest::from_wasm(&core).unwrap();
-    assert_eq!(manifest.provides["standalone"].version.to_string(), "1.2.3");
+    assert_eq!(manifest.version.to_string(), "1.2.3");
+    assert_eq!(manifest.provides["standalone"].version.to_string(), "2.3.4");
     let mut standalone = Kernel::new(Limits::default()).unwrap();
     let artifact = standalone.install(manifest, &component(&core)).unwrap();
     let activation = standalone

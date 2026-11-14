@@ -435,7 +435,8 @@ kernel call --config runtime.toml --instance welcome \
 
 独立 guest crate 依赖 `kernel-sdk`。专有功能可以直接导出结构体的普通 impl，无需业务 trait 或共享接口 crate。需要共享契约、多方实现时，用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。完整接口示例见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
 
-- `#[kernel_sdk::plugin] mod plugin` 默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。普通 impl 导出的能力使用该插件的 id 和版本；trait 导出的能力 id/协议版本仍由 interface 独立定义。
+- `#[kernel_sdk::plugin] mod plugin` 的插件 id 和发布版本默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。普通 impl 导出的能力使用插件 id 和显式的 `api_version`；trait 导出的能力 id/协议版本仍由 interface 独立定义，`api_version` 不覆盖它们。
+- 存在实际启用的普通公开导出时，必须声明 `#[kernel_sdk::plugin(api_version = "1.0.0")]`，不回退到插件版本。多个普通导出 impl 共用这一版本；仅有 trait 导出或普通方法全部被 cfg 禁用时不要求填写，也允许为其他构建配置预置该参数。缺参、重复参数及非字符串参数在编译期报错，版本格式沿用清单解析时的 SemVer 校验。
 - `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段，例如 `uppercase: UppercaseClient`。字段名就是绑定名，字段同时作为依赖来源与实际可调用对象。普通字段以各自 `Default` 初始化，不要求 provider 或客户端实现 `Default`。
 - `#[export] impl Provider` 仅导出其中的 `pub` 方法；私有方法、`pub(crate)` 方法、关联常量及未标记 impl 中的公开方法都不导出。多个导出普通 impl 合并到插件身份对应的同一能力下，所有公开方法都被 cfg 禁用时不声明该能力。同一能力内的方法不能重复，普通导出身份不能与 trait 导出身份重合；重复身份会导致生成清单被拒绝。
 - `#[export] impl Greeting for Greeter` 直接导出真实 Rust trait 实现，不再嵌套命令模块、重复 provide 别名或 state 参数。签名和缺失/多余方法由 Rust 编译器约束；不同 trait 的同名方法以 UFCS 分发，不生成私有命令 trait。
@@ -451,7 +452,7 @@ trait 保持同步 guest 调用语义，宿主 imports 可通过 Wasmtime 异步
 不需要公共接口的插件可以直接写：
 
 ```rust
-#[kernel_sdk::plugin(id = "example:counter", version = "1.0.0")]
+#[kernel_sdk::plugin(id = "example:counter", version = "2.3.1", api_version = "1.0.0")]
 mod plugin {
     use kernel_sdk::CallError;
 
@@ -483,7 +484,7 @@ mod plugin {
 ```rust
 mod counter_api;
 
-#[kernel_sdk::plugin(id = "example:report", version = "1.0.0")]
+#[kernel_sdk::plugin(id = "example:report", version = "1.0.0", api_version = "1.0.0")]
 mod plugin {
     #[provider]
     struct Report {
@@ -512,25 +513,25 @@ mod plugin {
 
 **生成源码与 SDK**
 
-- 当前已验证的组合是本仓库生成器与 `kernel-sdk 0.1.0`，不据此承诺其他 SDK 版本。独立消费者可用 `kernel-sdk = "=0.1.0"` 固定该版本，并保留 Cargo.lock 记录 SDK 及宏的具体解析版本；这不是运行时版本检查。
-- 生成源码直接依赖 `kernel_sdk::__private::Contract`、`ContractClient`。虽然不作为手写业务 API 展示，它们已经是生成器与消费端之间的源码兼容边界，不能作为纯内部细节随意破坏。
-- 修改该边界时，须同步更新 SDK、生成器、兼容说明和真实客户端编译/调用验证；需要消费者重新生成时应在发布说明中明确列出。不承诺旧生成源码可直接用于任意新 SDK，也不新增运行时协商。
+- 当前验证使用本仓库生成器与 `kernel-sdk 0.1.0`。首次 `cargo publish` 前，设计仍可调整，应以同一仓库修订确定源码组合；单独固定 `0.1.0` 不能区分未发布的修订，也不是运行时版本检查。
+- 生成源码直接依赖 `kernel_sdk::__private::Contract`、`ContractClient`。这些接口承担跨 crate 的源码协作，但首次发布前不因此冻结；有明确收益时可以重构，不为旧设计增加兼容层。
+- 修改该边界时，须同步迁移 SDK、生成器、消费者、文档及真实客户端编译/调用验证。发布后的兼容策略另行明确，不承诺旧生成源码可直接用于任意新 SDK，也不新增运行时协商。
 
 **能力协议版本**
 
 - 同一能力 ID 和版本必须保持调用契约一致，包括方法、载荷含义、返回值及错误语义。删除、重命名方法或不兼容地改变这些约定时，须升级能力版本。
 - 新增方法对旧消费者可以兼容，但新客户端可能绑定到缺少该方法的旧提供者。当前绑定仅精确匹配 ID 和版本，不声明所需方法集合，因此新增对外方法也应使用新能力版本。
-- 仅修复实现且不改变调用契约时，公共 trait 的接口版本可以不变，插件发布版本可以独立升级。检查方法是否声明不能替代载荷校验；字节协议的业务校验仍由提供方负责。
+- 仅修复实现且不改变调用契约时，普通导出的 `api_version` 或公共 trait 的接口版本均可不变，插件发布版本可以独立升级。检查方法是否声明不能替代载荷校验；字节协议的业务校验仍由提供方负责。
 
-**普通导出的已知代价**
+**普通导出的独立版本**
 
-- 普通 impl 的能力 ID、版本跟随插件 ID、版本，没有独立的协议版本。插件即使只做内部修复，只要发布版本变化，能力版本也随之变化，旧客户端会被精确匹配规则拒绝；这是一项已接受的保守取舍，不代表接口实际一定不兼容。
-- 需要使用新版本时，应从对应产物重新生成客户端、重新编译消费者，并调整宿主的包选择和实例绑定。只替换源码文件不会改变已编译消费者中的依赖声明。
-- 确有协议独立演进、多实现替换需求时，使用现有的公共 interface trait 与独立接口版本；当前不新增普通导出的版本覆盖机制。
+- `api_version` 只管理合并后的普通导出能力，不是插件全部接口的统一版本；同一插件中的公共 trait 各自维护协议版本。
+- 实现版本升级但协议不变时，原消费者 Wasm 可绑定到新实现实例，无需重新生成客户端或重新编译消费者；宿主仍须明确选择和绑定新实例。这不包含热替换、状态迁移或已运行实例的自动升级。
+- 协议版本变化时，原消费者会被精确匹配规则拒绝。需要采用新协议时，从对应产物重新生成客户端、重新编译消费者，并调整宿主的包选择和实例绑定；只替换源码文件不会改变已编译消费者中的依赖声明。
 
 **当前保证的边界**
 
-绑定时检查身份和精确版本，调用时检查方法与权限；没有完整方法契约比对、接口指纹或业务语义证明。提供方同版本删改接口时，错误可能到调用时才暴露。现有检查不等于已证明不存在其他缺陷。
+绑定时检查身份和精确版本，调用时检查方法与权限；没有完整方法契约比对、接口指纹或业务语义证明。相同 ID 和协议版本是作者对契约一致性的声明，不是 Kernel 验证出的兼容性结论；同版本删改方法、改变载荷或因 cfg 改变公开方法集合，错误可能到调用时才暴露。现有检查不等于已证明不存在其他缺陷。
 
 暂不添加插件总客户端、强制同实例绑定、内置 codec、自动客户端更新、接口握手或版本协商；这些都不是当前调用链的必要条件，应由具体需求驱动。
 

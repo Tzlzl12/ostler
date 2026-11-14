@@ -77,7 +77,7 @@ kernel-sdk = {{ path = {:?} }}
         r#"
         #[path = "../counter.rs"]
         mod counter_api;
-        #[kernel_sdk::plugin]
+        #[kernel_sdk::plugin(api_version="1.0.0")]
         mod consumer {
             #[provider]
             struct Caller {

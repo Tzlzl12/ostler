@@ -28,10 +28,11 @@ pub enum ClientGenerationError {
 ///
 /// The returned source can be used as a normal Rust module or with `include!`.
 /// It depends on `kernel-sdk` in the consuming guest, not on this host crate.
-/// This repository's generator is verified with kernel-sdk 0.1.0. Its emitted
-/// `__private::Contract` and `ContractClient` implementations form a source-level
-/// compatibility boundary; compatibility with other SDK versions is not implied.
-/// Upgrading that boundary may require regenerating and rebuilding consumers.
+/// This repository's generator is verified with kernel-sdk 0.1.0 from the same
+/// repository revision; that version alone does not identify unpublished changes.
+/// Before first publication, its emitted `__private::Contract` and `ContractClient`
+/// dependencies may be refactored with SDK, generator and consumers migrated
+/// together. Such changes may require regenerating and rebuilding consumers.
 /// Commands retain their exact wire names and appear in manifest key order.
 /// Rust keywords are raw-escaped automatically; already raw-prefixed names and
 /// names that cannot be Rust identifiers are rejected rather than renamed.
