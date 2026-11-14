@@ -1,25 +1,25 @@
 # 开始
 
-- [这个库解决什么问题](intro.md)
+- [简介](intro.md)
 
 # 设计
 
-- [为什么不能直接调用插件里的函数](design/problem.md)
-- [宿主和插件之间传什么](design/boundary.md)
-- [为什么状态只放在 Kernel 里](design/kernel.md)
-- [为什么安装、允许、启动要分开](design/three-steps.md)
+- [分开编译](design/problem.md)
+- [交换内容](design/boundary.md)
+- [运行状态](design/kernel.md)
+- [安装、允许和启动](design/three-steps.md)
 
 # 类型和流程
 
-- [这些名字为什么不能混](names.md)
-- [这些类型分别是什么](types.md)
-- [插件是怎么启动的](startup.md)
-- [一次调用中间发生了什么](calls.md)
-- [停止的时候会怎样](lifecycle.md)
+- [几类名字](names.md)
+- [类型](types.md)
+- [启动过程](startup.md)
+- [调用过程](calls.md)
+- [停止与失败](lifecycle.md)
 
 # 使用
 
-- [授权、配置、限额各管什么](config.md)
-- [写插件的人要准备什么](authoring.md)
-- [命令行工具管什么](cli.md)
-- [现在不做什么](not-this.md)
+- [授权、配置和限额](config.md)
+- [编写插件](authoring.md)
+- [命令行](cli.md)
+- [不做的事](not-this.md)
