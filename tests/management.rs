@@ -25,9 +25,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn write_package(dir: &Path, manifest: &str, wasm: &[u8]) {
-    fs::create_dir_all(dir).expect("create package directory");
-    fs::write(dir.join("plugin.toml"), manifest).expect("write manifest");
-    fs::write(dir.join("plugin.wasm"), wasm).expect("write component");
+    support::write_package(dir, manifest, wasm);
 }
 
 fn provider_toml(id: &str, version: &str) -> String {
@@ -55,7 +53,7 @@ fn new_kernel() -> Kernel {
 
 /// Test-only adapter. Product enable/assemble never accept RuntimeConfig.
 fn request(kernel: &Kernel, config: &RuntimeConfig) -> Result<AssemblyRequest, ManagementError> {
-    config.assembly_request(kernel)
+    config.assembly_request(kernel, &[])
 }
 
 fn plan_from_config(
@@ -83,7 +81,7 @@ fn config(
 ) -> RuntimeConfig {
     RuntimeConfig {
         limits: Default::default(),
-        packages: packages.to_vec(),
+        collections: packages.iter().map(|path| path.join("collection.toml")).collect(),
         roots: roots.iter().map(|root| (*root).to_owned()).collect(),
         instances,
         allow_existing: allow_existing
@@ -421,14 +419,14 @@ fn duplicate_identity_is_rejected_and_versions_do_not_select_latest() {
         &[],
     );
     let plan = plan_from_config(&host, &pinned).unwrap();
-    assert_eq!(
-        plan.starts()
+    assert!(matches!(
+        &plan.starts()
             .iter()
             .find(|spec| spec.name == "older")
             .unwrap()
-            .artifact,
-        original.artifact()
-    );
+            .source,
+        ostler::PluginSource::Artifact(artifact) if *artifact == original.artifact()
+    ));
     assert!(plan.starts().iter().all(|spec| spec.name != "newer"));
     let enabled = enable(&mut host, &pinned).unwrap();
     assert!(enabled.instance("newer").is_none());
@@ -457,12 +455,12 @@ fn load_packages_keeps_partial_success_without_a_config_precondition() {
     let duplicate_roots = RuntimeConfig::parse("roots = [\"solo\", \"solo\"]\n").unwrap_err();
     assert!(matches!(duplicate_roots, ManagementError::InvalidConfig(_)));
     let empty_roots = RuntimeConfig::parse(
-        "packages = [\"good\"]\n[[instances]]\nname = \"solo\"\npackage = { id = \"pkg.good\", version = \"1.0.0\" }\n",
+        "collections = [\"good/collection.toml\"]\n[[instances]]\nname = \"solo\"\npackage = { id = \"pkg.good\", version = \"1.0.0\" }\n",
     )
     .unwrap();
     assert!(empty_roots.roots.is_empty());
     let mut host = new_kernel();
-    match expect_err(empty_roots.assembly_request(&host)) {
+    match expect_err(empty_roots.assembly_request(&host, &[])) {
         ManagementError::Assembly(AssemblyError::EmptyRoots) => {}
         other => panic!("expected empty roots, got {other:?}"),
     }
@@ -688,7 +686,7 @@ fn package_io_rejects_wrong_names_non_files_encoding_size_and_abi() {
 }
 
 #[test]
-fn runtime_config_is_strict_and_package_paths_follow_the_file() {
+fn runtime_config_is_strict_and_collection_paths_follow_the_file() {
     let exact = {
         let prefix = "roots = [\"solo\"]\n# ";
         let mut text = prefix.to_owned();
@@ -749,29 +747,30 @@ fn runtime_config_is_strict_and_package_paths_follow_the_file() {
     fs::write(
         &cfg_path,
         format!(
-            "packages = [\"../nested/pkg\", {absolute_literal}]\nroots = [\"solo\"]\n[[instances]]\nname = \"solo\"\npackage = {{ id = \"pkg.solo\", version = \"1.0.0\" }}\n"
+            "collections = [\"../nested/pkg/collection.toml\", {absolute_literal}]\nroots = [\"solo\"]\n[[instances]]\nname = \"solo\"\npackage = {{ id = \"pkg.solo\", version = \"1.0.0\" }}\n"
         ),
     )
     .unwrap();
     let parsed = RuntimeConfig::parse(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-    assert_eq!(parsed.packages[0], PathBuf::from("../nested/pkg"));
-    assert_eq!(parsed.packages[1], absolute_unused);
-    assert!(parsed.packages[1].is_absolute());
+    assert_eq!(parsed.collections[0], PathBuf::from("../nested/pkg/collection.toml"));
+    assert_eq!(parsed.collections[1], absolute_unused);
+    assert!(parsed.collections[1].is_absolute());
 
     let cwd = std::env::current_dir().expect("current directory");
     assert_ne!(cfg_dir, cwd, "config already lives outside the process cwd");
     let read = RuntimeConfig::read(&cfg_path).unwrap();
-    let resolved_package = cfg_dir.join("../nested/pkg");
-    assert_eq!(read.packages[0], resolved_package);
-    assert!(read.packages[0].is_absolute());
-    assert_ne!(read.packages[0], cwd.join("../nested/pkg"));
-    assert_eq!(read.packages[1], absolute_unused);
-    let mut host = new_kernel();
-    assert!(matches!(
-        host.register(&parsed.packages[0]),
-        Err(ManagementError::Io { .. })
-    ));
-    host.register(&read.packages[0]).unwrap();
+    let resolved_index = cfg_dir.join("../nested/pkg/collection.toml");
+    assert_eq!(read.collections[0], resolved_index);
+    assert!(read.collections[0].is_absolute());
+    assert_ne!(read.collections[0], cwd.join("../nested/pkg/collection.toml"));
+    assert_eq!(read.collections[1], absolute_unused);
+    assert!(ostler::PluginCollection::read(
+        &parsed.collections[0], &ostler::CollectionLimits::default()
+    ).is_err());
+    let collection = ostler::PluginCollection::read(
+        &read.collections[0], &ostler::CollectionLimits::default()
+    ).unwrap();
+    assert!(read.assembly_request(&new_kernel(), &[collection]).is_ok());
 
     let big = root.join("big.toml");
     let mut bytes = b"roots = [\"solo\"]\n# ".to_vec();
@@ -1436,10 +1435,10 @@ fn low_level_activate_cancellation_remains_available() {
     );
     let plan = plan_from_config(&host, &cfg).unwrap();
     assert!(host.instances().is_empty());
-    let operation = host.activate(plan.into_specs()).unwrap();
+    let operation = host.prepare_activation(plan).unwrap();
     assert_eq!(operation.cancel(), CancelResult::QueuedCancelled);
     block_on(host.drive());
-    assert_eq!(block_on(operation.wait()), Err(Error::Cancelled));
+    assert!(matches!(block_on(operation.wait()), Err(Error::Cancelled)));
     assert!(host.instances().is_empty());
 }
 
@@ -1451,7 +1450,7 @@ fn package_id(id: &str, version: &str) -> PackageId {
 }
 
 #[test]
-fn paths_register_without_roots_and_enable_does_not_read_packages() {
+fn explicit_preloading_without_roots_and_request_conversion_do_not_read_collections() {
     let root = scratch("no-roots");
     let listed = root.join("listed");
     let unread = root.join("unread");
@@ -1478,11 +1477,11 @@ fn paths_register_without_roots_and_enable_does_not_read_packages() {
     assert_eq!(host.packages().len(), 1);
 
     let parsed = RuntimeConfig::parse(
-        "packages = [\"unread\"]\n[[instances]]\nname = \"solo\"\npackage = { id = \"pkg.unread\", version = \"1.0.0\" }\n",
+        "collections = [\"unread/collection.toml\"]\n[[instances]]\nname = \"solo\"\npackage = { id = \"pkg.unread\", version = \"1.0.0\" }\n",
     )
     .unwrap();
     assert!(parsed.roots.is_empty());
-    match expect_err(parsed.assembly_request(&host)) {
+    match expect_err(parsed.assembly_request(&host, &[])) {
         ManagementError::Assembly(AssemblyError::EmptyRoots) => {}
         other => panic!("expected EmptyRoots, got {other:?}"),
     }
@@ -1495,7 +1494,7 @@ fn paths_register_without_roots_and_enable_does_not_read_packages() {
         vec![candidate("solo", "pkg.unread", "1.0.0", &[])],
         &[],
     );
-    match expect_err(with_roots.assembly_request(&host)) {
+    match expect_err(with_roots.assembly_request(&host, &[])) {
         ManagementError::UnknownPackage { instance, package } => {
             assert_eq!(instance, "solo");
             assert_eq!(package, package_id("pkg.unread", "1.0.0"));

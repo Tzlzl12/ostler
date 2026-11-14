@@ -25,9 +25,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn write_package(dir: &Path, manifest: &str, wasm: &[u8]) {
-    fs::create_dir_all(dir).expect("create package directory");
-    fs::write(dir.join("plugin.toml"), manifest).expect("write manifest");
-    fs::write(dir.join("plugin.wasm"), wasm).expect("write component");
+    support::write_package(dir, manifest, wasm);
 }
 
 fn provider_toml(id: &str) -> String {
@@ -57,7 +55,7 @@ fn config(
 ) -> RuntimeConfig {
     RuntimeConfig {
         limits: Default::default(),
-        packages: packages.to_vec(),
+        collections: packages.iter().map(|path| path.join("collection.toml")).collect(),
         roots: roots.iter().map(|root| (*root).to_owned()).collect(),
         instances,
         allow_existing: allow_existing
@@ -435,7 +433,7 @@ fn granted_automatic_dependency_runs_a_real_record_count_call() {
         closed.instances().is_empty(),
         "denial must not submit guest work"
     );
-    assert_eq!(closed.packages().len(), 2);
+    assert!(closed.packages().is_empty(), "planning denial must not compile packages");
 
     let mut opened = kernel_with(loading_policy().allow_dependency_start());
     let enabled = drive_configure(&mut opened, requested).unwrap();
@@ -543,6 +541,7 @@ fn existing_reuse_is_denied_at_each_entry_and_stop_keeps_the_provider() {
     );
 
     let mut closed = kernel_with(loading_policy());
+    closed.register(&caller_dir).unwrap();
     let provider_receipt = drive_configure(
         &mut closed,
         config(
@@ -566,7 +565,7 @@ fn existing_reuse_is_denied_at_each_entry_and_stop_keeps_the_provider() {
         vec![candidate("leaf", "pkg.leaf", &[("dep", "keeper")])],
         &["keeper"],
     );
-    match reuse_config.assembly_request(&closed) {
+    match reuse_config.assembly_request(&closed, &[]) {
         Err(ManagementError::Kernel(error)) => {
             assert_denied(
                 &error,
@@ -616,6 +615,7 @@ fn existing_reuse_is_denied_at_each_entry_and_stop_keeps_the_provider() {
     assert_eq!(closed.instances().len(), 1);
 
     let mut generation = kernel_with(loading_policy());
+    generation.register(&caller_dir).unwrap();
     let started = drive_configure(
         &mut generation,
         config(
@@ -643,7 +643,7 @@ fn existing_reuse_is_denied_at_each_entry_and_stop_keeps_the_provider() {
         vec![candidate("leaf", "pkg.leaf", &[("dep", "keeper")])],
         &["keeper"],
     );
-    match reuse.assembly_request(&generation) {
+    match reuse.assembly_request(&generation, &[]) {
         Err(ManagementError::Kernel(error)) => {
             assert_denied(
                 &error,
@@ -692,7 +692,7 @@ fn existing_reuse_is_denied_at_each_entry_and_stop_keeps_the_provider() {
         vec![candidate("leaf", "pkg.leaf", &[("dep", "keeper")])],
         &[],
     )
-    .assembly_request(&generation)
+    .assembly_request(&generation, &[])
     {
         Err(ManagementError::TargetNotAllowed { target, .. }) => assert_eq!(target, "keeper"),
         other => panic!("grant_existing must not insert an AssemblyRequest entry, got {other:?}"),
@@ -771,6 +771,7 @@ fn existing_reuse_is_denied_at_each_entry_and_stop_keeps_the_provider() {
     }
 
     let mut opened = kernel_with(loading_policy().allow_existing_instances());
+    opened.register(&caller_dir).unwrap();
     let kept = drive_configure(
         &mut opened,
         config(
@@ -919,17 +920,35 @@ fn configure_rejects_incompatible_limits_before_package_registration() {
 }
 
 #[test]
-fn configure_reuses_directory_snapshot_while_register_stays_duplicate() {
+fn explicit_registered_snapshot_survives_but_unverified_index_reuse_is_rejected() {
     let dir = scratch("snapshot-reuse").join("pkg");
     write_package(&dir, &provider_toml("pkg.snap"), &component(""));
     let mut host = kernel_with(loading_policy());
     let original = host.register(&dir).unwrap();
     fs::write(dir.join("plugin.wasm"), b"replaced-with-garbage").unwrap();
+    let error = host.configure(config(
+        std::slice::from_ref(&dir),
+        &["indexed"],
+        vec![candidate("indexed", "pkg.snap", &[])],
+        &[],
+    )).unwrap_err();
+    let ManagementError::PackageLoadingFailed(report) = error else {
+        panic!("an unverified registration must not bypass indexed content validation");
+    };
+    assert!(report.registered.is_empty());
+    assert!(report.reused.is_empty());
+    assert_eq!(report.failures.len(), 1);
+    assert!(matches!(
+        &report.failures[0].error,
+        ManagementError::Collection(ostler::CollectionError::DigestMismatch(path))
+            if *path == dir.join("plugin.wasm")
+    ));
+    assert!(host.instances().is_empty());
 
     let enabled = drive_configure(
         &mut host,
         config(
-            std::slice::from_ref(&dir),
+            &[],
             &["snap"],
             vec![candidate("snap", "pkg.snap", &[])],
             &[],
@@ -958,7 +977,7 @@ fn configure_reuses_directory_snapshot_while_register_stays_duplicate() {
     fs::write(dir.join("plugin.toml"), b"not toml {{{").unwrap();
     let operation = host
         .configure(config(&[dir], &[], vec![], &[]))
-        .unwrap_or_else(|error| panic!("same directory must not be reread: {error}"));
+        .unwrap_or_else(|error| panic!("empty roots must not read deployment files: {error}"));
     assert!(
         format!("{operation:?}").contains("finished"),
         "{operation:?}"
@@ -973,9 +992,10 @@ fn configure_reuses_directory_snapshot_while_register_stays_duplicate() {
 }
 
 #[test]
-fn empty_roots_register_and_return_a_completed_empty_receipt() {
+fn empty_roots_skip_indexes_and_return_a_completed_empty_receipt() {
     let dir = scratch("empty-roots").join("failing");
     write_package(&dir, &provider_toml("pkg.fail"), &component("init-fail"));
+    fs::remove_file(dir.join("collection.toml")).unwrap();
     let (mut kernel, operation) = Kernel::builder()
         .policy(loading_policy())
         .config(config(std::slice::from_ref(&dir), &[], vec![], &[]))
@@ -985,7 +1005,7 @@ fn empty_roots_register_and_return_a_completed_empty_receipt() {
         format!("{operation:?}").contains("finished"),
         "empty roots must already be complete, not waiting for a poll: {operation:?}"
     );
-    assert_eq!(kernel.packages().len(), 1);
+    assert!(kernel.packages().is_empty(), "empty roots must not compile packages");
     assert!(kernel.instances().is_empty());
     let receipt = block_on(operation.wait()).unwrap();
     assert!(receipt.instances().is_empty());
@@ -994,6 +1014,10 @@ fn empty_roots_register_and_return_a_completed_empty_receipt() {
         kernel.instances().is_empty(),
         "a completed empty receipt must not have run init-fail"
     );
+    let preloaded = kernel.load_packages([&dir]);
+    assert!(preloaded.is_success(), "{preloaded:?}");
+    assert_eq!(preloaded.registered.len(), 1);
+    assert!(kernel.instances().is_empty(), "explicit preloading must not run init");
 
     let again = kernel.configure(config(&[], &[], vec![], &[])).unwrap();
     assert!(format!("{again:?}").contains("finished"), "{again:?}");
@@ -1009,10 +1033,15 @@ fn failed_prepare_drops_the_kernel_and_reported_ids_are_unusable() {
     let good = root.join("good");
     let bad = root.join("bad");
     write_package(&good, &provider_toml("pkg.good"), &component(""));
-    write_package(&bad, &provider_toml("pkg.bad"), b"not-a-component");
+    write_package(&bad, &provider_toml("pkg.bad"), &wat::parse_str("(component)").unwrap());
     let prepared = Kernel::builder()
         .policy(loading_policy())
-        .config(config(&[good, bad.clone()], &[], vec![], &[]))
+        .config(config(
+            &[good, bad.clone()],
+            &["good", "bad"],
+            vec![candidate("good", "pkg.good", &[]), candidate("bad", "pkg.bad", &[])],
+            &[],
+        ))
         .prepare();
     let ManagementError::PackageLoadingFailed(report) = prepared.unwrap_err() else {
         panic!("partial load must fail preparation");
@@ -1160,7 +1189,7 @@ fn existing_kernel_partial_load_keeps_good_artifact_then_starts_it() {
     let good = root.join("good");
     let bad = root.join("bad");
     write_package(&good, &provider_toml("pkg.good"), &component(""));
-    write_package(&bad, &provider_toml("pkg.bad"), b"not-a-component");
+    write_package(&bad, &provider_toml("pkg.bad"), &wat::parse_str("(component)").unwrap());
     let custom = Limits {
         fuel: 250_000,
         max_instances: 5,
@@ -1168,7 +1197,12 @@ fn existing_kernel_partial_load_keeps_good_artifact_then_starts_it() {
         ..Limits::default()
     };
     let mut host = Kernel::with_policy(custom.clone(), loading_policy()).unwrap();
-    let kept = match host.configure(config(&[good.clone(), bad.clone()], &[], vec![], &[])) {
+    let kept = match host.configure(config(
+        &[good.clone(), bad.clone()],
+        &["good", "bad"],
+        vec![candidate("good", "pkg.good", &[]), candidate("bad", "pkg.bad", &[])],
+        &[],
+    )) {
         Err(ManagementError::PackageLoadingFailed(report)) => {
             assert_eq!(report.registered.len(), 1);
             assert_eq!(report.failures.len(), 1);
@@ -1211,4 +1245,61 @@ fn existing_kernel_partial_load_keeps_good_artifact_then_starts_it() {
     );
     stop(&mut host, id).unwrap();
     assert_eq!(host.snapshot(id).unwrap().phase, Phase::Ended);
+}
+
+#[test]
+fn collection_and_selected_package_directories_require_separate_exact_grants() {
+    let root = scratch("collection-grants");
+    let package = root.join("child");
+    write_package(&package, &provider_toml("pkg.child"), &component(""));
+    let index = root.join("collection.toml");
+    fs::write(
+        &index,
+        ostler::build_collection_index(
+            &root, [PathBuf::from("child")], &ostler::CollectionLimits::default(),
+        ).unwrap(),
+    ).unwrap();
+    let requested = RuntimeConfig {
+        collections: vec![index.clone()],
+        roots: vec!["child".into()],
+        instances: vec![candidate("child", "pkg.child", &[])],
+        ..RuntimeConfig::default()
+    };
+    let collection = ostler::PluginCollection::read(
+        &index, &ostler::CollectionLimits::default(),
+    ).unwrap();
+    let mut child_only = kernel_with(BehaviorPolicy::default().allow_package_directory(&package));
+    for error in [
+        child_only.configure(requested.clone()).unwrap_err(),
+        requested.assembly_request(&child_only, std::slice::from_ref(&collection)).unwrap_err(),
+    ] {
+        let ManagementError::Kernel(error) = error else {
+            panic!("index directory authorization must precede index IO");
+        };
+        assert_denied(&error, "package directory loading", Some(root.to_str().unwrap()));
+    }
+    assert!(child_only.packages().is_empty());
+    let mut parent_only = kernel_with(BehaviorPolicy::default().allow_package_directory(&root));
+    let error = parent_only.configure(requested.clone()).unwrap_err();
+    let ManagementError::Assembly(AssemblyError::Kernel(error)) = error else {
+        panic!("an index-directory grant must not authorize its selected child");
+    };
+    assert_denied(&error, "package directory loading", Some(package.to_str().unwrap()));
+    assert!(parent_only.packages().is_empty());
+    assert!(parent_only.instances().is_empty());
+    let request = requested.assembly_request(&parent_only, &[collection]).unwrap();
+    match parent_only.assemble(request) {
+        Err(AssemblyError::Kernel(error)) => assert_denied(
+            &error, "package directory loading", Some(package.to_str().unwrap()),
+        ),
+        other => panic!("passing a host-read snapshot must not bypass child authorization: {other:?}"),
+    }
+    let mut allowed = kernel_with(
+        BehaviorPolicy::default()
+            .allow_package_directory(&root)
+            .allow_package_directory(&package),
+    );
+    let receipt = drive_configure(&mut allowed, requested).unwrap();
+    let id = receipt.instance("child").unwrap();
+    assert_eq!(call(&mut allowed, id, "record", b"exact").unwrap(), b"provider:1:exact");
 }

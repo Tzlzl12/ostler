@@ -4,7 +4,7 @@
 
 - `minimal`：保留低层单组件安装、激活、调用、停止的入门链路。
 - `interaction`：用编译期宿主策略授权行为，再读取运行时配置和目录插件包；源码不指定插件身份、包路径、启用根、候选或绑定。调用对象与方法也从参数取得。
-- `componentize`：第二层应用调用 `PluginPackager` 的薄 CLI 示例；输出固定的目录插件包，不执行插件、不下载安装。
+- `componentize`：第二层应用调用 `PluginPackager` 和 `build_collection_index` 的薄 CLI 示例；输出目录插件包及集合索引，不执行插件、不下载安装。
 - `profiler`：读取相同运行配置，展示宿主持有的生命周期快照；成功或准备失败后都能查看已有记录。
 
 正式 CLI 位于独立的 `kernel-cli` crate，使用方式见[根 README 的 CLI 章节](../README.md#cli)。这里的 examples 保留库 API 消费者定位；`componentize` 仍显式接收包目录，而正式 `kernel package` 默认直接输出当前目录的 `plugin.toml`、`plugin.wasm`，两者共享同一目录包格式。
@@ -46,16 +46,16 @@ scripts/cargo-safe run --features packaging --locked --example componentize -- e
 scripts/cargo-safe run --features packaging --locked --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_greeter.wasm target/example-packages/welcome
 ```
 
-第二个参数是包目录，不是组件文件名。`PluginPackager` 在目录内固定写入 `plugin.wasm` 和 `plugin.toml`，与 `Kernel::register(directory)` 使用同一套文件名和清单大小规则，无需复制或改名。`componentize` 只解析参数、调用 API 并打印产物目录，第二层应用可以换成自己的入口；启用宿主 `packaging` feature 即可使用，普通 guest SDK 不增加打包依赖。两个插件没有手写 plugin.toml；元数据缺失、重复、非法或编码后丢失会在写文件前报错，不回退到手写清单。默认组件上限取 `Limits::default().max_component_bytes`，可通过结构体字段对齐目标 Kernel。有效输出覆盖同名生成物，不修改其他文件；IO 失败可能留下部分输出，不承诺两文件原子发布，须完成后再登记或分发。全过程不执行插件，Kernel 目录登记仍只读取包、不负责生成或修改。
+第二个参数是包目录，不是组件文件名。`PluginPackager` 在目录内固定写入 `plugin.wasm` 和 `plugin.toml`；示例再用 `build_collection_index` 为当前包生成 `collection.toml`。两个插件没有手写 plugin.toml；元数据缺失、重复、非法或编码后丢失会在写包前报错，不回退到手写清单。集合索引记录精确清单、相对目录和最终组件 SHA-256，构建时校验外部与内嵌清单一致；生成 API 返回确定性 TOML，由宿主写盘。默认组件上限取 `Limits::default().max_component_bytes`。有效输出覆盖同名生成物，不修改其他文件；IO 失败可能留下部分输出，须完成后再登记或分发。全过程不执行插件。
 
 ### 4. 配置并运行多插件宿主
 
 [`runtime.toml`](runtime.toml) 是可选的可信宿主输入适配，不是插件自行提供的授权，也不是内核运行操作必须接受的配置。程序化宿主可直接构造 `AssemblyRequest`，不使用这个文件格式：
 
 ```toml
-packages = [
-    "../target/example-packages/welcome",
-    "../target/example-packages/formatter",
+collections = [
+    "../target/example-packages/welcome/collection.toml",
+    "../target/example-packages/formatter/collection.toml",
 ]
 roots = ["welcome"]
 
@@ -77,7 +77,7 @@ name = "formatter"
 package = { id = "example-uppercase", version = "0.1.0" }
 ```
 
-相对包路径按**该配置文件所在目录**解析，与启动宿主的工作目录无关。实例名和包目录名可以独立修改；包身份按清单 id 和精确 version 匹配，不猜名字、不选最新。
+相对集合索引路径按**该配置文件所在目录**解析，与启动宿主的工作目录无关。索引中的包路径相对索引目录。实例名和包目录名可以独立修改；包身份按清单 id 和精确 version 匹配，不猜名字、不选最新。索引目录和选中包目录分别需要精确授权，授权父目录不递归授权子包。
 
 ```sh
 scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
@@ -138,14 +138,14 @@ let policy = ostler::behavior_policy!("examples/host-policy.toml");
 
 ## 授权、绑定与失败
 
-- `packages` 是显式包来源，不扫描父目录或旁边目录。登记和编译不会启动插件，也不意味着已授权。
-- `instances` 是本次允许按需启动的候选；`roots` 指定必须启用的新实例。未选中的候选不启动，未列入的已登记包不参与选择。
+- `collections` 是显式索引来源，不扫描父目录或旁边目录。读取索引与清单规划不读取组件、不编译；仅准备选中包，验证最终字节的摘要和嵌入契约后编译。
+- `instances` 是本次允许按需启动的候选；`roots` 指定必须启用的新实例。未选中的候选不加载也不启动，未列入的包不参与选择。无集合时仍可明确引用已 `register` 的包；多个输入索引出现相同身份会拒绝，不按顺序覆盖。
 - 必需依赖只有一个合格候选才自动绑定；没有候选报缺失，多个候选报歧义，不按目录顺序猜测。
 - 在消费者的 `[[instances]]` 表中加入 `bindings = { uppercase = "formatter" }` 可明确选择。绑定名就是 provider 的依赖字段名，不是提供者插件名。目标必须在本次候选或 `allow_existing` 范围内；配置不合格就失败，不回退。
 - 长期宿主的 `allow_existing = ["keeper"]` 只是请求；还要程序在构造时允许复用，或在实例就绪后调用 `kernel.grant_existing(id)` 授予具体代际。授权不会传给同名新实例。复用者不属于本批 stop，本示例没有授予复用，也没有跨进程安装数据库。
-- 独立 `register` 拒绝同身份重复、允许不同版本并存。`configure` 对同一绝对目录复用已登记快照，不再读取已改/已删文件；不同目录的同身份不会偷偷替换。裸字节 install 保留同身份可重复安装，不占目录身份。
-- 批量登记逐项报告，**不是原子事务**。现有 Kernel 配置加载失败保留成功项但不提交激活；prepare 失败释放临时 Kernel，报告中的 ID 随之失效。错误包含失败路径和原因。
-- 文档允许 roots 缺少/为空；prepare/configure 此时只登记，返回完成的空回执，不执行插件。独立 assembly_request 仍拒绝空 roots。
+- 独立 `register` 拒绝同身份重复、允许不同版本并存。索引准备只复用已验证摘要与完整清单一致的制品；不同内容的同身份报冲突。同内容的不同授权目录可复用编译结果并保留全部来源。裸字节 install 保留同身份可重复安装，不占目录身份。
+- 批量登记与按需准备逐项报告，**不是原子事务**。现有 Kernel 准备失败保留成功项和复用项但不提交激活；Builder prepare 失败释放临时 Kernel，报告中的 ID 随之失效。错误包含失败路径和原因。
+- 文档允许 roots 缺少/为空；prepare/configure 校验参数后直接返回完成的空回执，不读索引、不编译、不执行插件。独立 `assembly_request(kernel, collections)` 是纯转换且仍拒绝空 roots。只需预加载时显式调用 `register` 或 `load_packages`。
 - 启用失败使用既有回滚，仅清理新批。成功后无论调用失败还是本地准入失败，都尝试 `stop_batch`；停止收集每项结果，不级联关闭外部消费者。持有失败的启用回执可以重试停止。
 - Kernel 和回执没有隐式 guest stop。prepare/configure 返回的 Operation 可在未开始时 cancel；丢等待观察者不取消，需继续驱动 Kernel。enable/stop_batch 仍是宿主轮询时推进的便利 future，不是后台执行器。
 

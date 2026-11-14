@@ -16,8 +16,8 @@ use super::{
 };
 use crate::{
     BindingTarget, Error, InstanceId, InstanceSpec, Limits, Operation, Result,
+    assembly::{ManifestNode, validate_manifest_graph},
     component::{Guest, Invocation},
-    manifest::validate_name,
     operation::Completion,
 };
 
@@ -302,94 +302,42 @@ struct Validated {
 
 /// Shared pure preflight for explicit activation and capability assembly.
 fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Validated> {
-    if specs.is_empty() {
-        return Err(Error::InvalidManifest("empty activation plan".into()));
-    }
-    let active = state
+    let active_names: BTreeSet<_> = state
         .instances
         .values()
         .filter(|entry| entry.phase != Phase::Ended)
-        .count();
-    if specs.len() > limits.max_instances.saturating_sub(active) {
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let remaining_instances = limits.max_instances.saturating_sub(active_names.len());
+    // Bound metadata materialization before cloning any artifact declarations.
+    if specs.len() > remaining_instances {
         return Err(Error::ResourceLimit("instances".into()));
     }
-    let mut names = BTreeMap::new();
-    let mut artifacts = Vec::new();
-    for (index, spec) in specs.iter().enumerate() {
-        validate_name(&spec.name)?;
-        if names.insert(spec.name.clone(), index).is_some()
-            || state
-                .instances
-                .values()
-                .any(|entry| entry.name == spec.name && entry.phase != Phase::Ended)
-        {
-            return Err(Error::DuplicateInstance(spec.name.clone()));
-        }
-        artifacts.push(
-            state
-                .artifacts
-                .get(&spec.artifact)
-                .cloned()
-                .ok_or(Error::UnknownArtifact)?,
-        );
-    }
-    let mut dependencies = vec![BTreeSet::new(); specs.len()];
-    for (index, spec) in specs.iter().enumerate() {
-        let manifest = &artifacts[index].manifest;
-        for alias in spec.bindings.keys() {
-            if !manifest.dependencies.contains_key(alias) {
-                return Err(Error::NotBound(alias.clone()));
+    let artifacts = specs
+        .iter()
+        .map(|spec| state.artifacts.get(&spec.artifact).cloned().ok_or(Error::UnknownArtifact))
+        .collect::<Result<Vec<_>>>()?;
+    let nodes: Vec<_> = specs
+        .iter()
+        .zip(&artifacts)
+        .map(|(spec, artifact)| ManifestNode {
+            name: &spec.name,
+            manifest: &artifact.manifest,
+            bindings: &spec.bindings,
+        })
+        .collect();
+    let order = validate_manifest_graph(
+        &nodes,
+        &active_names,
+        remaining_instances,
+        |id, capability| {
+            let entry = state.instances.get(&id).ok_or(Error::Revoked)?;
+            if entry.phase != Phase::Running {
+                return Err(Error::Revoked);
             }
-        }
-        for (alias, dependency) in &manifest.dependencies {
-            let Some(binding) = spec.bindings.get(alias) else {
-                if dependency.optional {
-                    continue;
-                }
-                return Err(Error::MissingDependency {
-                    instance: spec.name.clone(),
-                    alias: alias.clone(),
-                });
-            };
-            let compatible = match binding {
-                BindingTarget::Existing(id) => {
-                    let entry = state.instances.get(id).ok_or(Error::Revoked)?;
-                    if entry.phase != Phase::Running {
-                        return Err(Error::Revoked);
-                    }
-                    entry.manifest.provides_capability(&dependency.capability())
-                }
-                BindingTarget::Batch(name) => {
-                    let provider = *names.get(name).ok_or_else(|| Error::MissingDependency {
-                        instance: spec.name.clone(),
-                        alias: alias.clone(),
-                    })?;
-                    dependencies[index].insert(provider);
-                    artifacts[provider]
-                        .manifest
-                        .provides_capability(&dependency.capability())
-                }
-            };
-            if !compatible {
-                return Err(Error::Incompatible(dependency.id.clone()));
-            }
-        }
-    }
-    let mut order = Vec::new();
-    let mut remaining: BTreeSet<_> = (0..specs.len()).collect();
-    while let Some(index) = remaining.iter().copied().find(|index| {
-        dependencies[*index]
-            .iter()
-            .all(|provider| !remaining.contains(provider))
-    }) {
-        remaining.remove(&index);
-        order.push(index);
-    }
-    if !remaining.is_empty() {
-        return Err(Error::Cycle(
-            remaining.iter().map(|i| specs[*i].name.clone()).collect(),
-        ));
-    }
+            Ok(entry.manifest.provides_capability(capability))
+        },
+    )?;
     Ok(Validated { artifacts, order })
 }
 

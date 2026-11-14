@@ -2,12 +2,22 @@ mod support;
 
 use ostler::{
     AssemblyError, AssemblyPlan, AssemblyRequest, BindingTarget, Dependency, Error, InstanceSpec,
-    Kernel, Limits, Manifest, Phase, ProviderCandidate,
+    Kernel, Limits, ManagementError, Manifest, Phase, PluginSource, ProviderCandidate,
 };
 use support::*;
 
 fn kernel() -> Kernel {
     Kernel::new(Limits::default()).unwrap()
+}
+
+fn activate_plan(k: &mut Kernel, plan: AssemblyPlan) -> ostler::Result<Vec<ostler::InstanceId>> {
+    let names: Vec<_> = plan.starts().iter().map(|candidate| candidate.name.clone()).collect();
+    let operation = k.prepare_activation(plan).map_err(|error| match error {
+        ManagementError::Kernel(error) => error,
+        other => panic!("unexpected preparation error: {other:?}"),
+    })?;
+    let enabled = futures::executor::block_on(wait(k, operation))?;
+    Ok(names.iter().map(|name| enabled.instance(name).unwrap()).collect())
 }
 
 fn names(plan: &AssemblyPlan) -> Vec<&str> {
@@ -123,7 +133,7 @@ fn unique_candidate_call_updates_provider_log_and_count() {
     );
     assert!(plan.reused().is_empty());
     assert!(k.instances().is_empty());
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(k.snapshot(ids[0]).unwrap().name, "consumer");
     assert_eq!(k.snapshot(ids[1]).unwrap().name, "provider");
     assert_eq!(
@@ -171,7 +181,7 @@ fn multihop_stamp_reaches_middle_and_leaf_with_dependency_first_plan() {
         bound(&plan, "mid", "dep"),
         &BindingTarget::Batch("leaf".into())
     );
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(
         [ids[0], ids[1], ids[2]].map(|id| k.snapshot(id).unwrap().name),
         ["root".to_string(), "mid".to_string(), "leaf".to_string()]
@@ -235,15 +245,18 @@ fn shared_provider_starts_once_and_ids_follow_allow_start_not_topology() {
         bound(&plan, "right", "dep"),
         &BindingTarget::Batch("shared".into())
     );
-    let specs = plan.into_specs();
+    let starts = plan.starts();
     assert_eq!(
-        specs
+        starts
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
         vec!["left", "right", "shared"]
     );
-    let ids = activate(&mut k, specs).unwrap();
+    assert!(matches!(&starts[0].source, PluginSource::Artifact(id) if *id == left));
+    assert!(matches!(&starts[1].source, PluginSource::Artifact(id) if *id == right));
+    assert!(matches!(&starts[2].source, PluginSource::Artifact(id) if *id == shared));
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(k.snapshot(ids[0]).unwrap().name, "left");
     assert_eq!(k.snapshot(ids[1]).unwrap().name, "right");
     assert_eq!(k.snapshot(ids[2]).unwrap().name, "shared");
@@ -301,7 +314,7 @@ fn existing_provider_keeps_state_and_later_provider_does_not_rebind() {
         bound(&plan, "consumer", "dep"),
         &BindingTarget::Existing(old_id)
     );
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(ids.len(), 1);
     assert_eq!(
         call(&mut k, ids[0], "record", b"via").unwrap(),
@@ -633,7 +646,7 @@ fn optional_without_override_does_not_bind_or_start_provider() {
     assert_eq!(names(&plan), vec!["consumer"]);
     assert!(plan.starts()[0].bindings.is_empty());
     assert!(plan.reused().is_empty());
-    let id = activate(&mut k, plan.into_specs()).unwrap()[0];
+    let id = activate_plan(&mut k, plan).unwrap()[0];
     assert_eq!(call(&mut k, id, "resolve-alias", b"dep").unwrap(), b"none");
     assert!(absent(&k, "provider"));
     assert!(absent(&k, "other"));
@@ -689,7 +702,7 @@ fn explicit_optional_is_included_and_bad_override_does_not_fall_back() {
         bound(&plan, "consumer", "dep"),
         &BindingTarget::Batch("provider".into())
     );
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(
         call(&mut k, ids[0], "record", b"opt").unwrap(),
         b"provider:1:opt"
@@ -782,7 +795,7 @@ fn automatic_selection_excludes_self_and_explicit_self_bind_is_a_cycle() {
         bound(&plan, "caller", "dep"),
         &BindingTarget::Batch("other".into())
     );
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(
         call(&mut k, ids[0], "record", b"out").unwrap(),
         b"provider:1:out"
@@ -831,7 +844,7 @@ fn unselected_init_fail_missing_dependency_and_cycle_do_not_affect_planning() {
         .unwrap();
     assert_eq!(names(&plan), vec!["root"]);
     assert_eq!(plan.initialization_order(), ["root".to_string()].as_slice());
-    let root_id = activate(&mut k, plan.into_specs()).unwrap()[0];
+    let root_id = activate_plan(&mut k, plan).unwrap()[0];
     assert_eq!(k.snapshot(root_id).unwrap().phase, Phase::Running);
     for name in ["needy", "boom", "x", "y"] {
         assert!(absent(&k, name), "{name}");
@@ -885,7 +898,7 @@ fn assemble_does_not_run_init_or_reserve_a_name() {
         b"provider:1:alive"
     );
     assert!(absent(&k, "boom"));
-    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    let error = activate_plan(&mut k, plan).unwrap_err();
     assert_eq!(
         error,
         Error::ActivationFailed {
@@ -940,7 +953,7 @@ fn stopped_provider_fails_the_frozen_plan_without_reselection() {
     assert_eq!(plan.reused(), &[first_id]);
     assert_eq!(names(&plan), vec!["consumer"]);
     stop(&mut k, first_id).unwrap();
-    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    let error = activate_plan(&mut k, plan).unwrap_err();
     assert_eq!(error, Error::Revoked);
     assert_eq!(k.snapshot(first_id).unwrap().phase, Phase::Ended);
     assert_eq!(k.snapshot(second_id).unwrap().phase, Phase::Running);
@@ -973,7 +986,7 @@ fn occupied_name_fails_the_frozen_plan_without_reselection() {
         call(&mut k, occupant, "record", b"mine").unwrap(),
         b"provider:1:mine"
     );
-    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    let error = activate_plan(&mut k, plan).unwrap_err();
     assert_eq!(error, Error::DuplicateInstance("taken".into()));
     assert_eq!(k.snapshot(occupant).unwrap().phase, Phase::Running);
     assert_eq!(call(&mut k, occupant, "log", b"").unwrap(), b"mine\n");
@@ -1034,7 +1047,7 @@ fn assembled_batch_rollback_preserves_the_old_provider() {
         plan.initialization_order(),
         ["bridge".to_string(), "failing".to_string()].as_slice()
     );
-    let error = activate(&mut k, plan.into_specs()).unwrap_err();
+    let error = activate_plan(&mut k, plan).unwrap_err();
     assert_eq!(
         error,
         Error::ActivationFailed {
@@ -1161,7 +1174,7 @@ fn reused_ids_are_deduped_and_only_referenced_providers_are_listed() {
     assert_eq!(plan.reused(), expected.as_slice());
     assert!(!plan.reused().contains(&c_id));
     assert_eq!(names(&plan), vec!["dual"]);
-    let id = activate(&mut k, plan.into_specs()).unwrap()[0];
+    let id = activate_plan(&mut k, plan).unwrap()[0];
     assert_eq!(
         call(&mut k, id, "resolve-alias", b"dep").unwrap(),
         b"provider:1:via-resolve"
@@ -1219,7 +1232,7 @@ fn exact_version_does_not_select_a_newer_provider() {
         bound(&plan, "consumer", "dep"),
         &BindingTarget::Batch("current".into())
     );
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(
         call(&mut k, ids[0], "record", b"exact").unwrap(),
         b"provider:1:exact"
@@ -1275,7 +1288,7 @@ fn assemble_counts_selected_instances_and_activate_rechecks_remaining_quota() {
         b"provider:1:hold"
     );
     assert_eq!(
-        activate(&mut k, plan.into_specs()).unwrap_err(),
+        activate_plan(&mut k, plan).unwrap_err(),
         Error::ResourceLimit("instances".into())
     );
     for name in ["root", "provider", "spare", "extra"] {
@@ -1320,7 +1333,7 @@ fn consumer_init_records_on_batch_ready_provider() {
         plan.initialization_order(),
         ["provider".to_string(), "consumer".to_string()].as_slice()
     );
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let ids = activate_plan(&mut k, plan).unwrap();
     assert_eq!(k.snapshot(ids[0]).unwrap().name, "consumer");
     assert_eq!(k.snapshot(ids[1]).unwrap().name, "provider");
     assert_eq!(k.snapshot(ids[0]).unwrap().phase, Phase::Running);
@@ -1331,4 +1344,47 @@ fn consumer_init_records_on_batch_ready_provider() {
         1u32.to_le_bytes()
     );
     assert_eq!(call(&mut k, ids[0], "log", b"").unwrap(), b"");
+}
+
+#[test]
+fn frozen_plan_with_implicit_dependency_is_scoped_to_its_original_kernel() {
+    let mut owner = kernel();
+    let provider = owner.install(provider_manifest("provider"), &component("")).unwrap();
+    let consumer = owner.install(consumer_manifest("consumer", false), &component("forward")).unwrap();
+    let plan = owner.assemble(
+        AssemblyRequest::new(["consumer"])
+            .allow_start(spec("consumer", consumer))
+            .allow_start(spec("provider", provider)),
+    ).unwrap();
+    assert_eq!(names(&plan), ["consumer", "provider"]);
+    let mut other = kernel();
+    assert!(matches!(
+        other.prepare_activation(plan),
+        Err(ManagementError::Assembly(AssemblyError::ForeignKernel))
+    ));
+    assert!(owner.instances().is_empty());
+    assert!(other.instances().is_empty());
+}
+
+#[test]
+fn queued_activation_revalidates_a_previously_running_provider() {
+    let mut k = kernel();
+    let provider = k.install(provider_manifest("provider"), &component("")).unwrap();
+    let provider_id = activate(&mut k, vec![spec("provider", provider)]).unwrap()[0];
+    let consumer = k.install(consumer_manifest("consumer", false), &component("forward")).unwrap();
+    let plan = k.assemble(
+        AssemblyRequest::new(["consumer"])
+            .allow_start(spec("consumer", consumer))
+            .allow_existing(provider_id),
+    ).unwrap();
+    // Stop is queued, not yet executed: synchronous preparation sees a valid graph.
+    let stopping = k.stop(provider_id).unwrap();
+    let activation = k.prepare_activation(plan).unwrap();
+    assert_eq!(k.snapshot(provider_id).unwrap().phase, Phase::Running);
+    let (_, stopped, activated) = futures::executor::block_on(async {
+        futures::join!(k.drive(), stopping.wait(), activation.wait())
+    });
+    assert!(stopped.is_ok());
+    assert_eq!(activated.unwrap_err(), Error::Revoked);
+    assert!(absent(&k, "consumer"));
 }

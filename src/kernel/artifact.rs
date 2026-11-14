@@ -1,7 +1,5 @@
 //! Artifact identity, synchronous registration, and declaration queries.
 
-use std::path::PathBuf;
-
 use wasmtime::component::Component;
 
 use super::Kernel;
@@ -21,19 +19,17 @@ pub struct ArtifactId {
 pub(crate) struct Artifact {
     pub(crate) manifest: Manifest,
     pub(super) component: Component,
-    // Only explicit directory registration occupies a package identity.
-    pub(crate) directory: Option<PathBuf>,
 }
 
 impl Kernel {
     /// Validate and compile bytes, without executing the component. This is a
     /// synchronous admission boundary; compilation is not covered by guest fuel.
     pub fn install(&mut self, manifest: Manifest, bytes: &[u8]) -> Result<ArtifactId> {
-        self.install_with_directory(manifest, bytes, None, &self.shared.profile.clone())
+        self.install_profiled(manifest, bytes, &self.shared.profile.clone())
     }
 
-    pub(crate) fn install_with_directory(
-        &mut self, manifest: Manifest, bytes: &[u8], directory: Option<PathBuf>,
+    pub(crate) fn install_profiled(
+        &mut self, manifest: Manifest, bytes: &[u8],
         profile: &ProfileContext,
     ) -> Result<ArtifactId> {
         let guard = profile.begin(ProfilePhase::Install);
@@ -62,7 +58,6 @@ impl Kernel {
                 Artifact {
                     manifest,
                     component,
-                    directory,
                 },
             );
             Ok(id)

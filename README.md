@@ -121,7 +121,7 @@ scripts/cargo-safe run --locked --example minimal
 
 1. `Kernel::new(Limits)` 创建宿主。
 2. `install(manifest, component_bytes)` 校验声明、ABI 和 imports，并编译组件；不执行插件。
-3. `assemble(AssemblyRequest)` 按授权候选生成完整绑定计划，再 `activate(plan.into_specs())` 入队；也可直接 `activate(Vec<InstanceSpec>)` 显式指定全部绑定。
+3. `assemble(AssemblyRequest)` 按授权候选生成完整绑定计划，再 `prepare_activation(plan)` 只准备选中组件并提交激活；也可直接 `activate(Vec<InstanceSpec>)` 显式指定已安装制品及全部绑定。
 4. 应用驱动 `kernel.drive().await` 或在自己的主循环中调用 `kernel.poll(cx)`，再读取操作的 `wait().await` 结果。
 5. `capability(id, name)` 获取宿主调用句柄，`submit(handle, method, bytes)` 入队普通请求，同样由宿主驱动执行。
 6. 显式停止消费者，再停止提供者。`stop` 不隐式级联。
@@ -130,7 +130,7 @@ scripts/cargo-safe run --locked --example minimal
 
 ### 运行时装配
 
-启用根、候选实例及允许复用的 ID 都可以来自运行时输入；宿主无需在源码中预先知道两个插件之间的依赖边。以下是库调用片段，`allowed_new_instances` 是宿主允许启动的 `InstanceSpec` 集合，不是所有已安装制品的隐式授权：
+启用根、候选实例及允许复用的 ID 都可以来自运行时输入；宿主无需在源码中预先知道两个插件之间的依赖边。以下是库调用片段，`allowed_new_instances` 是宿主允许启动的 `InstanceCandidate` 集合，不是所有已安装制品的隐式授权；候选来源可以是已安装 `ArtifactId`，也可以是集合中的 `PackageRef`。已准备的 `InstanceSpec` 也能转换为制品来源候选。
 
 ```rust
 use ostler::AssemblyRequest;
@@ -144,16 +144,16 @@ for id in allowed_running_providers {
 }
 let plan = kernel.assemble(request)?;
 // 可先检查 plan.starts()、reused()、initialization_order()，再决定执行。
-let activation = kernel.activate(plan.into_specs())?;
+let activation = kernel.prepare_activation(plan)?;
 kernel.drive().await;
-let ids = activation.wait().await?;
+let enabled = activation.wait().await?;
 ```
 
 - 选择只来自本次 allowlist；安装不等于授权。`allow_start` 的候选只有被根或依赖选中才启动，`allow_existing` 只复用 Running 实例。此授权是可信宿主的装配策略，不是 OS 沙箱或全局动态撤权系统。
 - 必需依赖按能力名及精确版本选择：唯一候选自动绑定；缺失返回 `AssemblyError::MissingProvider`；多个候选返回含名称和目标的 `AmbiguousProvider`。自动选择排除实例自身。
-- `InstanceSpec::bind` 仍可显式覆盖；目标必须在同一请求授权范围内，配置无效直接报错，不偷偷选另一个。未显式绑定的可选依赖保持缺席，不自动拉起其他插件。
-- `assemble` 不执行 guest、不创建实例或预约名字。所有候选身份与覆盖声明需有效；只有被选中的新实例会继续展开依赖、检查环及数量。
-- `starts()` 保持入选候选的 `allow_start` 插入顺序，`activate` 返回 ID 同序；`initialization_order()` 是依赖先行顺序。消费计划前按需保存名称映射和清理顺序；停止仍用原 `stop`，共享旧提供者不属于本批清理对象。
+- `InstanceCandidate::bind` 可显式覆盖；目标必须在同一请求授权范围内，配置无效直接报错，不偷偷选另一个。未显式绑定的可选依赖保持缺席，不自动拉起其他插件。低层 `InstanceSpec::bind` 继续服务显式激活。
+- `assemble` 不读文件、不编译组件、不执行 guest、不创建实例或预约名字。所有候选身份与覆盖声明需有效；只有被选中的新实例会继续展开依赖、检查环及数量。
+- `starts()` 保持入选候选的 `allow_start` 插入顺序；`initialization_order()` 是依赖先行顺序。准备按来源去重，不把同一制品的多个实例合并；`EnabledPlugins` 保留名称映射、实际复用项和逆序停止依据。
 - 计划已确定的绑定不会因后来安装插件而重选；执行前仍校验实时状态，提供者已停止、名字占用或额度不足会失败。它不是一次保证成功的资源预约。
 - `artifact_manifest(id)`、`instance_manifest(id)` 返回权威清单的拥有副本；修改副本不修改内核。Ended 实例清单仅在其历史尚保留时可查，查到不表示可用。
 
@@ -179,10 +179,55 @@ let registered = kernel.register(package.directory())?;
 
 输出目录固定含 `plugin.toml` 和 `plugin.wasm`，不开放各自路径或文件名配置；`package.manifest()` 可查看生成身份。打包前验证嵌入清单、组件编码后的清单一致性及输出大小，失败时尚未写入目录；该大小限制不约束输入读取、编码 CPU 或宿主分配。有效输出覆盖同名文件，不触碰其他文件；两文件写入不保证原子发布，IO 失败可能留下部分输出，须完成打包后再登记／分发。实际 Kernel 仍检查其限额、ABI 和加载授权。`packaging` 不需要运行中的 Kernel，不调用 Cargo、不执行 guest；只消费包的应用无需启用它。
 
+#### 部署集合与按需加载
+
+`plugins.toml` 是一次明确部署的完整清单，不是根据修改时间猜测有效性的缓存：
+
+```text
+plugins/
+├── plugins.toml
+└── packages/
+    ├── counter-2.3.1/
+    │   ├── plugin.toml
+    │   └── plugin.wasm
+    └── report-1.0.0/
+        ├── plugin.toml
+        └── plugin.wasm
+```
+
+`build_collection_index(root, relative_package_directories, &CollectionLimits)` 逐包有界读取明确给出的目录，比较外部清单与最终组件内嵌清单，计算 SHA-256，返回确定性 TOML，不写盘或创建 Kernel。部署者将结果与完整包目录一起发布；包内容不原地修改，版本切换、旧目录保留和删除均不由 Kernel 自动管理。
+
+`PluginCollection::read(index_path, &CollectionLimits)` 只读取索引，固定集合根目录并校验格式版本、身份、相对路径、摘要格式和嵌套 Manifest。它不读取各包 TOML 或 Wasm，不证明依赖完整、ABI 有效或实际可启动。`collection.package(&PackageId)` 精确查询并返回绑定此快照的 `PackageRef`，不是提前分配的 `ArtifactId`。
+
+```rust
+use ostler::{AssemblyRequest, CollectionLimits, InstanceCandidate, PackageId, PluginCollection};
+
+let collection = PluginCollection::read("plugins/plugins.toml", &CollectionLimits::default())?;
+let package = collection.package(&PackageId {
+    id: "example:counter".into(),
+    version: "2.3.1".parse()?,
+})?;
+let request = AssemblyRequest::new(["counter"])
+    .allow_start(InstanceCandidate::new("counter", package));
+let plan = kernel.assemble(request)?;
+let startup = kernel.prepare_activation(plan)?; // 同步校验选中内容、编译并提交
+kernel.drive().await;
+let enabled = startup.wait().await?;
+let stopped = kernel.stop_batch(&enabled).await;
+if !stopped.is_success() {
+    return Err(format!("partial stop failures: {:?}", stopped.results).into());
+}
+```
+
+准备只加载选中包，不回读子 `plugin.toml`；摘要验证、内嵌声明比较与编译使用同一次读取的字节。合法索引中的无关组件即使缺失或损坏，也不影响本次启动。索引不授予权限；准备先按本次请求来源授权，再考虑复用已验证制品。同一插件 ID 和实现版本出现不同内容时拒绝，不因目录顺序或旧制品存在而自动替换。
+
+集合索引默认最多 8 MiB、1024 个条目；生成时组件读取默认 4 MiB，可通过 `CollectionLimits` 调整。执行时组件仍受实际 Kernel 大小限制，未选择条目不占制品额度。相对路径禁止绝对路径和父目录跳转；路径必须可信稳定，SHA-256 不等于签名，也不构成文件系统沙箱。
+
+
 宿主配置示例（路径相对于该配置文件）：
 
 ```toml
-packages = ["./packages/greeter", "./packages/uppercase"]
+collections = ["./plugins/plugins.toml"]
 roots = ["welcome"]
 
 [limits]
@@ -227,20 +272,20 @@ if !stopped.is_success() {
 ```
 
 - **只登记无需根或配置对象**：直接 `kernel.load_packages(paths)` 即可；受限 Kernel 会先检查目录授权。它逐项返回报告，没有外层 Result；`register(path)` 是单项可失败入口，均不启动实例。
-- `RuntimeConfig` 可只含 `packages`，允许 roots 缺少/为空。Builder / `configure` 此时只登记，返回已完成的空启动回执；独立 `assembly_request` 仍要求非空根。语法、未知字段、重复名及非法名称严格检查。
-- 输入转换只查询现有登记和运行快照，不读取或登记文档里的 `packages`。需要检查计划时使用 `kernel.assemble(config.assembly_request(&kernel)?)`；也可完全不使用此文件格式，直接构造现有 `AssemblyRequest`。
-- `packages` 只是读取来源；`instances` 才是本次允许按需启动的新候选，未选候选不启动。登记包不意味着授权，插件自己的清单不能授予权限。
-- **两种安装入口不混同**：目录 `register` 按 id 和精确版本拒绝重复，不同版本可并存，不选择“最新”；裸字节 `install` 保留可重复清单身份的原有行为，不占用目录身份，也不出现在包查询中。
-- `register` 后读取的是快照，修改磁盘文件不会更新已有制品。`packages()` 按包身份排序，`package(&PackageId)` 只查确切的目录登记，不表示实例已就绪。
+- `RuntimeConfig` 使用显式 `collections` 索引路径，不接受旧 `packages` 字段，不通过目录内容猜测来源类型。roots 缺少/为空时，Builder / `configure` 在输入及限额校验后返回空启动回执，不读取索引或编译组件；需要预加载时显式调用 `register/load_packages`。
+- `assembly_request(&kernel, &collections)` 只将已经读取的集合快照、实例选择和绑定转换为候选，不执行文件 IO。集合中的精确包身份可直接参与规划；无集合时仍可引用宿主已经显式登记的包。输入集合重复身份报错，不按顺序选第一个。
+- `collections` 只是候选声明来源；`instances` 才是本次允许启动的候选，未选组件不加载。读取集合是宿主显式 IO 辅助，不携带 Kernel 授权；库主动读取配置索引和加载选中子包时分别检查来源权限。
+- **两种安装入口不混同**：目录 `register` 按 id 和精确版本拒绝重复，不同版本可并存；裸字节 `install` 保留宿主直接提供声明的行为，不强制 SDK 内嵌元数据，不占用包登记身份。集合准备必须额外验证摘要与内嵌声明，不能把原始安装当成已验证的包缓存。
+- `register` 后读取的是登记快照，不自动刷新磁盘文件。`packages()` / `package(&PackageId)` 不表示实例已就绪；同内容来自多个目录时保留全部真实登记来源，`PackageInfo::directories()` 可查询。集合快照和计划不随着索引文件替换而刷新。
 - `allow_existing = ["keeper"]` 表达复用请求，转换时固定为 Running 实例的代际 ID，不是自我授权。受限 Kernel 还需程序用 `kernel.grant_existing(id)` 授予具体就绪 ID，或构造时用 `allow_existing_instances()` 允许复用；装配及直接 activate 都检查。`bindings` 显式选择本次请求范围内的新／旧实例，不合格不回退。
-- `RuntimeConfig::read(path)` 把相对包路径解析到给定配置文件的父目录；`parse(text)` 保留原路径，后续相对 IO 按调用时工作目录解释。所有来源都是显式列表，不扫描相邻目录。
+- `RuntimeConfig::read(path)` 把相对集合索引路径解析到给定配置文件的父目录；`parse(text)` 保留原路径，后续显式 IO 按调用时工作目录解释。所有来源都是明确列表，不扫描相邻目录。
 - 目录登记同步读盘、校验和编译，不运行 guest。批量登记**不是原子事务**，成功项保留，必须检查失败；不复制、修改或删除包，也不保存安装数据库。
-- `configure(config)` 统一处理已存在 Kernel 的参数兼容性、包登记、装配与提交，返回 `Operation<EnabledPlugins>` 而不驱动。同绝对目录复用已登记快照，不再读取文件；独立 `register` 仍拒绝重复身份，不同目录的同身份也不会被偷偷替换。
-- 配置加载失败返回 `PackageLoadingFailed(report)`，已有 Kernel 保留成功登记且不提交激活；新建 prepare 失败则释放尚未执行 guest 的临时 Kernel，报告中的 ID 不再可用。后续装配失败也不承诺回滚制品登记。
-- `enable(AssemblyRequest)` / `stop_batch(&EnabledPlugins)` 便捷 future 在宿主轮询时驱动 Kernel，也会推进其他已排队工作，不创建后台线程或绑定执行器。低层 `assemble` / `activate` / `stop(id)` / `poll` / `drive` 保留，未强制经过文件文档。
+- `configure(config)` 统一处理已有 Kernel 的参数兼容性、集合读取、清单规划、选中包准备与提交，返回 `Operation<EnabledPlugins>` 而不驱动；不再先编译所有来源。计划执行时复核所属 Kernel、授权、绑定、名称和容量，不自动改选提供者。
+- 准备失败保留已有 Kernel 中成功新增的制品，并报告本次新增、复用及失败项；加载完成后的复验/提交失败也携带准备报告。Builder 失败则释放临时 Kernel，报告 ID 仅供诊断。所有选中制品准备完成前不提交激活；随后激活失败仍使用原有批次清理。
+- `enable(AssemblyRequest)` 在宿主首次轮询时执行相同规划和同步准备，再驱动激活；可能发生文件 IO 和编译，不创建后台线程或绑定执行器。`prepare_activation` 返回 Operation 时准备已完成，取消只取消尚未开始的 guest 激活，不撤销已编译制品。低层 `activate(Vec<InstanceSpec>)` 始终不做包 IO 或编译。
 - 提交后丢 future 不取消工作；可继续驱动并通过实例快照恢复管理。停止 future 丢弃时尚未提交的后续停止不会自动补发，可持回执重试。
 - 启用回执只记录本批新实例和实际复用信息。`stop_batch` 按本批逆初始化顺序逐项尝试并报告结果，不停止复用提供者或外部消费者，不隐式级联。回执 Drop 不停止。
-- 清单／配置文件各最多 64 KiB，组件按 Kernel 大小限制读取；只接受普通文件，符号链接遵循操作系统规则。宿主应提供可信、稳定的本地路径：没有两文件原子快照、签名验证、恶意文件替换防护或文件系统沙箱承诺。
+- 单包清单／运行配置文件各最多 64 KiB，集合使用独立的读取预算，组件按实际 Kernel 大小限制读取；只接受普通文件，符号链接遵循操作系统规则。宿主应提供可信、稳定的本地路径：没有签名验证、恶意并发文件替换防护或文件系统沙箱承诺。
 
 ### 程序与文件的配置职责
 
@@ -251,7 +296,7 @@ if !stopped.is_success() {
 - 目录授权按捕获的绝对路径精确匹配，不 canonicalize、不扫描，不承诺符号链接隔离或 OS 文件沙箱。相对 grant 在构造 Kernel 时固定；目录登记也固定为绝对路径。
 - 自动依赖许可约束装配额外加入的非根新实例：即使显式 bind 到它，未列 root 仍需许可。两个实例都在 roots，或宿主直接提交完整 `activate(specs)`，不属于自动补充启动。Existing 必须独立获准。驱动、清理及在途调用不会被启动策略阻断。
 - `config_file(path)` 由库在 prepare 中读取，并检查行为许可；`.config(RuntimeConfig)` 接受宿主原生值，不读取配置文件。独立 `RuntimeConfig::read` 是宿主显式 IO 辅助，不是全进程的权限沙箱。两种来源不能同时提供，冲突直接报错、不回退。
-- 宿主可把 RuntimeConfig 作为自己配置系统的字段反序列化，然后通过 `.config(value)` 接入。内存值若含相对包路径，宿主应先按自己文件的位置解析；本库在准备时捕获路径，不在 guest 执行时重新解释。
+- 宿主可把 RuntimeConfig 作为自己配置系统的字段反序列化，然后通过 `.config(value)` 接入。内存值若含相对集合路径，宿主应先按自己文件的位置解析；本库在准备时固定路径，不在 guest 执行时重新解释。
 - `config.resolve_limits()` 使用库默认并接受合法参数；高级宿主可用 `resolve_limits_with(&defaults, Option<&LimitAllowance>)`。Builder 的 `.limits(defaults)` / `.limit_allowance(policy)` 也都是可选项，不是普通宿主的必填表。
 - `None` 表示没有附加参数策略；`Some(LimitAllowance::default())` 则拒绝所有显式请求。选用策略后，显式值即使等于默认也要批准，超限报错不截断；缺省保留完整默认值，包括 Duration 亚毫秒精度。
 - `Kernel::limits()` 查询实际执行值。已有 Kernel 的 `configure` 以当前值为省略基准，显式请求核准后若不同就报 `RequiresNewKernel`，在任何包文件读取前失败；不会忽略参数或在线修改全局限额。独立的 `assembly_request` / `enable` 仍不暗中应用参数。
@@ -331,7 +376,7 @@ for record in &snapshot.completed {
 - `.profiler(...)` 不改变 Builder 默认拒绝行为的策略；需要读文件、加载目录或补充依赖时仍须 `.policy(...)` 授权。`Kernel::new` / `with_policy` 保持原有不采集行为。
 - 覆盖 prepare/configure、Engine 创建、文件读取与校验、编译/ABI、装配候选与依赖展开/图校验、激活执行前复核、每实例启动总历时及实例化/init、Ready/Publish 标记、回滚与停止总量。InstanceStart 结束于 Ready，不含等待本批统一发布的时间。编译只归属制品，init 归属实例代际；阶段失败不会把此前已成功阶段改成失败。目录快照复用标记为 Reused，不伪造一次零耗时编译。
 - **全部是单调时钟历时，不是 CPU、guest 自身时间或纯内核开销。** QueueWait 是提交到首次推进（或驱动处理取消），含宿主尚未驱动的时间。异步阶段含再次轮询前的间隔、其他工作的交错和依赖调用。父阶段包含子阶段，不直接累加；Ready/Binding 是标记，不作为性能分项求和。
-- session 区分构造尝试，包括构造失败；operation 分组真实连续操作。parent 表示时间包含；submitted_by 表示异步工作的提交来源，提交阶段可以先结束。低层 assemble().into_specs() 再 activate 不推测来源关联。Binding 的 Candidate 是计划名称，Instance 是解析后的代际 ID，不等于该提供者属于本批清理对象。
+- session 区分构造尝试，包括构造失败；operation 分组真实连续操作。parent 表示时间包含；submitted_by 表示异步工作的提交来源，提交阶段可以先结束。清单规划按候选名称记录，不为尚未编译的包伪造 ArtifactId。Binding 的 Candidate 是计划名称，Instance 是解析后的代际 ID，不等于该提供者属于本批清理对象。
 - `Profiler` 是可克隆的宿主持有句柄，不是另一个 Manager。可共享给多个 Kernel，记录带 session 及可用的 kernel/制品/实例身份。失败临时 Kernel 或 Ended 诊断被释放后，这些身份只供诊断，不能保证再次查询对象成功。
 - 活动记录和完成记录分别按 ProfileOptions 有界（默认 64 / 256）。活动满则丢弃新记录并累计 dropped；完成满则淘汰最旧完成记录并累计 evicted；零容量合法。字符串标签最多 128 UTF-8 字节，不采集业务载荷、配置全文、完整路径或错误消息，错误详情仍通过原操作结果取得。父记录可能已淘汰，非零丢失计数表示报告可能不完整。
 - snapshot 是独立副本，完成项按结束顺序排列，不是增量游标；宿主自行轮询。采集与复制使用短互斥锁，不调用宿主回调、不安装全局 subscriber、不另建后台线程，但并非无锁或硬实时。每个入队操作另持有固定大小的观测上下文，不能用记录容量替代入口节流。

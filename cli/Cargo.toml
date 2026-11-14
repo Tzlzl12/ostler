@@ -18,3 +18,4 @@ serde_json = "1"
 [dev-dependencies]
 toml = "1"
 wit-component = "=0.263.0"
+wasm-encoder = "=0.263.0"

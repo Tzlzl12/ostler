@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::RuntimeConfig;
 use crate::{
-    EnabledPlugins, Kernel, ManagementError, Operation,
+    CollectionLimits, EnabledPlugins, Kernel, ManagementError, Operation, PluginCollection,
     profiler::{ProfileContext, ProfilePhase},
 };
 
@@ -12,9 +12,12 @@ impl Kernel {
     /// Apply runtime choices to this existing owner and submit, but do not drive.
     ///
     /// Explicit parameter changes require a new Kernel and fail before package IO.
-    /// Omitted parameters keep this Kernel's values. Registrations can partially
-    /// succeed; a load report is returned on failure and no activation is submitted.
-    /// The same directory reuses its registered snapshot, never hot-reloads it.
+    /// Omitted parameters keep this Kernel's values. Only selected packages are
+    /// prepared; partial preparation is reported and submits no activation.
+    /// Empty roots complete without reading collection indexes or components.
+    /// Index IO requires its supplied parent directory to be authorized; request
+    /// conversion also checks the snapshot's canonical index directory. A grant
+    /// for either index directory never recursively authorizes child packages.
     pub fn configure(
         &mut self, config: RuntimeConfig,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
@@ -31,10 +34,6 @@ impl Kernel {
             if effective != self.shared.limits {
                 return Err(ManagementError::RequiresNewKernel);
             }
-            let loaded = self.load_configuration_packages(&config.packages, context);
-            if !loaded.is_success() {
-                return Err(ManagementError::PackageLoadingFailed(Box::new(loaded)));
-            }
             if config.roots.is_empty() {
                 return Ok(self.enqueue_activation(
                     Vec::new(),
@@ -46,7 +45,24 @@ impl Kernel {
                     context,
                 )?);
             }
-            let request = config.assembly_request(self)?;
+            let collection_limits = CollectionLimits::default();
+            let collections = config
+                .collections
+                .iter()
+                .map(|index| {
+                    let absolute = std::path::absolute(index).map_err(|source| {
+                        ManagementError::Io {
+                            path: index.clone(),
+                            source,
+                        }
+                    })?;
+                    self.authorize_package_directory(
+                        absolute.parent().expect("an absolute index path has a parent"),
+                    )?;
+                    Ok(PluginCollection::read(&absolute, &collection_limits)?)
+                })
+                .collect::<Result<Vec<_>, ManagementError>>()?;
+            let request = config.assembly_request(self, &collections)?;
             self.enqueue_assembly_profiled(request, context)
         })
     }

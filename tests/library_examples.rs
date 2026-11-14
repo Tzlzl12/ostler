@@ -203,7 +203,7 @@ fn examples_build_components_and_print_the_documented_stdout() {
     fs::create_dir_all(&cfg).unwrap();
     fs::write(
         cfg.join("auto.toml"),
-        "packages = [\"../pkgs/greeter\", \"../pkgs/upper\"]\n\
+        "collections = [\"../pkgs/greeter/collection.toml\", \"../pkgs/upper/collection.toml\"]\n\
 roots = [\"front-door\"]\n\
 \n\
 [[instances]]\n\
@@ -217,7 +217,7 @@ package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
     .unwrap();
     fs::write(
         cfg.join("explicit.toml"),
-        "packages = [\"../pkgs/greeter\", \"../pkgs/upper\"]\n\
+        "collections = [\"../pkgs/greeter/collection.toml\", \"../pkgs/upper/collection.toml\"]\n\
 roots = [\"entry\"]\n\
 \n\
 [[instances]]\n\
@@ -234,7 +234,7 @@ package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
     fs::create_dir_all(&cwd).unwrap();
     fs::write(
         cfg.join("above-old-cap.toml"),
-        "packages = [\"../pkgs/greeter\", \"../pkgs/upper\"]\n\
+        "collections = [\"../pkgs/greeter/collection.toml\", \"../pkgs/upper/collection.toml\"]\n\
 roots = [\"entry\"]\n\
 [limits]\n\
 max_instances = 129\n\

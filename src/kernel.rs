@@ -108,6 +108,7 @@ impl Kernel {
                     kernel,
                     serial: 0,
                     artifacts: BTreeMap::new(),
+                    packages: BTreeMap::new(),
                     instances: BTreeMap::new(),
                     history: VecDeque::new(),
                 }),

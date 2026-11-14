@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, OnceLock},
 };
@@ -12,6 +12,48 @@ use ostler::{
     ProvidedCapability,
 };
 use semver::Version;
+
+/// Give hand-authored test components the same embedded declaration as their package.
+pub fn component_with_manifest(wasm: &[u8], manifest: &str) -> Vec<u8> {
+    use wasm_encoder::ComponentSection;
+    let mut bytes = wasm.to_vec();
+    let section = wasm_encoder::CustomSection {
+        name: "kernel.plugin.manifest.v1".into(),
+        data: manifest.as_bytes().into(),
+    };
+    section.append_to_component(&mut bytes);
+    bytes
+}
+
+pub fn write_collection(directory: &Path) -> PathBuf {
+    let index = ostler::build_collection_index(
+        directory,
+        [PathBuf::from(".")],
+        &ostler::CollectionLimits::default(),
+    )
+    .expect("build fixture collection");
+    let path = directory.join("collection.toml");
+    fs::write(&path, index).expect("write fixture collection");
+    path
+}
+
+/// Invalid-manifest and invalid-component fixtures intentionally remain invalid.
+/// Valid directory fixtures also expose a deployment index for configure tests.
+pub fn write_package(directory: &Path, manifest: &str, wasm: &[u8]) {
+    fs::create_dir_all(directory).expect("create package directory");
+    fs::write(directory.join("plugin.toml"), manifest).expect("write manifest");
+    let indexed = Manifest::parse(manifest).is_ok()
+        && wasm.starts_with(b"\0asm\x0d\0\x01\0");
+    let bytes = if indexed {
+        component_with_manifest(wasm, manifest)
+    } else {
+        wasm.to_vec()
+    };
+    fs::write(directory.join("plugin.wasm"), bytes).expect("write component");
+    if indexed {
+        write_collection(directory);
+    }
+}
 
 struct BuildLock(fs::File);
 

@@ -28,6 +28,7 @@ kernel-policy-macros = { version = "0.1.0", path = "policy-macros" }
 quote = { version = "1", optional = true }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 syn = { version = "3", optional = true, default-features = false, features = ["parsing", "printing"] }
 thiserror = "2"
 toml = "1"
@@ -36,6 +37,7 @@ wasmparser = "=0.263.0"
 wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "async", "component-model"] }
 
 [dev-dependencies]
+wasm-encoder = "=0.263.0"
 wit-component = "=0.263.0"
 wat = "=1.263.0"
 

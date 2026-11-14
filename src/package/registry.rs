@@ -1,12 +1,21 @@
-//! Directory-package registration and immutable views of installed artifacts.
+//! Package provenance, explicit registration, and verified indexed preparation.
 
 use std::path::{Path, PathBuf};
 
-use super::{PackageId, PackageInfo};
+use super::{CollectionError, PackageId, PackageInfo, PackageRef, collection};
 use crate::{
     Kernel, ManagementError, Manifest, package,
     profiler::{ProfileContext, ProfileOutcome, ProfilePhase},
 };
+
+/// Package identity is occupied only by directory admission, never by raw install.
+pub(crate) struct PackageRegistration {
+    info: PackageInfo,
+    digest: [u8; 32],
+    /// The bytes compiled for this artifact have been checked against their
+    /// embedded declaration. Explicit registration does not require SDK metadata.
+    verified: bool,
+}
 
 #[derive(Debug)]
 pub struct PackageLoadFailure {
@@ -15,10 +24,11 @@ pub struct PackageLoadFailure {
 }
 
 /// Every path is attempted. Successes remain registered even if another fails.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 #[must_use = "inspect failures before enabling plugins"]
 pub struct PackageLoadReport {
     pub registered: Vec<PackageInfo>,
+    pub reused: Vec<PackageInfo>,
     pub failures: Vec<PackageLoadFailure>,
 }
 
@@ -32,8 +42,9 @@ impl std::fmt::Display for PackageLoadReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} registered, {} failed",
+            "{} registered, {} reused, {} failed",
             self.registered.len(),
+            self.reused.len(),
             self.failures.len(),
         )?;
         for failure in &self.failures {
@@ -45,8 +56,8 @@ impl std::fmt::Display for PackageLoadReport {
 
 impl Kernel {
     pub(crate) fn authorize_package_directory(
-        &self, directory: &std::path::Path,
-    ) -> std::result::Result<PathBuf, ManagementError> {
+        &self, directory: &Path,
+    ) -> Result<PathBuf, ManagementError> {
         let absolute = std::path::absolute(directory).map_err(|source| ManagementError::Io {
             path: directory.to_owned(),
             source,
@@ -55,52 +66,27 @@ impl Kernel {
         Ok(absolute)
     }
 
-    /// Directory registrations, sorted by package identity, not running instances.
-    /// Raw byte installations do not appear in this view.
+    /// Directory registrations sorted by identity. Raw installs are not packages.
     pub fn packages(&self) -> Vec<PackageInfo> {
-        let mut packages: Vec<_> = self
-            .shared
-            .state()
-            .artifacts
-            .iter()
-            .filter_map(|(id, artifact)| {
-                Some(PackageInfo {
-                    directory: artifact.directory.clone()?,
-                    manifest: artifact.manifest.clone(),
-                    artifact: *id,
-                })
-            })
-            .collect();
-        packages.sort_by_cached_key(PackageInfo::identity);
-        packages
+        self.shared.state().packages.values().map(|entry| entry.info.clone()).collect()
     }
 
-    /// Look up an exact directory-package identity without IO or guest execution.
+    /// Look up an exact package identity without IO or guest execution.
     pub fn package(&self, identity: &PackageId) -> Option<PackageInfo> {
-        self.shared
-            .state()
-            .artifacts
-            .iter()
-            .find_map(|(id, artifact)| {
-                if artifact.manifest.id != identity.id
-                    || artifact.manifest.version != identity.version
-                {
-                    return None;
-                }
-                Some(PackageInfo {
-                    directory: artifact.directory.clone()?,
-                    manifest: artifact.manifest.clone(),
-                    artifact: *id,
-                })
-            })
+        self.shared.state().packages.get(identity).map(|entry| entry.info.clone())
     }
 
-    /// Read `plugin.toml` and `plugin.wasm`, validate/compile, then register.
+    /// All registered sources for an identity, in registration order.
+    pub fn package_sources(&self, identity: &PackageId) -> Vec<PathBuf> {
+        self.shared.state().packages.get(identity)
+            .map(|entry| entry.info.directories.clone()).unwrap_or_default()
+    }
+
+    /// Read a handwritten or SDK package, validate/compile, then register.
     ///
-    /// This is synchronous IO/compilation and does not instantiate guest code.
-    /// Identical directory-package identities are refused before reading/compiling
-    /// the component. Raw `install` artifacts do not occupy these identities.
-    /// Files are snapshots, with no atomicity across the two filesystem reads.
+    /// This does not require embedded SDK metadata. Duplicate identities are
+    /// refused before reading the component; raw installs occupy no identity.
+    /// Files are snapshots and the two reads are not an atomic filesystem view.
     pub fn register(
         &mut self, directory: impl AsRef<Path>,
     ) -> Result<PackageInfo, ManagementError> {
@@ -111,101 +97,124 @@ impl Kernel {
         &mut self, directory: &Path, profile: &ProfileContext,
     ) -> Result<PackageInfo, ManagementError> {
         profile.observe(ProfilePhase::PackageLoad, |context| {
-            let directory = self.authorize_package_directory(directory.as_ref())?;
+            let directory = self.authorize_package_directory(directory)?;
             let text = context.measure(ProfilePhase::ManifestRead, || {
                 package::read_text(&directory.join(package::MANIFEST_FILE))
             })?;
-            let manifest =
-                context.measure(ProfilePhase::ManifestValidate, || Manifest::parse(&text))?;
-            let identity = PackageId {
-                id: manifest.id.clone(),
-                version: manifest.version.clone(),
-            };
-            if self.package(&identity).is_some() {
+            let manifest = context.measure(ProfilePhase::ManifestValidate, || Manifest::parse(&text))?;
+            let identity = PackageId { id: manifest.id.clone(), version: manifest.version.clone() };
+            if self.shared.state().packages.contains_key(&identity) {
                 return Err(ManagementError::DuplicatePackage(identity));
             }
             let bytes = context.measure(ProfilePhase::ComponentRead, || {
-                package::read_bytes(
-                    &directory.join(package::COMPONENT_FILE),
-                    self.shared.limits.max_component_bytes,
-                )
+                package::read_bytes(&directory.join(package::COMPONENT_FILE), self.shared.limits.max_component_bytes)
             })?;
-            let artifact = self.install_with_directory(
-                manifest.clone(),
-                &bytes,
-                Some(directory.clone()),
-                context,
-            )?;
-            Ok(PackageInfo {
+            let digest = collection::digest(&bytes);
+            let artifact = self.install_profiled(manifest.clone(), &bytes, context)?;
+            let info = PackageInfo {
+                directories: vec![directory.clone()],
                 directory,
                 manifest,
                 artifact,
-            })
+            };
+            self.shared.state().packages.insert(identity, PackageRegistration {
+                info: info.clone(), digest, verified: false,
+            });
+            Ok(info)
         })
     }
 
-    /// Attempt every directory independently, retaining successes and failures.
-    ///
-    /// This operation has no activation preconditions and never starts instances.
-    /// It performs synchronous IO/compilation, not an atomic transaction; no files
-    /// are written. Inspect the report before deciding whether to enable anything.
+    /// Authorize this source, verify indexed content and compile only if necessary.
+    /// Returns true only when a new compiled artifact was registered.
+    pub(crate) fn prepare_package(
+        &mut self, package: &PackageRef, profile: &ProfileContext,
+    ) -> Result<(PackageInfo, bool), ManagementError> {
+        let guard = profile.begin(ProfilePhase::PackageLoad);
+        guard.name(&package.manifest().id);
+        let context = guard.context();
+        let result = (|| {
+            // Authorization is for this request, even when another source has
+            // already supplied exactly the same verified compiled content.
+            let directory = self.authorize_package_directory(package.directory())?;
+            let identity = package.identity();
+            let existing = {
+                let state = self.shared.state();
+                match state.packages.get(&identity) {
+                    Some(entry) => {
+                        if entry.digest != *package.digest() || entry.info.manifest != *package.manifest() {
+                            return Err(ManagementError::PackageContentConflict { package: identity });
+                        }
+                        Some((entry.info.artifact, entry.verified))
+                    }
+                    None => None,
+                }
+            };
+            if let Some((_, true)) = existing {
+                return Ok((self.record_package_source(&identity, directory), false));
+            }
+            let path = directory.join(package::COMPONENT_FILE);
+            let bytes = context.measure(ProfilePhase::ComponentRead, || {
+                package::read_bytes(&path, self.shared.limits.max_component_bytes)
+            })?;
+            if collection::digest(&bytes) != *package.digest() {
+                return Err(CollectionError::DigestMismatch(path).into());
+            }
+            context.measure(ProfilePhase::ManifestValidate, || {
+                collection::validate_embedded(package.manifest(), &bytes, &path)
+            })?;
+            if existing.is_some() {
+                // The existing artifact was compiled from these exact bytes,
+                // but its explicit registration had no metadata requirement.
+                self.shared.state().packages.get_mut(&identity).expect("registered identity").verified = true;
+                return Ok((self.record_package_source(&identity, directory), false));
+            }
+            let artifact = self.install_profiled(package.manifest().clone(), &bytes, &context)?;
+            let info = PackageInfo {
+                directories: vec![directory.clone()],
+                directory,
+                manifest: package.manifest().clone(),
+                artifact,
+            };
+            self.shared.state().packages.insert(identity, PackageRegistration {
+                info: info.clone(), digest: *package.digest(), verified: true,
+            });
+            Ok((info, true))
+        })();
+        if let Ok((info, _)) = &result {
+            guard.artifact(info.artifact());
+        }
+        if matches!(&result, Ok((_, false))) {
+            guard.finish(ProfileOutcome::Reused);
+        } else {
+            guard.finish_result(&result);
+        }
+        result
+    }
+
+    fn record_package_source(&self, identity: &PackageId, directory: PathBuf) -> PackageInfo {
+        let mut state = self.shared.state();
+        let entry = state.packages.get_mut(identity).expect("registered identity");
+        if !entry.info.directories.contains(&directory) {
+            entry.info.directories.push(directory.clone());
+        }
+        let mut info = entry.info.clone();
+        // Report the source used by this request without rewriting the primary
+        // source retained by package()/packages().
+        info.directory = directory;
+        info
+    }
+
+    /// Attempt every directory independently, never starting guest instances.
     pub fn load_packages(
         &mut self, directories: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> PackageLoadReport {
-        let mut report = PackageLoadReport {
-            registered: Vec::new(),
-            failures: Vec::new(),
-        };
+        let mut report = PackageLoadReport::default();
         for directory in directories {
             let directory = directory.as_ref();
             match self.register(directory) {
                 Ok(info) => report.registered.push(info),
                 Err(error) => report.failures.push(PackageLoadFailure {
-                    directory: directory.to_owned(),
-                    error,
-                }),
-            }
-        }
-        report
-    }
-
-    pub(crate) fn load_configuration_packages(
-        &mut self, directories: &[PathBuf], profile: &ProfileContext,
-    ) -> PackageLoadReport {
-        let mut report = PackageLoadReport {
-            registered: Vec::new(),
-            failures: Vec::new(),
-        };
-        for directory in directories {
-            let result = (|| {
-                let absolute = self.authorize_package_directory(directory)?;
-                let registered = self
-                    .shared
-                    .state()
-                    .artifacts
-                    .iter()
-                    .find_map(|(id, artifact)| {
-                        (artifact.directory.as_ref() == Some(&absolute)).then(|| PackageInfo {
-                            directory: absolute.clone(),
-                            manifest: artifact.manifest.clone(),
-                            artifact: *id,
-                        })
-                    });
-                match registered {
-                    Some(registered) => {
-                        let reused = profile.begin(ProfilePhase::PackageLoad);
-                        reused.artifact(registered.artifact);
-                        reused.finish(ProfileOutcome::Reused);
-                        Ok(registered)
-                    }
-                    None => self.register_profiled(&absolute, profile),
-                }
-            })();
-            match result {
-                Ok(package) => report.registered.push(package),
-                Err(error) => report.failures.push(PackageLoadFailure {
-                    directory: directory.clone(),
-                    error,
+                    directory: directory.to_owned(), error,
                 }),
             }
         }

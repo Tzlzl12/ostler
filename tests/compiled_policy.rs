@@ -57,9 +57,7 @@ fn consumer_toml(id: &str) -> String {
 }
 
 fn write_package(dir: &Path, manifest: &str, wasm: &[u8]) {
-    fs::create_dir_all(dir).expect("package dir");
-    fs::write(dir.join("plugin.toml"), manifest).expect("manifest");
-    fs::write(dir.join("plugin.wasm"), wasm).expect("component");
+    support::write_package(dir, manifest, wasm);
 }
 
 fn candidate(name: &str, id: &str, bindings: &[(&str, &str)]) -> RuntimeInstance {
@@ -286,7 +284,7 @@ fn exact_appended_and_open_grants_match_and_run_record_count() {
     );
 
     let requested = RuntimeConfig {
-        packages: vec![counter.clone(), caller.clone()],
+        collections: vec![counter.join("collection.toml"), caller.join("collection.toml")],
         roots: vec!["caller-beta".into()],
         instances: vec![
             candidate("counter-alpha", "pkg.counter", &[]),
@@ -358,7 +356,7 @@ fn runtime_config_cannot_self_authorize_existing_ids() {
         allow_existing: vec!["keeper".into()],
         ..RuntimeConfig::default()
     };
-    match requested.assembly_request(&kernel) {
+    match requested.assembly_request(&kernel, &[]) {
         Err(ManagementError::Kernel(error)) => denied(&error, "existing instance reuse"),
         other => panic!("allow_existing in RuntimeConfig is not a grant: {other:?}"),
     }

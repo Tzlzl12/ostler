@@ -117,6 +117,14 @@ pub enum ManagementError {
     /// preparation the temporary Kernel is dropped, so reported IDs are unusable.
     #[error("package loading failed: {0}")]
     PackageLoadingFailed(Box<PackageLoadReport>),
+    #[error("activation preparation failed: {cause}; package preparation: {report}")]
+    PreparationFailed {
+        #[source]
+        cause: Box<ManagementError>,
+        report: Box<PackageLoadReport>,
+    },
+    #[error(transparent)]
+    Collection(#[from] crate::CollectionError),
     #[error("configuration limit {field} must be positive")]
     InvalidLimit { field: &'static str },
     #[error("host does not permit an override for {field}")]
@@ -131,6 +139,8 @@ pub enum ManagementError {
     },
     #[error("package already registered: {0:?}")]
     DuplicatePackage(PackageId),
+    #[error("package identity refers to different content: {package:?}")]
+    PackageContentConflict { package: PackageId },
     #[error("package not registered for {instance}: {package:?}")]
     UnknownPackage {
         instance: String,

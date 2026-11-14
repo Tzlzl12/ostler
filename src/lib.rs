@@ -24,8 +24,8 @@ mod policy;
 mod profiler;
 
 pub use assembly::{
-    AssemblyError, AssemblyPlan, AssemblyRequest, EnabledPlugins, InstanceStopResult,
-    ProviderCandidate, StopReport,
+    AssemblyError, AssemblyPlan, AssemblyRequest, EnabledPlugins, InstanceCandidate,
+    InstanceStopResult, PluginSource, ProviderCandidate, StopReport,
 };
 #[cfg(feature = "client-generation")]
 pub use client_generation::{ClientGenerationError, generate_guest_client};
@@ -41,7 +41,8 @@ pub use manifest::{
 };
 pub use operation::{CancelResult, Operation};
 pub use package::{
-    PackageId, PackageInfo, PackageLoadFailure, PackageLoadReport, read_package_manifest,
+    CollectionError, CollectionLimits, PackageId, PackageInfo, PackageLoadFailure,
+    PackageLoadReport, PackageRef, PluginCollection, build_collection_index, read_package_manifest,
 };
 #[cfg(feature = "packaging")]
 pub use package::{PackagedPlugin, PackagingError, PluginPackager};

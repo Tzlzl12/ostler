@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use super::{AssemblyError, AssemblyPlan, PluginSource};
 use crate::{
-    AssemblyRequest, InstanceId, Kernel, ManagementError, Operation,
+    ArtifactId, AssemblyRequest, InstanceId, InstanceSpec, Kernel, ManagementError, Manifest,
+    Operation, PackageLoadFailure, PackageLoadReport,
     profiler::{ProfileContext, ProfilePhase},
 };
 
@@ -63,14 +65,90 @@ impl Kernel {
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
         profile.observe(ProfilePhase::EnableSubmit, |context| {
             let plan = self.assemble_profiled(request, context)?;
-            let names: Vec<_> = plan.starts().iter().map(|spec| spec.name.clone()).collect();
-            let order = plan.initialization_order().to_vec();
-            let reused = plan.reused().to_vec();
+            self.prepare_activation_profiled(plan, context)
+        })
+    }
+
+    /// Prepare only the frozen plan's selected packages, then enqueue guest activation.
+    ///
+    /// Package IO and compilation finish synchronously before this returns. A failed
+    /// preparation never queues activation; successful registrations remain available.
+    /// Cancelling the returned operation cancels queued guests, not compiled packages.
+    pub fn prepare_activation(
+        &mut self, plan: AssemblyPlan,
+    ) -> Result<Operation<EnabledPlugins>, ManagementError> {
+        self.prepare_activation_profiled(plan, &self.shared.profile.clone())
+    }
+
+    pub(crate) fn prepare_activation_profiled(
+        &mut self, plan: AssemblyPlan, profile: &ProfileContext,
+    ) -> Result<Operation<EnabledPlugins>, ManagementError> {
+        self.validate_frozen_plan(&plan)?;
+        let mut report = PackageLoadReport::default();
+        let mut artifacts = Vec::with_capacity(plan.starts.len());
+        // A source includes its exact request directory and declaration, not just
+        // package identity. Distinct sources must each pass authorization/verification.
+        let mut prepared: BTreeMap<_, Vec<(&Manifest, Option<ArtifactId>)>> = BTreeMap::new();
+        for candidate in &plan.starts {
+            let PluginSource::Package(package) = &candidate.source else {
+                let PluginSource::Artifact(artifact) = &candidate.source else {
+                    unreachable!()
+                };
+                artifacts.push(Some(*artifact));
+                continue;
+            };
+            let key = (package.directory(), package.digest());
+            let bucket = prepared.entry(key).or_default();
+            if let Some((_, artifact)) = bucket
+                .iter()
+                .find(|(manifest, _)| *manifest == package.manifest())
+            {
+                artifacts.push(*artifact);
+                continue;
+            }
+            let artifact = match self.prepare_package(package, profile) {
+                Ok((info, newly_registered)) => {
+                    let artifact = info.artifact();
+                    if newly_registered {
+                        report.registered.push(info);
+                    } else {
+                        report.reused.push(info);
+                    }
+                    Some(artifact)
+                }
+                Err(error) => {
+                    report.failures.push(PackageLoadFailure {
+                        directory: package.directory().to_owned(),
+                        error,
+                    });
+                    None
+                }
+            };
+            bucket.push((package.manifest(), artifact));
+            artifacts.push(artifact);
+        }
+        drop(prepared);
+        if !report.is_success() {
+            return Err(ManagementError::PackageLoadingFailed(Box::new(report)));
+        }
+        let submitted: Result<Operation<EnabledPlugins>, ManagementError> = (|| {
+            // Recheck state and grants after synchronous loading, before submitting
+            // anything. Lifecycle activation repeats graph checks under its lock.
+            self.validate_frozen_plan(&plan)?;
+            let names: Vec<_> = plan.starts.iter().map(|spec| spec.name.clone()).collect();
+            let specs: Vec<_> = plan.starts.into_iter().zip(artifacts)
+                .map(|(candidate, artifact)| InstanceSpec {
+                    name: candidate.name,
+                    artifact: artifact.expect("successful package preparation"),
+                    bindings: candidate.bindings,
+                })
+                .collect();
+            self.validate_activation(&specs)?;
             Ok(self.enqueue_activation(
-                plan.into_specs(),
+                specs,
                 move |ids| {
                     let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
-                    let stop_order = order
+                    let stop_order = plan.initialization_order
                         .into_iter()
                         .rev()
                         .map(|name| {
@@ -81,20 +159,41 @@ impl Kernel {
                     EnabledPlugins {
                         instances,
                         stop_order,
-                        reused,
+                        reused: plan.reused,
                     }
                 },
-                context,
+                profile,
             )?)
+        })();
+        submitted.map_err(|cause| {
+            if report.registered.is_empty() && report.reused.is_empty() {
+                cause
+            } else {
+                ManagementError::PreparationFailed {
+                    cause: Box::new(cause),
+                    report: Box::new(report),
+                }
+            }
         })
     }
 
-    /// Assemble and activate an authorized request, driving on this future's polls.
-    /// This also progresses other queued work; it performs no package/config IO.
+    fn validate_frozen_plan(&self, plan: &AssemblyPlan) -> Result<(), ManagementError> {
+        if plan.kernel != self.shared.state().kernel {
+            return Err(AssemblyError::ForeignKernel.into());
+        }
+        for name in &plan.dependency_starts {
+            self.authorize_dependency_start(name)?;
+        }
+        self.validate_candidates(&plan.starts)?;
+        Ok(())
+    }
+
+    /// Assemble, prepare selected package sources, then drive queued activation.
+    /// This also progresses other queued work.
     ///
     /// Dropping this future after submission does not cancel activation. Continue
     /// driving this Kernel and recover IDs through snapshots; use `assemble` plus
-    /// low-level `activate` for an explicit Operation/cancellation handle.
+    /// `prepare_activation` for an explicit Operation/cancellation handle.
     pub async fn enable(
         &mut self, request: AssemblyRequest,
     ) -> Result<EnabledPlugins, ManagementError> {

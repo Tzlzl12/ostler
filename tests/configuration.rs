@@ -603,11 +603,11 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
          queue_capacity = 9\n",
     );
     let missing = scratch("missing-package").join("absent");
-    config.packages.push(missing.clone());
+    config.collections.push(missing.clone());
     let defaults_before = defaults.clone();
     let allowed_before = allowed.clone();
     let limits_before = config.limits.clone();
-    let packages_before = config.packages.clone();
+    let collections_before = config.collections.clone();
     let roots_before = config.roots.clone();
     let existing_before = config.allow_existing.clone();
     let instance_before = config.instances[0].name.clone();
@@ -621,7 +621,7 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
     assert_eq!(defaults, defaults_before);
     assert_eq!(allowed, allowed_before);
     assert_eq!(config.limits, limits_before);
-    assert_eq!(config.packages, packages_before);
+    assert_eq!(config.collections, collections_before);
     assert_eq!(config.roots, roots_before);
     assert_eq!(config.allow_existing, existing_before);
     assert_eq!(config.instances[0].name, instance_before);
@@ -648,7 +648,7 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
          queue_capacity = 1\n",
     );
     shrinking
-        .assembly_request(&kernel)
+        .assembly_request(&kernel, &[])
         .expect("assembly request succeeds; file limits are not applied to this kernel");
     let handle = kernel.capability(id, "echo").unwrap();
     assert!(kernel.submit(&handle, "record", b"a".to_vec()).is_ok());
@@ -661,7 +661,7 @@ fn resolve_has_no_side_effects_and_assembly_ignores_limits() {
 
     let empty = parse("[limits]\nmax_instances = 1\n");
     assert!(matches!(
-        empty.assembly_request(&kernel),
+        empty.assembly_request(&kernel, &[]),
         Err(ManagementError::Assembly(AssemblyError::EmptyRoots))
     ));
     assert_eq!(kernel.snapshot(id).unwrap().queued, 2);
@@ -994,4 +994,54 @@ fn every_millisecond_timeout_resolves_and_submit_checks_the_clock() {
     assert_eq!(snapshot.phase, Phase::Running);
     assert_eq!(snapshot.queued, 0);
     assert!(!snapshot.in_flight);
+}
+
+#[test]
+fn collection_conversion_is_pure_and_rejects_duplicate_index_identities() {
+    let root = scratch("collection-conversion");
+    let package = root.join("pkg");
+    let manifest = toml::to_string(&provider_manifest("pkg.indexed")).unwrap();
+    support::write_package(&package, &manifest, &component(""));
+    let path = package.join("collection.toml");
+    let collection = ostler::PluginCollection::read(
+        &path, &ostler::CollectionLimits::default(),
+    ).unwrap();
+    let duplicate = ostler::PluginCollection::read(
+        &path, &ostler::CollectionLimits::default(),
+    ).unwrap();
+    let config = RuntimeConfig {
+        collections: vec![path.clone()],
+        roots: vec!["indexed".into()],
+        instances: vec![ostler::RuntimeInstance {
+            name: "indexed".into(),
+            package: ostler::PackageId {
+                id: "pkg.indexed".into(),
+                version: "1.0.0".parse().unwrap(),
+            },
+            bindings: Default::default(),
+        }],
+        ..RuntimeConfig::default()
+    };
+    fs::remove_file(path).unwrap();
+    fs::remove_file(package.join("plugin.toml")).unwrap();
+    fs::remove_file(package.join("plugin.wasm")).unwrap();
+    let kernel = Kernel::new(Limits::default()).unwrap();
+    let request = config.assembly_request(&kernel, std::slice::from_ref(&collection)).unwrap();
+    let plan = kernel.assemble(request).unwrap();
+    assert_eq!(plan.starts().len(), 1);
+    assert!(matches!(&plan.starts()[0].source, ostler::PluginSource::Package(_)));
+    assert!(kernel.packages().is_empty());
+    assert!(kernel.instances().is_empty());
+    assert!(matches!(
+        config.assembly_request(&kernel, &[collection, duplicate]),
+        Err(ManagementError::DuplicatePackage(package)) if package.id == "pkg.indexed"
+    ));
+}
+
+#[test]
+fn removed_package_directory_field_is_not_a_configuration_alias() {
+    assert!(matches!(
+        RuntimeConfig::parse("packages = [\"pkg\"]\n"),
+        Err(ManagementError::ConfigSyntax(_))
+    ));
 }

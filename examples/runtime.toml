@@ -1,12 +1,11 @@
 # Optional runtime choices/parameters, never a source of behavior authorization.
 # interaction.rs grants file reading, explicit package loading and dependency startup.
 # Paths are relative to this file, independent of the host process working directory.
-packages = [
-    "../target/example-packages/welcome",
-    "../target/example-packages/formatter",
+collections = [
+    "../target/example-packages/welcome/collection.toml",
+    "../target/example-packages/formatter/collection.toml",
 ]
-# Roots are required only when converting this document to an activation request.
-# A registration-only document may omit roots; loading paths never starts guests.
+# Only selected candidates are prepared. Empty roots do not read indexes or packages.
 roots = ["welcome"]
 
 # Ordinary hosts need no second table approving each parameter.

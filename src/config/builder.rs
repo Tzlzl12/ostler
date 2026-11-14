@@ -49,7 +49,7 @@ impl KernelBuilder {
     }
 
     /// Accept host-native configuration without any configuration-file IO.
-    /// Relative package paths use the preparation-time working directory;
+    /// Relative collection index paths use the preparation-time working directory;
     /// hosts embedding their own file should supply already resolved paths.
     pub fn config(mut self, config: RuntimeConfig) -> Self {
         self.set_source(Source::Value(config));

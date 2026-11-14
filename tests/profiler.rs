@@ -4,9 +4,9 @@ use std::{collections::BTreeSet, fs, hint::black_box, path::PathBuf, time::Insta
 
 use futures::executor::block_on;
 use ostler::{
-    AssemblyRequest, BehaviorPolicy, CancelResult, Error, Kernel, Limits, ProfileOptions,
-    ProfileOutcome as Outcome, ProfilePhase as Stage, ProfileProvider, ProfileRecord, Profiler,
-    RuntimeConfig,
+    AssemblyRequest, BehaviorPolicy, CancelResult, CollectionLimits, Error, InstanceCandidate,
+    Kernel, Limits, PluginCollection, ProfileOptions, ProfileOutcome as Outcome,
+    ProfilePhase as Stage, ProfileProvider, ProfileRecord, Profiler,
 };
 use support::*;
 
@@ -161,7 +161,9 @@ fn low_level_plan_handoff_does_not_invent_correlation() {
     let plan = k.assemble(request).unwrap();
     let assembly = records(&profiler, Stage::Assemble).pop().unwrap();
     assert!(records(&profiler, Stage::Init).is_empty());
-    let ids = activate(&mut k, plan.into_specs()).unwrap();
+    let operation = k.prepare_activation(plan).unwrap();
+    let enabled = block_on(wait(&mut k, operation)).unwrap();
+    let ids = [enabled.instance("provider").unwrap(), enabled.instance("consumer").unwrap()];
     let activation = records(&profiler, Stage::Activate).pop().unwrap();
     assert_ne!(assembly.operation, activation.operation);
     assert_eq!(activation.submitted_by, None);
@@ -412,34 +414,27 @@ fn directory_reuse_is_explicit_and_does_not_recompile() {
             .unwrap()
             .as_nanos(),
     ));
-    fs::create_dir_all(&path).unwrap();
-    fs::write(
-        path.join("plugin.toml"),
-        toml::to_string(&provider_manifest("p")).expect("serialize manifest"),
-    )
-    .unwrap();
-    fs::write(path.join("plugin.wasm"), component("")).unwrap();
+    let manifest = toml::to_string(&provider_manifest("p")).expect("serialize manifest");
+    write_package(&path, &manifest, &component(""));
+    let collection = PluginCollection::read(path.join("collection.toml"), &CollectionLimits::default()).unwrap();
+    let package = collection.packages().next().unwrap().clone();
     let profiler = Profiler::default();
     let mut k = kernel(Some(&profiler));
-    let config = RuntimeConfig {
-        packages: vec![path.clone()],
-        ..Default::default()
-    };
-    assert!(
-        block_on(k.configure(config.clone()).unwrap().wait())
-            .unwrap()
-            .instances()
-            .is_empty()
-    );
-    fs::write(path.join("plugin.wasm"), b"changed after registration").unwrap();
-    assert!(
-        block_on(k.configure(config).unwrap().wait())
-            .unwrap()
-            .instances()
-            .is_empty()
-    );
+    let first = block_on(k.enable(
+        AssemblyRequest::new(["first"])
+            .allow_start(InstanceCandidate::new("first", package.clone())),
+    )).unwrap();
+    assert!(block_on(k.stop_batch(&first)).is_success());
+    fs::write(path.join("plugin.wasm"), b"changed after verified preparation").unwrap();
+    fs::write(path.join("plugin.toml"), b"not reread after indexed preparation").unwrap();
+    let second = block_on(k.enable(
+        AssemblyRequest::new(["second"])
+            .allow_start(InstanceCandidate::new("second", package)),
+    )).unwrap();
+    assert!(block_on(k.stop_batch(&second)).is_success());
     assert_eq!(records(&profiler, Stage::Compile).len(), 1);
-    assert_eq!(records(&profiler, Stage::ManifestRead).len(), 1);
+    assert_eq!(records(&profiler, Stage::ComponentRead).len(), 1);
+    assert!(records(&profiler, Stage::ManifestRead).is_empty());
     assert_eq!(
         records(&profiler, Stage::PackageLoad)
             .last()
@@ -448,6 +443,7 @@ fn directory_reuse_is_explicit_and_does_not_recompile() {
         Some(Outcome::Reused)
     );
     assert!(profiler.snapshot().active.is_empty());
+    fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

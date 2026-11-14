@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     BehaviorPolicy, Error, LimitAllowance, Limits, Manifest, Result, profiler::ProfileContext,
+    package::{PackageId, PackageRegistration},
 };
 
 /// An incarnation, not a reusable instance name. IDs are scoped to a kernel.
@@ -70,6 +71,7 @@ pub(crate) struct State {
     pub(crate) kernel: u64,
     pub(super) serial: u64,
     pub(crate) artifacts: BTreeMap<ArtifactId, Artifact>,
+    pub(crate) packages: BTreeMap<PackageId, PackageRegistration>,
     pub(super) instances: BTreeMap<InstanceId, Entry>,
     pub(super) history: VecDeque<InstanceId>,
 }

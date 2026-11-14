@@ -179,6 +179,13 @@ pub fn config(
     directory: &Path, packages: &[&str], instances: &[(&str, &str)], root: &str,
     max_payload_bytes: Option<usize>,
 ) -> PathBuf {
+    let index = ostler::build_collection_index(
+        directory,
+        packages.iter().map(PathBuf::from),
+        &ostler::CollectionLimits::default(),
+    )
+    .expect("build runtime fixture collection");
+    fs::write(directory.join("collection.toml"), index).expect("write runtime collection");
     let instances: Vec<_> = instances
         .iter()
         .map(|(name, id)| {
@@ -189,7 +196,7 @@ pub fn config(
         })
         .collect();
     let mut document = json!({
-        "packages": packages,
+        "collections": ["collection.toml"],
         "roots": [root],
         "instances": instances,
     });
@@ -261,8 +268,8 @@ fn cleanup_components() -> &'static CleanupComponents {
 pub fn cleanup_runtime(directory: &Path, stop_error: bool) -> PathBuf {
     let package = directory.join("fixture");
     fs::create_dir(&package).expect("create cleanup fixture package");
-    // This low-level guest has no macro metadata. Its real `echo` method returns
-    // the input verbatim; only the stop-error build rejects Plugin::stop.
+    // This low-level guest has no macro metadata. Embed its real declaration
+    // explicitly so the deployed collection proves the same component contract.
     let manifest = Manifest {
         id: "cleanup-fixture".into(),
         version: "0.1.0".parse().unwrap(),
@@ -287,6 +294,13 @@ pub fn cleanup_runtime(directory: &Path, stop_error: bool) -> PathBuf {
     } else {
         &components.normal
     };
+    use wasm_encoder::ComponentSection;
+    let mut wasm = wasm.clone();
+    wasm_encoder::CustomSection {
+        name: "kernel.plugin.manifest.v1".into(),
+        data: toml::to_string(&manifest).unwrap().into_bytes().into(),
+    }
+    .append_to_component(&mut wasm);
     fs::write(package.join("plugin.wasm"), wasm).unwrap();
     config(
         directory,

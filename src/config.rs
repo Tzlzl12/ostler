@@ -8,8 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssemblyError, AssemblyRequest, BindingTarget, InstanceSpec, Kernel, LimitAllowance,
-    LimitOverrides, Limits, ManagementError, PackageId, Phase,
+    AssemblyError, AssemblyRequest, BindingTarget, InstanceCandidate, Kernel, LimitAllowance,
+    LimitOverrides, Limits, ManagementError, PackageId, Phase, PluginCollection, PluginSource,
     manifest::validate_name,
     package,
     profiler::{ProfileContext, ProfilePhase},
@@ -33,12 +33,12 @@ pub struct RuntimeInstance {
 
 /// Runtime choices constructed in Rust or deserialized from a document.
 ///
-/// Parsing in memory leaves paths as supplied. `read` resolves relative package
-/// paths against that file's directory. The standalone read is explicit host IO;
+/// Parsing in memory leaves paths as supplied. `read` resolves relative collection
+/// index paths against that file's directory. The standalone read is explicit host IO;
 /// a KernelBuilder additionally checks its program-side behavior policy.
-/// Roots may be absent for registration only. Parsing and assembly conversion
-/// never register, drive, or start anything. Use the unified preparation/configure
-/// entry points to apply parameters; assembly conversion alone does not apply them.
+/// Roots may be absent for an empty operation. Parsing and assembly conversion
+/// never load, compile, drive, or start anything. Use preparation/configure to
+/// apply parameters; assembly conversion alone does not apply them.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -46,7 +46,7 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub limits: LimitOverrides,
     #[serde(default)]
-    pub packages: Vec<PathBuf>,
+    pub collections: Vec<PathBuf>,
     #[serde(default)]
     pub roots: Vec<String>,
     #[serde(default)]
@@ -95,9 +95,9 @@ impl RuntimeConfig {
         let mut config =
             profile.measure(ProfilePhase::ConfigurationValidate, || Self::parse(&text))?;
         let base = path.parent().expect("an absolute file path has a parent");
-        for directory in &mut config.packages {
-            if directory.is_relative() {
-                *directory = base.join(&*directory);
+        for index in &mut config.collections {
+            if index.is_relative() {
+                *index = base.join(&*index);
             }
         }
         Ok(config)
@@ -122,15 +122,34 @@ impl RuntimeConfig {
 
     /// Translate this document's activation intent into the existing typed request.
     ///
-    /// Reads registered package descriptions and instance snapshots only. The
-    /// `packages` paths are not read or loaded here. Selection and activation
-    /// revalidate the returned request; it is not a reservation.
-    /// This does not resolve or apply runtime parameters. Use builder preparation
-    /// or `Kernel::configure` when those requests must be applied as well.
-    pub fn assembly_request(&self, kernel: &Kernel) -> Result<AssemblyRequest, ManagementError> {
+    /// Uses immutable collection declarations and registered package snapshots only.
+    /// No index, manifest or component file is read. Collection identities take
+    /// precedence over registrations; duplicate identities across indexes fail.
+    /// Selection and activation revalidate the request; it is not a reservation.
+    /// Runtime parameters are not resolved or applied by this conversion.
+    /// Each snapshot's canonical index directory is authorized here, including
+    /// snapshots read explicitly by the host. This grants no recursive access:
+    /// selected package directories are separately authorized during assembly.
+    pub fn assembly_request(
+        &self, kernel: &Kernel, collections: &[PluginCollection],
+    ) -> Result<AssemblyRequest, ManagementError> {
         self.validate()?;
         if self.roots.is_empty() {
             return Err(AssemblyError::EmptyRoots.into());
+        }
+        let mut indexed = BTreeMap::new();
+        for collection in collections {
+            kernel.authorize_package_directory(collection.directory())?;
+            for package in collection.packages() {
+                match indexed.entry(package.identity()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(package);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(ManagementError::DuplicatePackage(entry.key().clone()));
+                    }
+                }
+            }
         }
         let snapshots = kernel.instances();
         let mut existing = BTreeMap::new();
@@ -151,13 +170,19 @@ impl RuntimeConfig {
             request = request.allow_existing(entry.id);
         }
         for instance in &self.instances {
-            let registered = kernel.package(&instance.package).ok_or_else(|| {
-                ManagementError::UnknownPackage {
-                    instance: instance.name.clone(),
-                    package: instance.package.clone(),
-                }
-            })?;
-            let mut spec = InstanceSpec::new(&instance.name, registered.artifact());
+            let source = if let Some(package) = indexed.get(&instance.package) {
+                PluginSource::Package((*package).clone())
+            } else {
+                let registered = kernel.package(&instance.package).ok_or_else(|| {
+                    ManagementError::UnknownPackage {
+                        instance: instance.name.clone(),
+                        package: instance.package.clone(),
+                    }
+                })?;
+                kernel.authorize_package_directory(registered.directory())?;
+                PluginSource::Artifact(registered.artifact())
+            };
+            let mut spec = InstanceCandidate::new(&instance.name, source);
             for (alias, target) in &instance.bindings {
                 let binding = if self
                     .instances
@@ -194,8 +219,8 @@ impl RuntimeConfig {
                 )));
             }
         }
-        if self.packages.iter().any(|path| path.as_os_str().is_empty()) {
-            return Err(ManagementError::InvalidConfig("empty package path".into()));
+        if self.collections.iter().any(|path| path.as_os_str().is_empty()) {
+            return Err(ManagementError::InvalidConfig("empty collection index path".into()));
         }
         let mut names = BTreeSet::new();
         for instance in &self.instances {
