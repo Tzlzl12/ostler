@@ -162,7 +162,19 @@ body {
 }
 
 .sidebar .sidebar-scrollbox {
-    padding: 18px 12px 28px;
+    padding: 22px 16px 32px;
+}
+
+.side-mark {
+    width: 72px;
+    margin: 4px 8px 22px;
+    color: var(--links);
+}
+
+.side-mark svg {
+    display: block;
+    width: 100%;
+    height: auto;
 }
 
 .chapter {
@@ -242,16 +254,51 @@ body {
 }
 
 .mobile-nav-chapters {
-    font-size: 1.5rem;
-    width: 2.6em;
-    height: 2.6em;
+    width: auto;
+    max-width: 46%;
+    height: auto;
     display: flex;
     align-items: center;
-    justify-content: center;
-    border: 1px solid var(--rule);
-    border-radius: 8px;
+    gap: 10px;
+    padding: 2px 0;
+    border: none;
+    border-radius: 0;
     background: transparent;
-    color: var(--icons);
+    color: var(--fg);
+    font-size: 1.4rem;
+    text-decoration: none;
+}
+
+.mobile-nav-chapters .fa-svg {
+    flex: none;
+    color: var(--links);
+}
+
+.nav-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.nav-where {
+    font-size: 1.1rem;
+    color: var(--muted, var(--sidebar-muted));
+}
+
+.nav-name {
+    font-weight: 600;
+    line-height: 1.35;
+}
+
+.nav-wrapper .next .nav-copy {
+    align-items: flex-end;
+    text-align: end;
+}
+
+.nav-wrapper {
+    border-top: 1px solid var(--rule);
+    padding-top: 16px;
 }
 
 #mdbook-theme-list li:has(#mdbook-theme-rust),
@@ -265,26 +312,34 @@ body {
 }
 
 .content main {
-    padding-top: 8px;
+    position: relative;
+    padding-top: 18px;
 }
 
-.content p,
-.content li {
-    line-height: 1.75;
+.opening-mark {
+    position: absolute;
+    top: 36px;
+    right: -200px;
+    width: 188px;
+    color: var(--links);
+    pointer-events: none;
+    z-index: 0;
 }
 
-.content h1,
-.content h2,
-.content h3,
-.content h4 {
-    font-weight: 650;
-    letter-spacing: 0;
-    line-height: 1.3;
+.opening-mark svg {
+    display: block;
+    width: 100%;
+    height: auto;
 }
 
 .content h1 {
-    font-size: 3.2rem;
-    margin: 0.15em 0 0.55em;
+    position: relative;
+    z-index: 1;
+    font-size: 4.4rem;
+    line-height: 1.15;
+    font-weight: 650;
+    margin: 0.05em 0 0.7em;
+    max-width: 11em;
 }
 
 .content h2 {
@@ -377,6 +432,12 @@ html.navy pre code.hljs {
 #mdbook-searchbar {
     border-radius: 8px;
     font-family: inherit;
+}
+
+@media (max-width: 1180px) {
+    .opening-mark {
+        display: none;
+    }
 }
 
 @media (max-width: 720px) {
