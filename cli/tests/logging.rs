@@ -77,14 +77,22 @@ fn malicious_call_labels_cannot_inject_terminal_controls() {
 
 #[test]
 fn invalid_filter_is_a_visible_failure_before_command_execution() {
-    let result = cli(Some(std::ffi::OsStr::new("ostler=not-a-level")))
-        .args(["inspect", "examples/packages/greeter", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert!(result.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid RUST_LOG"));
-    assert_terminal_safe(&result.stderr);
+    for filter in [
+        "ostler=not-a-level",
+        " é=debug",
+        "off, é=debug",
+        "\u{3000}é=debug",
+        "ostler=debug ",
+    ] {
+        let result = cli(Some(std::ffi::OsStr::new(filter)))
+            .args(["inspect", "examples/packages/greeter", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{filter:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid RUST_LOG"));
+        assert_terminal_safe(&result.stderr);
+    }
 }
 
 #[test]

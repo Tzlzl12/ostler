@@ -13,6 +13,7 @@ use ostler::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest, Phase
 struct ExampleBinaries {
     minimal: PathBuf,
     interaction: PathBuf,
+    profiler: PathBuf,
 }
 
 struct BuildLock(File);
@@ -47,6 +48,8 @@ fn binaries() -> &'static ExampleBinaries {
                 "minimal",
                 "--example",
                 "interaction",
+                "--example",
+                "profiler",
                 "--locked",
                 "--target-dir",
                 target.to_str().unwrap(),
@@ -56,6 +59,7 @@ fn binaries() -> &'static ExampleBinaries {
         ExampleBinaries {
             minimal: example_bin(&target, "minimal"),
             interaction: example_bin(&target, "interaction"),
+            profiler: example_bin(&target, "profiler"),
         }
     });
     &BINARIES
@@ -245,6 +249,23 @@ package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
         String::from_utf8_lossy(&default.stderr)
     );
     assert_eq!(default.stdout, b"Hello, ADA!\n");
+}
+
+#[test]
+fn examples_reject_whitespace_in_log_directives_before_guest_execution() {
+    let built = binaries();
+    for binary in [&built.interaction, &built.profiler] {
+        for filter in [" é=debug", "off, é=debug"] {
+            let output = Command::new(binary)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .env("RUST_LOG", filter)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{binary:?}: {output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("invalid RUST_LOG"));
+        }
+    }
 }
 
 #[test]
@@ -451,8 +472,7 @@ fn fixed_package_manifests_match_the_embedded_author_contracts() {
         ("greeter", "example:greeter"),
     ] {
         let embedded =
-            Manifest::from_wasm(&component(&packages().join(name).join("plugin.wasm")))
-                .unwrap();
+            Manifest::from_wasm(&component(&packages().join(name).join("plugin.wasm"))).unwrap();
         let generated = Manifest::parse(
             &fs::read_to_string(packages().join(name).join("plugin.toml")).unwrap(),
         )
@@ -490,8 +510,7 @@ fn packaging_rejects_a_core_without_generated_contract_instead_of_falling_back()
 
 #[cfg(feature = "packaging")]
 fn packaging_core(directory: &Path) -> (PathBuf, Manifest) {
-    let manifest = Manifest::parse("id = \"packaging-fixture\"\nversion = \"0.1.0\"\n")
-        .unwrap();
+    let manifest = Manifest::parse("id = \"packaging-fixture\"\nversion = \"0.1.0\"\n").unwrap();
     let text = toml::to_string(&manifest).unwrap();
     let core = wat::parse_str(format!(
         "(module (@custom \"kernel.plugin.manifest.v1\" {text:?}))"
@@ -509,7 +528,9 @@ fn packaging_preserves_metadata_and_reports_output_io_errors() {
     fs::create_dir_all(&directory).unwrap();
     let (input, manifest) = packaging_core(&directory);
     let output = directory.join("package");
-    ostler::PluginPackager::default().package(&input, &output).unwrap();
+    ostler::PluginPackager::default()
+        .package(&input, &output)
+        .unwrap();
     assert_eq!(
         Manifest::parse(&fs::read_to_string(output.join("plugin.toml")).unwrap()).unwrap(),
         manifest

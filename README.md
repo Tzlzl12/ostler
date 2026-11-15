@@ -415,7 +415,7 @@ RUST_LOG=ostler=debug scripts/cargo-safe run --locked --example interaction
 RUST_LOG=off scripts/cargo-safe run --locked --example profiler
 ```
 
-过滤器严格解析且禁用正则匹配；非法过滤器、非 UTF-8 环境值或 subscriber 初始化失败均可见地报错退出，不静默降级。日志只写 stderr，不改变 CLI stdout 的业务字节或最终错误契约。`minimal` 不安装 subscriber。
+过滤器严格解析且禁用正则匹配；逗号分隔的每条指令均不得带首尾空白，Unicode 空白同样拒绝，以避开上游解析器的字节偏移缺陷。非法过滤器、非 UTF-8 环境值或 subscriber 初始化失败均可见地报错退出，不静默降级。日志只写 stderr，不改变 CLI stdout 的业务字节或最终错误契约。`minimal` 不安装 subscriber。
 
 `Profiler` 与日志是独立通道：`RUST_LOG=off` 只关闭日志，不影响显式启用的有界记录或 `snapshot()`，快照无需 subscriber。tracing subscriber 是受信任宿主代码，不是故障隔离边界：回调可能同步执行、阻塞或 panic；不得回驱或等待同一个 Kernel（生命周期和 guest 执行槽租约可能仍在持有），也应避免在回调中递归访问内核。库在状态、策略和 Profiler 互斥锁外调用 subscriber，但不保证任意重入安全。
 

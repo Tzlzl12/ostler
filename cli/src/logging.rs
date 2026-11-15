@@ -7,6 +7,10 @@ pub(crate) fn init() -> Result<(), Box<dyn std::error::Error>> {
             return Err("RUST_LOG must be UTF-8".into());
         }
     };
+    // The upstream parser slices untrimmed input using trimmed byte offsets.
+    if directive.split(',').any(|part| part.trim() != part) {
+        return Err("invalid RUST_LOG: directives must not have surrounding whitespace".into());
+    }
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_regex(false)
         .parse(directive)
