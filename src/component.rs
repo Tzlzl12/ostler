@@ -11,6 +11,7 @@ use crate::{
     Error, FaultKind, InstanceId, Result,
     kernel::{CallContext, InvocationScope, Shared, Target},
     manifest::MAX_NAME_BYTES,
+    observation::StageGuard,
 };
 
 wasmtime::component::bindgen!({
@@ -188,23 +189,33 @@ impl HostCapability for HostState {
     async fn call(
         &mut self, resource: Resource<CapabilityLease>, method: String, payload: Vec<u8>,
     ) -> wasmtime::Result<std::result::Result<Vec<u8>, CallError>> {
-        let (alias, expected) = match self.table.get(&resource) {
-            Ok(lease) => (lease.alias.clone(), lease.target.clone()),
-            Err(_) => return Ok(Err(CallError::Revoked)),
-        };
-        let Some(shared) = self.shared.upgrade() else {
-            return Ok(Err(CallError::Revoked));
-        };
-        let resolved = match shared.resolve(self.owner, &self.scope, &alias) {
-            Ok(target) => target,
-            Err(error) => return Ok(Err(to_wire(error))),
-        };
-        if resolved.as_ref() != Some(&expected) {
-            return Ok(Err(CallError::Revoked));
-        }
-        let result = shared
-            .invoke(expected, self.context.clone(), method, payload)
+        // Capture at the host-call boundary, before resolving the lease, so
+        // denied/revoked calls still terminate a child of this guest invocation.
+        let nested = StageGuard::trace("nested_call");
+        let stage = &nested;
+        let result = nested
+            .instrument(async move {
+                let lease = self.table.get(&resource).map_err(|_| Error::Revoked)?;
+                let alias = lease.alias.clone();
+                let expected = lease.target.clone();
+                stage.call(
+                    expected.instance,
+                    &expected.capability,
+                    &method,
+                    self.context.chain.len(),
+                    payload.len(),
+                );
+                let shared = self.shared.upgrade().ok_or(Error::Revoked)?;
+                let resolved = shared.resolve(self.owner, &self.scope, &alias)?;
+                if resolved.as_ref() != Some(&expected) {
+                    return Err(Error::Revoked);
+                }
+                shared
+                    .invoke(expected, self.context.clone(), method, payload)
+                    .await
+            })
             .await;
+        nested.finish_runtime(&result);
         Ok(result.map_err(to_wire))
     }
 
