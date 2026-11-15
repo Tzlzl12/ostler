@@ -1,0 +1,36 @@
+format_version = 1
+
+[[packages]]
+path = "greeter"
+sha256 = "db14b7c76e761946cb6f73abd217c50aeffd30013edd31bb022b5e3b148eccaa"
+
+[packages.manifest]
+id = "example:greeter"
+version = "0.1.0"
+
+[packages.manifest.provides."example:greeter"]
+version = "1.0.0"
+
+[packages.manifest.provides."example:greeter".commands.greet]
+dependencies = ["uppercase"]
+
+[packages.manifest.dependencies.uppercase]
+id = "example:uppercase"
+version = "1.0.0"
+optional = false
+
+[[packages]]
+path = "uppercase"
+sha256 = "cb02946020737eb7379c5401c5420908f6d68ab3d7ef3838645c31064fa66701"
+
+[packages.manifest]
+id = "example-uppercase"
+version = "0.1.0"
+
+[packages.manifest.provides."example:uppercase"]
+version = "1.0.0"
+
+[packages.manifest.provides."example:uppercase".commands.convert]
+dependencies = []
+
+[packages.manifest.dependencies]

@@ -1,4 +1,4 @@
-//! A data-driven host: no compiled-in plugin identities, package paths, or bindings.
+//! Show each library stage; the no-argument invocation selects the bundled demo.
 
 use std::{
     io::{self, Write},
@@ -6,10 +6,10 @@ use std::{
 };
 
 use futures::executor::block_on;
-use ostler::Kernel;
+use ostler::{CollectionLimits, Kernel, PluginCollection, RuntimeConfig};
 
 const USAGE: &str =
-    "usage: interaction <runtime.toml> <instance> <capability> <method> [UTF-8 payload]";
+    "usage: interaction [<runtime.toml> <instance> <capability> <method> [UTF-8 payload]]";
 
 fn main() {
     if let Err(error) = run() {
@@ -20,37 +20,78 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let config_path = PathBuf::from(args.next().ok_or(USAGE)?);
-    let mut text_arg = || -> Result<String, Box<dyn std::error::Error>> {
-        args.next()
-            .ok_or(USAGE)?
-            .into_string()
-            .map_err(|_| "call arguments must be UTF-8".into())
+    let (config_path, instance, capability, method, payload) = if let Some(path) = args.next() {
+        let mut text_arg = || -> Result<String, Box<dyn std::error::Error>> {
+            args.next()
+                .ok_or(USAGE)?
+                .into_string()
+                .map_err(|_| "call arguments must be UTF-8".into())
+        };
+        let instance = text_arg()?;
+        let capability = text_arg()?;
+        let method = text_arg()?;
+        let payload = args
+            .next()
+            .map(|arg| arg.into_string())
+            .transpose()
+            .map_err(|_| "payload must be UTF-8")?
+            .unwrap_or_default();
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        (PathBuf::from(path), instance, capability, method, payload)
+    } else {
+        (
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/runtime.toml"),
+            "welcome".into(),
+            "example:greeter".into(),
+            "greet".into(),
+            "Ada".into(),
+        )
     };
-    let instance = text_arg()?;
-    let capability = text_arg()?;
-    let method = text_arg()?;
-    let payload = args
-        .next()
-        .map(|arg| arg.into_string())
-        .transpose()
-        .map_err(|_| "payload must be UTF-8")?
-        .unwrap_or_default();
-    if args.next().is_some() {
-        return Err(USAGE.into());
-    }
 
-    // Parsed during compilation; this file is not read when the host runs.
+    // These explicit reads are host IO, not IO hidden inside Builder::prepare.
+    eprintln!("[1] Read runtime configuration: {config_path:?}");
+    let config = RuntimeConfig::read(config_path)?;
+
+    eprintln!("[2] Resolve runtime limits and create the Kernel");
+    let limits = config.resolve_limits()?;
+    // Parsed during compilation; the policy file is not read at runtime.
     let policy = ostler::behavior_policy!("examples/host-policy.toml");
-    let (mut kernel, startup) = Kernel::builder()
-        .policy(policy)
-        .config_file(config_path)
-        .prepare()?;
+    let mut kernel = Kernel::with_policy(limits, policy)?;
+
+    eprintln!("[3] Read collection indexes (declarations only, no component compilation)");
+    let collection_limits = CollectionLimits::default();
+    let collections = config
+        .collections
+        .iter()
+        .map(|path| PluginCollection::read(path, &collection_limits))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    eprintln!("[4] Convert configuration and collection snapshots to an AssemblyRequest");
+    let request = config.assembly_request(&kernel, &collections)?;
+
+    eprintln!("[5] Assemble and inspect the plan (no IO or guest execution)");
+    let plan = kernel.assemble(request)?;
+    eprintln!("    roots: {:?}", plan.roots());
+    for candidate in plan.starts() {
+        eprintln!("    start {:?}, bindings: {:?}", candidate.name, candidate.bindings);
+    }
+    eprintln!("    initialization order: {:?}", plan.initialization_order());
+    eprintln!("    reused: {:?}", plan.reused());
+
+    eprintln!("[6] Prepare selected packages: read, verify, compile, then queue activation");
+    let startup = kernel.prepare_activation(plan)?;
 
     block_on(async {
+        eprintln!("[7] Drive activation, then wait for readiness");
         kernel.drive().await;
+        // Initialization failure already attempts batch rollback inside the Kernel;
+        // its error includes any cleanup failures. There is no successful receipt.
         let enabled = startup.wait().await?;
-        // Save call errors until after all of this batch's cleanups were attempted.
+
+        eprintln!("[8] Submit the business call, drive, then wait");
+        // Save all call errors, including local admission errors, until after stop.
         let response: Result<Vec<u8>, Box<dyn std::error::Error>> = async {
             let id = enabled
                 .instance(&instance)
@@ -61,6 +102,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(operation.wait().await?)
         }
         .await;
+
+        eprintln!("[9] Stop this batch in reverse initialization order, even after call failure");
         let stopped = kernel.stop_batch(&enabled).await;
         for entry in &stopped.results {
             if let Err(error) = &entry.result {

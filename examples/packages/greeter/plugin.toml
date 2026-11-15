@@ -1,0 +1,13 @@
+id = "example:greeter"
+version = "0.1.0"
+
+[provides."example:greeter"]
+version = "1.0.0"
+
+[provides."example:greeter".commands.greet]
+dependencies = ["uppercase"]
+
+[dependencies.uppercase]
+id = "example:uppercase"
+version = "1.0.0"
+optional = false

@@ -10,7 +10,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| "examples/runtime.toml".into());
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/runtime.toml")
+        });
     if args.next().is_some() {
         return Err("usage: profiler [runtime.toml]".into());
     }
@@ -19,9 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This also works after preparation failed or the Kernel was dropped. A GUI
     // would consume the same owned snapshot rather than parsing these lines.
     let snapshot = profiler.snapshot();
-    println!("session operation record parent cause phase name wall_ms result");
+    eprintln!("session operation record parent cause phase name wall_ms result");
     for record in snapshot.completed.iter().chain(&snapshot.active) {
-        println!(
+        eprintln!(
             "{} {} {} {:?} {:?} {:?} {:?} {:.3} {:?}",
             record.session,
             record.operation,
@@ -34,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             record.outcome,
         );
     }
-    println!(
+    eprintln!(
         "active={} dropped={} evicted={}",
         snapshot.active.len(),
         snapshot.dropped,

@@ -16,7 +16,7 @@ packaging = ["dep:wit-component"]
 client-generation = ["dep:quote", "dep:syn"]
 
 [[example]]
-name = "componentize"
+name = "prepare_plugins"
 required-features = ["packaging"]
 
 [dependencies]

@@ -1,8 +1,8 @@
-//! The dependency field is both the manifest source and a callable Rust client.
+//! A dedicated plugin exports inherent methods; only its reusable dependency has a trait.
 
-#[kernel_sdk::plugin]
+#[kernel_sdk::plugin(id = "example:greeter", api_version = "1.0.0")]
 mod plugin {
-    use example_contracts::{Greeting, UppercaseClient};
+    use example_contracts::UppercaseClient;
     use kernel_sdk::CallError;
 
     #[provider]
@@ -12,8 +12,8 @@ mod plugin {
     }
 
     #[export]
-    impl Greeting for Greeter {
-        fn greet(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+    impl Greeter {
+        pub fn greet(&mut self, payload: &[u8]) -> Result<Vec<u8>, CallError> {
             let converted = self.uppercase.convert(payload)?;
             let text = std::str::from_utf8(&converted).map_err(|_| {
                 CallError::Application(b"uppercase returned invalid UTF-8".to_vec())

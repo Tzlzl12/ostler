@@ -3,8 +3,8 @@ mod fixtures;
 use std::{fs, process::Stdio};
 
 use fixtures::{
-    TempDir, call, cleanup_runtime, cli, config, example_cores, failure, output, package, success,
-    uppercase_runtime, with_stdin,
+    TempDir, call, cleanup_runtime, cli, config, copy_package, failure, output, package_core,
+    success, uppercase_runtime, with_stdin,
 };
 use serde_json::{Value, json};
 
@@ -246,7 +246,7 @@ fn uppercase_manifest() -> Value {
 
 fn greeter_manifest() -> Value {
     json!({
-        "id": "example-greeter",
+        "id": "example:greeter",
         "version": "0.1.0",
         "provides": {
             "example:greeter": {
@@ -270,7 +270,7 @@ fn package_defaults_to_cwd_and_is_immediately_callable_without_moving_files() {
     let packaged = output(
         cli(directory.path())
             .arg("package")
-            .arg(&example_cores().uppercase),
+            .arg(package_core()),
     );
     success(&packaged);
     let mut entries: Vec<_> = fs::read_dir(directory.path())
@@ -283,8 +283,8 @@ fn package_defaults_to_cwd_and_is_immediately_callable_without_moving_files() {
     let config = config(
         directory.path(),
         &["."],
-        &[("formatter", "example-uppercase")],
-        "formatter",
+        &[("echoer", "cleanup-fixture")],
+        "echoer",
         None,
     );
     // Runtime package paths are relative to the config, not this process cwd.
@@ -293,25 +293,47 @@ fn package_defaults_to_cwd_and_is_immediately_callable_without_moving_files() {
         call(
             elsewhere.path(),
             &config,
-            "formatter",
-            "example:uppercase",
-            "convert",
+            "echoer",
+            "echo",
+            "echo",
         )
         .args(["--data", "Straße"]),
     );
     success(&response);
-    assert_eq!(response.stdout, b"STRASSE");
+    assert_eq!(response.stdout, "Straße".as_bytes());
 }
 
 #[test]
-fn explicit_packages_expose_real_declarations_and_greeter_calls_uppercase() {
+fn package_honors_an_explicit_output_directory() {
+    let directory = TempDir::new("explicit-package");
+    let packaged = output(
+        cli(directory.path())
+            .arg("package")
+            .arg(package_core())
+            .args(["--out-dir", "deployed"]),
+    );
+    success(&packaged);
+    assert!(!directory.path().join("plugin.wasm").exists());
+    assert!(!directory.path().join("plugin.toml").exists());
+    let package = directory.path().join("deployed");
+    let manifest = ostler::Manifest::parse(
+        &fs::read_to_string(package.join("plugin.toml")).unwrap(),
+    )
+    .unwrap();
+    let wasm = fs::read(package.join("plugin.wasm")).unwrap();
+    assert_eq!(ostler::Manifest::from_wasm(&wasm).unwrap(), manifest);
+    assert_eq!(manifest.id, "cleanup-fixture");
+}
+
+#[test]
+fn fixed_packages_expose_real_declarations_and_greeter_calls_uppercase() {
     let directory = TempDir::new("dependency-packages");
     let packages = directory.path().join("packages");
     fs::create_dir(&packages).unwrap();
     let greeter = packages.join("welcome");
     let uppercase = packages.join("formatter");
-    package(&example_cores().greeter, &greeter);
-    package(&example_cores().uppercase, &uppercase);
+    copy_package("greeter", &greeter);
+    copy_package("uppercase", &uppercase);
 
     for (package, expected) in [
         (&greeter, greeter_manifest()),
@@ -334,7 +356,7 @@ fn explicit_packages_expose_real_declarations_and_greeter_calls_uppercase() {
         directory.path(),
         &["packages/welcome", "packages/formatter"],
         &[
-            ("welcome", "example-greeter"),
+            ("welcome", "example:greeter"),
             ("formatter", "example-uppercase"),
         ],
         "welcome",

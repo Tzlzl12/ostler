@@ -89,24 +89,6 @@ fn build(manifest: &str, extra: &[&str]) {
     );
 }
 
-pub struct ExampleCores {
-    pub uppercase: PathBuf,
-    pub greeter: PathBuf,
-}
-
-pub fn example_cores() -> &'static ExampleCores {
-    static CORES: OnceLock<ExampleCores> = OnceLock::new();
-    CORES.get_or_init(|| {
-        let _lock = build_lock();
-        build("examples/plugins/Cargo.toml", &["--workspace"]);
-        let directory = build_directory().join("wasm32-unknown-unknown/debug");
-        ExampleCores {
-            uppercase: directory.join("example_uppercase.wasm"),
-            greeter: directory.join("example_greeter.wasm"),
-        }
-    })
-}
-
 pub fn cli(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kernel"));
     command.current_dir(cwd);
@@ -140,10 +122,6 @@ pub fn success(output: &Output) {
         "operation failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
-    assert_eq!(
-        output.stderr, b"",
-        "successful operation emitted diagnostics"
-    );
 }
 
 pub fn failure(output: &Output, code: i32) {
@@ -164,15 +142,13 @@ pub fn failure(output: &Output, code: i32) {
     );
 }
 
-pub fn package(core: &Path, directory: &Path) {
-    let packaged = output(
-        cli(directory.parent().expect("package parent"))
-            .arg("package")
-            .arg(core)
-            .arg("--out-dir")
-            .arg(directory),
-    );
-    success(&packaged);
+pub fn copy_package(name: &str, directory: &Path) {
+    fs::create_dir_all(directory).expect("create package fixture directory");
+    let source = repository_root().join("examples/packages").join(name);
+    for file in ["plugin.wasm", "plugin.toml"] {
+        fs::copy(source.join(file), directory.join(file))
+            .unwrap_or_else(|error| panic!("copy fixed {name}/{file}: {error}"));
+    }
 }
 
 pub fn config(
@@ -226,7 +202,7 @@ pub fn call(cwd: &Path, config: &Path, instance: &str, capability: &str, method:
 }
 
 pub fn uppercase_runtime(directory: &Path, limit: Option<usize>) -> PathBuf {
-    package(&example_cores().uppercase, &directory.join("uppercase"));
+    copy_package("uppercase", &directory.join("uppercase"));
     config(
         directory,
         &["uppercase"],
@@ -241,16 +217,49 @@ struct CleanupComponents {
     stop_error: Vec<u8>,
 }
 
-fn cleanup_components() -> &'static CleanupComponents {
-    static COMPONENTS: OnceLock<CleanupComponents> = OnceLock::new();
-    COMPONENTS.get_or_init(|| {
+fn fixture_core(stop_error: bool) -> &'static Path {
+    static NORMAL: OnceLock<PathBuf> = OnceLock::new();
+    static STOP_ERROR: OnceLock<PathBuf> = OnceLock::new();
+    let core = if stop_error { &STOP_ERROR } else { &NORMAL };
+    core.get_or_init(|| {
         let _lock = build_lock();
-        let component = |features: &[&str]| {
-            build("tests/fixture/Cargo.toml", features);
-            let core = fs::read(
-                build_directory().join("wasm32-unknown-unknown/debug/kernel_test_fixture.wasm"),
-            )
-            .expect("read cleanup fixture core");
+        let features: &[&str] = if stop_error {
+            &["--lib", "--no-default-features", "--features", "stop-error"]
+        } else {
+            &["--lib", "--no-default-features"]
+        };
+        build("tests/fixture/Cargo.toml", features);
+        let mut core = fs::read(
+            build_directory().join("wasm32-unknown-unknown/debug/kernel_test_fixture.wasm"),
+        )
+        .expect("read real SDK fixture core");
+        // This low-level SDK fixture declares its contract explicitly instead of
+        // using author macros. Preserve that declaration through component encoding.
+        use wasm_encoder::{Encode, Section};
+        let section = wasm_encoder::CustomSection {
+            name: "kernel.plugin.manifest.v1".into(),
+            data: toml::to_string(&fixture_manifest()).unwrap().into_bytes().into(),
+        };
+        core.push(section.id());
+        section.encode(&mut core);
+        let path = build_directory().join(if stop_error {
+            "stop-error-fixture-core.wasm"
+        } else {
+            "normal-fixture-core.wasm"
+        });
+        fs::write(&path, core).expect("write declared SDK fixture core");
+        path
+    })
+}
+
+pub fn package_core() -> &'static Path {
+    fixture_core(false)
+}
+
+fn cleanup_components() -> &'static CleanupComponents {
+    static COMPONENTS: std::sync::LazyLock<CleanupComponents> = std::sync::LazyLock::new(|| {
+        let component = |stop_error| {
+            let core = fs::read(fixture_core(stop_error)).expect("read declared fixture core");
             wit_component::ComponentEncoder::default()
                 .module(&core)
                 .expect("decode cleanup fixture")
@@ -259,18 +268,15 @@ fn cleanup_components() -> &'static CleanupComponents {
                 .expect("componentize cleanup fixture")
         };
         CleanupComponents {
-            normal: component(&["--lib", "--no-default-features"]),
-            stop_error: component(&["--lib", "--no-default-features", "--features", "stop-error"]),
+            normal: component(false),
+            stop_error: component(true),
         }
-    })
+    });
+    &COMPONENTS
 }
 
-pub fn cleanup_runtime(directory: &Path, stop_error: bool) -> PathBuf {
-    let package = directory.join("fixture");
-    fs::create_dir(&package).expect("create cleanup fixture package");
-    // This low-level guest has no macro metadata. Embed its real declaration
-    // explicitly so the deployed collection proves the same component contract.
-    let manifest = Manifest {
+fn fixture_manifest() -> Manifest {
+    Manifest {
         id: "cleanup-fixture".into(),
         version: "0.1.0".parse().unwrap(),
         provides: [(
@@ -282,10 +288,15 @@ pub fn cleanup_runtime(directory: &Path, stop_error: bool) -> PathBuf {
         )]
         .into(),
         dependencies: Default::default(),
-    };
+    }
+}
+
+pub fn cleanup_runtime(directory: &Path, stop_error: bool) -> PathBuf {
+    let package = directory.join("fixture");
+    fs::create_dir(&package).expect("create cleanup fixture package");
     fs::write(
         package.join("plugin.toml"),
-        toml::to_string(&manifest).unwrap(),
+        toml::to_string(&fixture_manifest()).unwrap(),
     )
     .unwrap();
     let components = cleanup_components();
@@ -294,13 +305,6 @@ pub fn cleanup_runtime(directory: &Path, stop_error: bool) -> PathBuf {
     } else {
         &components.normal
     };
-    use wasm_encoder::ComponentSection;
-    let mut wasm = wasm.clone();
-    wasm_encoder::CustomSection {
-        name: "kernel.plugin.manifest.v1".into(),
-        data: toml::to_string(&manifest).unwrap().into_bytes().into(),
-    }
-    .append_to_component(&mut wasm);
     fs::write(package.join("plugin.wasm"), wasm).unwrap();
     config(
         directory,

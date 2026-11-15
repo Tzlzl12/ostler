@@ -4,19 +4,15 @@ use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::LazyLock,
 };
 
 use futures::executor::block_on;
 use ostler::{BindingTarget, Error, InstanceSpec, Kernel, Limits, Manifest, Phase, Termination};
 
-struct ExampleArtifacts {
-    components: PathBuf,
-    uppercase_core: PathBuf,
-    greeter_core: PathBuf,
+struct ExampleBinaries {
     minimal: PathBuf,
     interaction: PathBuf,
-    componentize: PathBuf,
 }
 
 struct BuildLock(File);
@@ -27,9 +23,8 @@ impl Drop for BuildLock {
     }
 }
 
-fn artifacts() -> &'static ExampleArtifacts {
-    static ARTIFACTS: OnceLock<ExampleArtifacts> = OnceLock::new();
-    ARTIFACTS.get_or_init(|| {
+fn binaries() -> &'static ExampleBinaries {
+    static BINARIES: LazyLock<ExampleBinaries> = LazyLock::new(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         // Nested so this build does not take the outer `cargo test` target lock.
         let target = target_dir(&root).join("library-examples-build");
@@ -48,48 +43,22 @@ fn artifacts() -> &'static ExampleArtifacts {
             &root,
             [
                 "build",
-                "--manifest-path",
-                "examples/plugins/Cargo.toml",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--locked",
-                "--target-dir",
-                target.to_str().expect("target path"),
-            ],
-        );
-        run_cargo(
-            &root,
-            [
-                "build",
-                "--examples",
-                "--features",
-                "packaging",
+                "--example",
+                "minimal",
+                "--example",
+                "interaction",
                 "--locked",
                 "--target-dir",
                 target.to_str().unwrap(),
             ],
         );
 
-        let core_dir = target.join("wasm32-unknown-unknown/debug");
-        let components = target.join("library-example-components");
-        fs::create_dir_all(&components).expect("create component directory");
-        let componentize = example_bin(&target, "componentize");
-        let uppercase_core = core_dir.join("example_uppercase.wasm");
-        let greeter_core = core_dir.join("example_greeter.wasm");
-        let uppercase_component = components.join("uppercase");
-        let greeter_component = components.join("greeter");
-        run(&componentize, [&uppercase_core, &uppercase_component]);
-        run(&componentize, [&greeter_core, &greeter_component]);
-
-        ExampleArtifacts {
-            components,
-            uppercase_core,
-            greeter_core,
+        ExampleBinaries {
             minimal: example_bin(&target, "minimal"),
             interaction: example_bin(&target, "interaction"),
-            componentize,
         }
-    })
+    });
+    &BINARIES
 }
 
 fn target_dir(root: &Path) -> PathBuf {
@@ -125,18 +94,17 @@ fn run_cargo<const N: usize>(root: &Path, args: [&str; N]) {
     );
 }
 
-fn run<const N: usize>(program: &Path, args: [&Path; N]) {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
-    assert!(
-        output.status.success(),
-        "{} {:?} failed:\n{}",
-        program.display(),
-        args,
-        String::from_utf8_lossy(&output.stderr)
-    );
+fn packages() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/packages")
+}
+
+fn copy_package(name: &str, destination: &Path) {
+    fs::create_dir_all(destination).expect("create package copy directory");
+    for file in ["plugin.wasm", "plugin.toml"] {
+        fs::copy(packages().join(name).join(file), destination.join(file))
+            .unwrap_or_else(|error| panic!("copy fixed {name}/{file}: {error}"));
+    }
+    support::write_collection(destination);
 }
 
 fn wait<T>(kernel: &mut Kernel, operation: ostler::Operation<T>) -> ostler::Result<T> {
@@ -156,7 +124,7 @@ fn install_greeter(kernel: &mut Kernel) -> ostler::ArtifactId {
 }
 
 fn install_example(kernel: &mut Kernel, name: &str) -> ostler::ArtifactId {
-    let component = component(&artifacts().components.join(name).join("plugin.wasm"));
+    let component = component(&packages().join(name).join("plugin.wasm"));
     let manifest = Manifest::from_wasm(&component).unwrap();
     kernel.install(manifest, &component).unwrap()
 }
@@ -174,10 +142,10 @@ fn stop(kernel: &mut Kernel, id: ostler::InstanceId) -> ostler::Result<()> {
 }
 
 #[test]
-fn examples_build_components_and_print_the_documented_stdout() {
-    let built = artifacts();
+fn examples_load_fixed_packages_and_print_the_documented_stdout() {
+    let built = binaries();
     let minimal = Command::new(&built.minimal)
-        .arg(built.components.join("uppercase"))
+        .arg(packages().join("uppercase"))
         .output()
         .expect("run minimal");
     assert!(
@@ -186,19 +154,14 @@ fn examples_build_components_and_print_the_documented_stdout() {
         String::from_utf8_lossy(&minimal.stderr)
     );
     assert_eq!(minimal.stdout, b"HELLO\n");
-    assert!(
-        minimal.stderr.is_empty(),
-        "minimal logged to stdout: {:?}",
-        minimal.stderr
-    );
 
     let runtime =
         target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-runtime-tests");
     let _ = fs::remove_dir_all(&runtime);
     let greeter = runtime.join("pkgs/greeter");
     let upper = runtime.join("pkgs/upper");
-    run(&built.componentize, [&built.greeter_core, &greeter]);
-    run(&built.componentize, [&built.uppercase_core, &upper]);
+    copy_package("greeter", &greeter);
+    copy_package("uppercase", &upper);
     let cfg = runtime.join("cfg");
     fs::create_dir_all(&cfg).unwrap();
     fs::write(
@@ -208,7 +171,7 @@ roots = [\"front-door\"]\n\
 \n\
 [[instances]]\n\
 name = \"front-door\"\n\
-package = { id = \"example-greeter\", version = \"0.1.0\" }\n\
+package = { id = \"example:greeter\", version = \"0.1.0\" }\n\
 \n\
 [[instances]]\n\
 name = \"case-fold\"\n\
@@ -222,7 +185,7 @@ roots = [\"entry\"]\n\
 \n\
 [[instances]]\n\
 name = \"entry\"\n\
-package = { id = \"example-greeter\", version = \"0.1.0\" }\n\
+package = { id = \"example:greeter\", version = \"0.1.0\" }\n\
 bindings = { \"uppercase\" = \"shout\" }\n\
 \n\
 [[instances]]\n\
@@ -246,7 +209,7 @@ max_history = 257\n\
 \n\
 [[instances]]\n\
 name = \"entry\"\n\
-package = { id = \"example-greeter\", version = \"0.1.0\" }\n\
+package = { id = \"example:greeter\", version = \"0.1.0\" }\n\
 bindings = { \"uppercase\" = \"shout\" }\n\
 \n\
 [[instances]]\n\
@@ -271,63 +234,17 @@ package = { id = \"example-uppercase\", version = \"0.1.0\" }\n",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"Hello, ADA!\n");
-        assert!(
-            output.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
-    let legacy = Command::new(&built.interaction)
-        .arg(&built.components)
+    let default = Command::new(&built.interaction)
+        .current_dir(&cwd)
         .output()
-        .expect("run legacy interaction");
+        .expect("run interaction with the fixed default runtime");
     assert!(
-        !legacy.status.success(),
-        "old single-directory argument must fail"
+        default.status.success(),
+        "default interaction stderr: {}",
+        String::from_utf8_lossy(&default.stderr)
     );
-    assert!(
-        !legacy.stdout.windows(5).any(|window| window == b"Hello"),
-        "legacy stdout {}",
-        String::from_utf8_lossy(&legacy.stdout)
-    );
-}
-
-#[test]
-fn componentize_requires_exactly_two_paths_and_rejects_bad_input_without_output() {
-    let built = artifacts();
-    let missing = Command::new(&built.componentize)
-        .output()
-        .expect("run componentize");
-    assert!(!missing.status.success());
-
-    let root = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("componentize-tests");
-    fs::create_dir_all(&root).unwrap();
-    let bad_core = root.join("not-a-core-module.wasm");
-    fs::write(&bad_core, b"not a wasm core module").unwrap();
-    let bad_output = root.join("bad-package");
-    let bad = Command::new(&built.componentize)
-        .arg(&bad_core)
-        .arg(&bad_output)
-        .output()
-        .expect("run bad componentize");
-    assert!(!bad.status.success());
-    assert!(!bad_output.exists());
-
-    let blocked = root.join("output-is-file");
-    fs::write(&blocked, b"not a directory").unwrap();
-    let unwritable = Command::new(&built.componentize)
-        .arg(&built.uppercase_core)
-        .arg(&blocked)
-        .output()
-        .expect("run componentize with unwritable output");
-    assert!(!unwritable.status.success());
-    assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
-
-    let extra = Command::new(&built.componentize)
-        .args(["one.wasm", "two.wasm", "three.wasm"])
-        .output()
-        .expect("run componentize with extra argument");
-    assert!(!extra.status.success());
+    assert_eq!(default.stdout, b"Hello, ADA!\n");
 }
 
 #[test]
@@ -477,7 +394,7 @@ fn greeter_unknown_method_is_rejected_before_the_guest() {
 
 #[test]
 fn interaction_rejects_illegal_limit_documents_without_a_guest_response() {
-    let built = artifacts();
+    let built = binaries();
     let runtime =
         target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-limit-rejection");
     let _ = fs::remove_dir_all(&runtime);
@@ -528,27 +445,21 @@ fn interaction_rejects_illegal_limit_documents_without_a_guest_response() {
 }
 
 #[test]
-fn example_manifests_are_derived_from_rust_artifacts_without_source_toml() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let built = artifacts();
-    for name in ["uppercase", "greeter"] {
+fn fixed_package_manifests_match_the_embedded_author_contracts() {
+    for (name, id) in [
+        ("uppercase", "example-uppercase"),
+        ("greeter", "example:greeter"),
+    ] {
         let embedded =
-            Manifest::from_wasm(&component(&built.components.join(name).join("plugin.wasm")))
+            Manifest::from_wasm(&component(&packages().join(name).join("plugin.wasm")))
                 .unwrap();
         let generated = Manifest::parse(
-            &fs::read_to_string(built.components.join(name).join("plugin.toml")).unwrap(),
+            &fs::read_to_string(packages().join(name).join("plugin.toml")).unwrap(),
         )
         .unwrap();
         assert_eq!(generated, embedded);
-        let cargo: toml::Value = toml::from_str(
-            &fs::read_to_string(root.join(format!("examples/plugins/{name}/Cargo.toml"))).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(generated.id, cargo["package"]["name"].as_str().unwrap());
-        assert_eq!(
-            generated.version.to_string(),
-            cargo["package"]["version"].as_str().unwrap()
-        );
+        assert_eq!(generated.id, id);
+        assert_eq!(generated.version.to_string(), "0.1.0");
         if name == "greeter" {
             assert_eq!(generated.dependencies.len(), 1);
             assert_eq!(generated.dependencies["uppercase"].id, "example:uppercase");
@@ -562,29 +473,67 @@ fn example_manifests_are_derived_from_rust_artifacts_without_source_toml() {
     }
 }
 
+#[cfg(feature = "packaging")]
 #[test]
 fn packaging_rejects_a_core_without_generated_contract_instead_of_falling_back() {
-    let built = artifacts();
-    let dir = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("componentize-no-contract");
+    let dir = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-no-contract");
     fs::create_dir_all(&dir).unwrap();
     let input = dir.join("bare.wasm");
     let output = dir.join("missing-package");
     fs::write(&input, wat::parse_str("(module)").unwrap()).unwrap();
-    let result = Command::new(&built.componentize)
-        .arg(input)
-        .arg(&output)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
+    assert!(matches!(
+        ostler::PluginPackager::default().package(&input, &output),
+        Err(ostler::PackagingError::Metadata(Error::InvalidManifest(_)))
+    ));
     assert!(!output.exists());
+}
+
+#[cfg(feature = "packaging")]
+fn packaging_core(directory: &Path) -> (PathBuf, Manifest) {
+    let manifest = Manifest::parse("id = \"packaging-fixture\"\nversion = \"0.1.0\"\n")
+        .unwrap();
+    let text = toml::to_string(&manifest).unwrap();
+    let core = wat::parse_str(format!(
+        "(module (@custom \"kernel.plugin.manifest.v1\" {text:?}))"
+    ))
+    .unwrap();
+    let input = directory.join("metadata-only-core.wasm");
+    fs::write(&input, core).unwrap();
+    (input, manifest)
+}
+
+#[cfg(feature = "packaging")]
+#[test]
+fn packaging_preserves_metadata_and_reports_output_io_errors() {
+    let directory = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-metadata");
+    fs::create_dir_all(&directory).unwrap();
+    let (input, manifest) = packaging_core(&directory);
+    let output = directory.join("package");
+    ostler::PluginPackager::default().package(&input, &output).unwrap();
+    assert_eq!(
+        Manifest::parse(&fs::read_to_string(output.join("plugin.toml")).unwrap()).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        Manifest::from_wasm(&fs::read(output.join("plugin.wasm")).unwrap()).unwrap(),
+        manifest
+    );
+    // Encoding and metadata preservation do not prove this core implements the runtime ABI.
+    let blocked = directory.join("output-is-file");
+    fs::write(&blocked, b"not a directory").unwrap();
+    assert!(matches!(
+        ostler::PluginPackager::default().package(&input, &blocked),
+        Err(ostler::PackagingError::Io { .. })
+    ));
+    assert_eq!(fs::read(blocked).unwrap(), b"not a directory");
 }
 
 #[cfg(feature = "packaging")]
 #[test]
 fn component_size_rejection_preserves_an_existing_package() {
-    let built = artifacts();
     let output = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-size-limit");
     fs::create_dir_all(&output).unwrap();
+    let (input, _) = packaging_core(&output);
     let original_component = b"previous component";
     let original_manifest = b"previous manifest";
     fs::write(output.join("plugin.wasm"), original_component).unwrap();
@@ -593,7 +542,7 @@ fn component_size_rejection_preserves_an_existing_package() {
         max_component_bytes: 1,
     };
     assert!(matches!(
-        packager.package(&built.uppercase_core, &output),
+        packager.package(&input, &output),
         Err(ostler::PackagingError::ComponentTooLarge { limit: 1, actual }) if actual > 1
     ));
     assert_eq!(

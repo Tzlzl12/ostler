@@ -2,7 +2,7 @@
 
 一个可嵌入应用的 Rust / WebAssembly 插件宿主库原型。插件独立编译，宿主在运行时接收并启用组件，不为新业务能力重新编译。附带的 CLI 和 examples 是库的消费者，不接管你的应用主循环。
 
-作者接口是 Rust trait；动态边界是 WIT / Component Model，不传 Rust vtable，也不使用跨制品 `TypeId`。业务能力名、精确版本和字节协议由插件双方约定，宿主不包含 echo、搜索、UI 等业务分支。
+作者接口支持专有普通 Rust impl 和共享 Rust trait；动态边界是 WIT / Component Model，不传 Rust vtable，也不使用跨制品 `TypeId`。业务能力名、精确版本和字节协议由插件双方约定，宿主不包含 echo、搜索、UI 等业务分支。
 
 设计说明在 [`docs/`](docs/src/SUMMARY.md)。用 mdbook 打开：`mdbook serve docs`。那本书讲为什么这样设计、类型各自代表什么、一次启动怎么走；API 细节仍以源码和 `cargo doc` 为准。
 
@@ -53,7 +53,7 @@ cli/                     独立 kernel-cli crate，生成 kernel bin，仅向下
   src/args.rs              clap 类型化命令及互斥输入
   src/commands.rs          package / inspect / call 的宿主编排
   tests/                   真实 guest 的命令行行为验证
-examples/                可运行宿主、组件打包入口和独立 SDK 插件
+examples/                分阶段宿主、plugins/ 作者源码、packages/ 预构建交付包及维护打包入口
 tests/                   子代理编写的集成测试与真实 guest 夹具
 ```
 
@@ -78,7 +78,7 @@ cargo clippy --workspace --all-targets --all-features --locked -j2 -- -D warning
 cargo doc --workspace --all-features --no-deps --locked -j2
 ```
 
-测试会独立构建 Rust guest，然后使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。嵌套构建继承 `CARGO_BUILD_JOBS`，未设置时默认一个编译任务；外层 `-j` 不等于测试线程数，也不能约束其他进程。
+示例消费者测试直接读取仓库交付的 `examples/packages`；需要原始 core 的 SDK／打包测试仍显式构建独立 Rust guest，再使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。嵌套构建继承 `CARGO_BUILD_JOBS`，未设置时默认一个编译任务；外层 `-j` 不等于测试线程数，也不能约束其他进程。
 
 ### WSL／受限内存环境
 
@@ -95,25 +95,36 @@ scripts/cargo-safe test --workspace --locked
 
 ## 可运行示例
 
-库的正式示例放在 [`examples/`](examples/README.md)，不依赖测试夹具。先在仓库根目录运行最小链路：
+库的正式示例放在 [`examples/`](examples/README.md)。插件源在 `examples/plugins`，预构建产物随仓库交付在 `examples/packages`；正常宿主只加载交付包，不隐式编译或打包。先直接运行，无需 Wasm target 或 `packaging` feature：
 
 ```sh
-scripts/cargo-safe build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked
-scripts/cargo-safe run --features packaging --locked --example componentize -- examples/plugins/target/wasm32-unknown-unknown/debug/example_uppercase.wasm target/example-packages/formatter
 scripts/cargo-safe run --locked --example minimal
+# stdout: HELLO
+scripts/cargo-safe run --locked --example interaction
+# stdout: Hello, ADA!
+scripts/cargo-safe run --locked --example profiler
+# stdout 为空；stderr 为生命周期观测表。
 ```
 
-预期 stdout 为 `HELLO`。
+阶段说明与错误写 stderr，业务响应在显式停止成功后写 stdout。默认路径从构建时的仓库位置定位，不依赖运行期工作目录；包缺失、校验或编译失败会真实报错，不自动重建。
 
 | 示例 | 学习内容 |
 | --- | --- |
-| [`minimal`](examples/minimal.rs) | 单个真实插件的安装、激活、驱动、调用、停止 |
-| [`interaction`](examples/interaction.rs) | 读取运行时配置及目录包，自动装配、互调并显式停止；源码不指定插件名单 |
-| [`profiler`](examples/profiler.rs) | 宿主启用生命周期观测、读取结构化快照并自行展示，失败后仍可查询 |
-| [`componentize`](examples/componentize.rs) | 第二层工具调用 `PluginPackager` 的薄示例，输出固定目录包，不执行插件 |
-| [`plugins/`](examples/plugins/) | 共享 Rust 接口库和两个独立插件；无手写 plugin.toml |
+| [`minimal`](examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
+| [`interaction`](examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
+| [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
+| [`plugins/`](examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
+| [`packages/`](examples/packages/) | 两个固定目录包及共同 `plugins.toml` 索引，正常运行的实际输入 |
+| [`prepare_plugins`](examples/prepare_plugins.rs) | 仅维护时调用打包和索引 API；不执行 Cargo 或插件 |
 
-互调示例还需准备 greeter 与目录包；完整构建和配置命令见 [`examples/README.md`](examples/README.md)。`minimal` 保留低层单组件入门用途。
+interaction 无参数选择默认案例，也保留通用显式格式：
+
+```sh
+scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
+# stdout: Hello, ADA!
+```
+
+它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory>`，生成最终组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
 
 ## 嵌入宿主
 
@@ -241,7 +252,7 @@ max_history = 16
 
 [[instances]]
 name = "welcome"
-package = { id = "example-greeter", version = "0.1.0" }
+package = { id = "example:greeter", version = "0.1.0" }
 
 [[instances]]
 name = "formatter"
@@ -264,7 +275,7 @@ let (mut kernel, startup) = Kernel::builder()
 kernel.drive().await;
 let enabled = startup.wait().await?;
 // 用 enabled.instance(name) 找到本批 ID，再 capability / submit / drive。
-// 调用失败时也应显式尝试停止，完整写法见 examples/interaction.rs。
+// 调用失败时也应显式尝试停止，展开的阶段写法见 examples/interaction.rs。
 let stopped = kernel.stop_batch(&enabled).await;
 if !stopped.is_success() {
     return Err(format!("partial stop failures: {:?}", stopped.results).into());
@@ -440,7 +451,7 @@ dependencies = ["convert"]
 
 普通调用的依赖列表是允许使用的上界，不是静态分析得到的实际调用图。核在 resolve 与每次资源调用时都检查当前能力与方法，不能把其他命令或初始化时取得的句柄用来绕过限制。生命周期 init/stop 保留使用实例已声明、合法绑定依赖的规则；普通方法恰好叫 init 或 stop 不会变成生命周期入口。
 
-上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。`componentize` 仅示范调用该 API。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
+上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。维护示例 `prepare_plugins` 调用该 API，将交付物写入 `examples/packages`。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
 
 ### CLI
 
@@ -478,13 +489,13 @@ kernel call --config runtime.toml --instance welcome \
 
 ## 编写插件
 
-独立 guest crate 依赖 `kernel-sdk`。专有功能可以直接导出结构体的普通 impl，无需业务 trait 或共享接口 crate。需要共享契约、多方实现时，用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。完整接口示例见 [greeter](examples/plugins/greeter/src/lib.rs) 和 [共享接口](examples/plugins/contracts/src/lib.rs)。
+独立 guest crate 依赖 `kernel-sdk`。专有功能可以直接导出结构体的普通 impl，无需业务 trait 或共享接口 crate。需要共享契约、多方实现时，用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。对照 [greeter 的专有普通 impl](examples/plugins/greeter/src/lib.rs)、[uppercase 的 trait impl](examples/plugins/uppercase/src/lib.rs) 和 [共享 Uppercase 契约](examples/plugins/contracts/src/lib.rs)。
 
 - `#[kernel_sdk::plugin] mod plugin` 的插件 id 和发布版本默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。普通 impl 导出的能力使用插件 id 和显式的 `api_version`；trait 导出的能力 id/协议版本仍由 interface 独立定义，`api_version` 不覆盖它们。
 - 存在实际启用的普通公开导出时，必须声明 `#[kernel_sdk::plugin(api_version = "1.0.0")]`，不回退到插件版本。多个普通导出 impl 共用这一版本；仅有 trait 导出或普通方法全部被 cfg 禁用时不要求填写，也允许为其他构建配置预置该参数。缺参、重复参数及非字符串参数在编译期报错，版本格式沿用清单解析时的 SemVer 校验。
 - `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段，例如 `uppercase: UppercaseClient`。字段名就是绑定名，字段同时作为依赖来源与实际可调用对象。普通字段以各自 `Default` 初始化，不要求 provider 或客户端实现 `Default`。
 - `#[export] impl Provider` 仅导出其中的 `pub` 方法；私有方法、`pub(crate)` 方法、关联常量及未标记 impl 中的公开方法都不导出。多个导出普通 impl 合并到插件身份对应的同一能力下，所有公开方法都被 cfg 禁用时不声明该能力。同一能力内的方法不能重复，普通导出身份不能与 trait 导出身份重合；重复身份会导致生成清单被拒绝。
-- `#[export] impl Greeting for Greeter` 直接导出真实 Rust trait 实现，不再嵌套命令模块、重复 provide 别名或 state 参数。签名和缺失/多余方法由 Rust 编译器约束；不同 trait 的同名方法以 UFCS 分发，不生成私有命令 trait。
+- `#[export] impl Uppercase for UppercaseProvider` 直接导出真实 Rust trait 实现，不再嵌套命令模块、重复 provide 别名或 state 参数。签名和缺失/多余方法由 Rust 编译器约束；不同 trait 的同名方法以 UFCS 分发，不生成私有命令 trait。
 - 采用 provider 统一权限：所有导出命令都引用其全部依赖字段。客户端在 init 注入并持有到实例停止，缓存调用仍受核的当前命令授权与撤销检查；不推导任意方法体调用图。
 - 元数据通过 Rust 解析跨 crate trait/Client 类型，支持导入重命名和类型别名，不猜测客户端路径。漏标 require 的生成客户端字段因不能默认构造而编译失败。不要求手写 WIT、resolve 字符串或依赖表。
 - 当前同步字节 profile 保持 `&[u8] -> Result<Vec<u8>, CallError>`，不暗选 codec；input/output 自动描述仍未实现。支持导出 impl、方法、依赖/普通字段直接 `#[cfg]`；provider 条件变体应将 cfg 放到整个 plugin 模块，不支持项明确报错。
