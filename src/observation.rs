@@ -97,7 +97,8 @@ impl ObservationContext {
                 profile,
                 dispatch: self.dispatch.clone(),
                 parent: if span.is_disabled() {
-                    self.parent.clone()
+                    // Filtering a deferred stage must not erase its submitter.
+                    self.follows.as_ref().unwrap_or(&self.parent).clone()
                 } else {
                     span
                 },

@@ -480,26 +480,37 @@ fn initialization_fault_warns_even_without_debug_lifecycle_spans() {
         )
         .unwrap();
     let capture = Capture::default();
-    let dispatch = Dispatch::new(
-        tracing_subscriber::registry()
-            .with(capture.clone())
-            .with(tracing_subscriber::filter::LevelFilter::WARN),
-    );
-    let startup = tracing::dispatcher::with_default(&dispatch, || {
+    let dispatch = Dispatch::new(tracing_subscriber::registry().with(capture.clone()).with(
+        tracing_subscriber::filter::filter_fn(|metadata| {
+            metadata.target() != "ostler" || *metadata.level() <= tracing::Level::WARN
+        }),
+    ));
+    let startup = in_request(&dispatch, "activation-request", || {
         kernel
             .activate(vec![InstanceSpec::new("init-trap", artifact)])
             .unwrap()
     });
+    let driver = Capture::default();
+    let driver_dispatch = driver.dispatch();
+    std::thread::spawn(move || {
+        in_request(&driver_dispatch, "driver", || block_on(kernel.drive()));
+    })
+    .join()
+    .unwrap();
     assert!(matches!(
-        wait(&mut kernel, startup),
+        block_on(startup.wait()),
         Err(Error::ActivationFailed { .. })
     ));
+    assert!(driver.terminal("Init").is_empty());
     assert!(capture.terminal("Init").iter().any(|event| {
         event
             .get("event_level")
             .is_some_and(|level| level == "WARN")
             && event.get("error_kind").is_some_and(|kind| kind == "fault")
             && event.contains_key("instance")
+            && event
+                .get("request")
+                .is_some_and(|request| request == "activation-request")
             && outcome(event, "failed")
     }));
 }

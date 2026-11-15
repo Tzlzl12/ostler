@@ -405,6 +405,8 @@ cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- 
 
 库向统一 target `ostler` 发出 DEBUG `ostler.stage` span 与显式结束事件，包含 `phase`、`outcome`、`elapsed_us` 等字段；调用附带身份、能力、方法、深度、载荷字节数，故障摘要为 WARN，常规拒绝和业务错误为 DEBUG。标签限长并转义控制字符，不记录 payload、业务错误字节、配置全文或原始路径；这不是 guest 日志接口，SDK/WIT 不增加日志能力。
 
+宿主请求 span 仍启用时，过滤库的 DEBUG 阶段不会切断激活故障的提交关联；上下文在异线程推进和取消销毁时也由提交操作恢复。
+
 库不读取 `RUST_LOG`、不安装 subscriber、不创建隐藏线程。嵌入应用自行选择 subscriber；CLI、`interaction` 和 `profiler` 在参数解析成功后初始化一次 stderr、无 ANSI 的 subscriber。`RUST_LOG` 未设置或设置为空都明确为 `off`，例如：
 
 ```sh
