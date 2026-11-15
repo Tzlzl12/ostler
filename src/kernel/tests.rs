@@ -101,6 +101,8 @@ fn slot(kernel: &Kernel, id: InstanceId) -> Arc<GuestSlot> {
 
 fn enqueue(kernel: &Kernel, id: InstanceId) -> crate::Operation<Vec<u8>> {
     let (operation, completion) = Completion::pair(kernel.shared.changed.clone());
+    let call = crate::observation::StageGuard::trace("call");
+    let queue = call.scope(|| crate::observation::StageGuard::trace("call_queue_wait"));
     kernel
         .shared
         .state()
@@ -117,6 +119,8 @@ fn enqueue(kernel: &Kernel, id: InstanceId) -> crate::Operation<Vec<u8>> {
             payload: Vec::new(),
             completion,
             deadline: Instant::now() + Duration::from_secs(60),
+            call,
+            queue,
         });
     operation
 }
@@ -440,4 +444,124 @@ fn submit_rejects_an_unknown_command_without_enqueueing() {
     let entry = &kernel.shared.state().instances[&id];
     assert!(entry.queue.is_empty());
     assert!(!entry.worker);
+}
+
+#[test]
+fn diagnostic_callbacks_observe_unlocked_state_during_queue_cleanup() {
+    use std::sync::Weak;
+    use tracing_subscriber::{Layer, layer::Context as LayerContext, prelude::*};
+
+    struct Probe {
+        shared: Weak<super::state::Shared>,
+        blocked: Arc<AtomicUsize>,
+        callbacks: Arc<AtomicUsize>,
+    }
+
+    impl Probe {
+        fn check(&self) {
+            self.callbacks.fetch_add(1, Ordering::Relaxed);
+            if let Some(shared) = self.shared.upgrade() {
+                if shared.state.try_lock().is_err() {
+                    self.blocked.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Probe {
+        fn on_new_span(
+            &self, _: &tracing::span::Attributes<'_>, _: &tracing::span::Id, _: LayerContext<'_, S>,
+        ) {
+            self.check();
+        }
+
+        fn on_record(
+            &self, _: &tracing::span::Id, _: &tracing::span::Record<'_>, _: LayerContext<'_, S>,
+        ) {
+            self.check();
+        }
+
+        fn on_event(&self, _: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+            self.check();
+        }
+
+        fn on_enter(&self, _: &tracing::span::Id, _: LayerContext<'_, S>) {
+            self.check();
+        }
+
+        fn on_exit(&self, _: &tracing::span::Id, _: LayerContext<'_, S>) {
+            self.check();
+        }
+
+        fn on_close(&self, _: tracing::span::Id, _: LayerContext<'_, S>) {
+            self.check();
+        }
+    }
+
+    fn callable(kernel: &Kernel, name: &str) -> InstanceId {
+        let id = running(kernel, name);
+        kernel
+            .shared
+            .state()
+            .instances
+            .get_mut(&id)
+            .unwrap()
+            .manifest
+            .provides
+            .insert(
+                "echo".into(),
+                ProvidedCapability {
+                    version: Version::new(1, 0, 0),
+                    commands: [("noop".into(), CommandDecl::default())].into(),
+                },
+            );
+        id
+    }
+
+    let mut kernel = Kernel::new(Limits {
+        max_history: 0,
+        ..Limits::default()
+    })
+    .unwrap();
+    let blocked = Arc::new(AtomicUsize::new(0));
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(Probe {
+        shared: Arc::downgrade(&kernel.shared),
+        blocked: blocked.clone(),
+        callbacks: callbacks.clone(),
+    }));
+    tracing::dispatcher::with_default(&dispatch, || {
+        let id = callable(&kernel, "pruned");
+        let handle = kernel.capability(id, "echo").unwrap();
+        let cancelled = kernel.submit(&handle, "noop", Vec::new()).unwrap();
+        assert_eq!(cancelled.cancel(), CancelResult::QueuedCancelled);
+        let revoked = kernel.submit(&handle, "noop", Vec::new()).unwrap();
+        assert_eq!(ready(cancelled), Err(Error::Cancelled));
+        kernel.shared.end(id, None);
+        assert_eq!(ready(revoked), Err(Error::Revoked));
+        assert!(
+            kernel.instances().is_empty(),
+            "history eviction must still take effect"
+        );
+        futures::executor::block_on(kernel.drive());
+
+        let id = callable(&kernel, "worker-prune");
+        let handle = kernel.capability(id, "echo").unwrap();
+        let cancelled = kernel.submit(&handle, "noop", Vec::new()).unwrap();
+        assert_eq!(cancelled.cancel(), CancelResult::QueuedCancelled);
+        futures::executor::block_on(kernel.drive());
+        assert_eq!(ready(cancelled), Err(Error::Cancelled));
+
+        let id = callable(&kernel, "worker-result");
+        let handle = kernel.capability(id, "echo").unwrap();
+        let revoked = kernel.submit(&handle, "noop", Vec::new()).unwrap();
+        futures::executor::block_on(kernel.drive());
+        assert_eq!(ready(revoked), Err(Error::Revoked));
+    });
+    assert!(callbacks.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        blocked.load(Ordering::Relaxed),
+        0,
+        "subscriber ran under the state mutex"
+    );
 }

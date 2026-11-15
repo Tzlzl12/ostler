@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::RuntimeConfig;
 use crate::{
     CollectionLimits, EnabledPlugins, Kernel, ManagementError, Operation, PluginCollection,
-    profiler::{ProfileContext, ProfilePhase},
+    observation::ObservationContext, profiler::ProfilePhase,
 };
 
 impl Kernel {
@@ -21,11 +21,11 @@ impl Kernel {
     pub fn configure(
         &mut self, config: RuntimeConfig,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
-        self.configure_profiled(config, &self.shared.profile.clone())
+        self.configure_profiled(config, &self.profile_context())
     }
 
     pub(crate) fn configure_profiled(
-        &mut self, config: RuntimeConfig, profile: &ProfileContext,
+        &mut self, config: RuntimeConfig, profile: &ObservationContext,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
         profile.observe(ProfilePhase::Configure, |context| {
             config.validate()?;
@@ -50,14 +50,15 @@ impl Kernel {
                 .collections
                 .iter()
                 .map(|index| {
-                    let absolute = std::path::absolute(index).map_err(|source| {
-                        ManagementError::Io {
+                    let absolute =
+                        std::path::absolute(index).map_err(|source| ManagementError::Io {
                             path: index.clone(),
                             source,
-                        }
-                    })?;
+                        })?;
                     self.authorize_package_directory(
-                        absolute.parent().expect("an absolute index path has a parent"),
+                        absolute
+                            .parent()
+                            .expect("an absolute index path has a parent"),
                     )?;
                     Ok(PluginCollection::read(&absolute, &collection_limits)?)
                 })

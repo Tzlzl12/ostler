@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use super::RuntimeConfig;
 use crate::{
     BehaviorPolicy, EnabledPlugins, Kernel, LimitAllowance, Limits, ManagementError, Operation,
-    profiler::{ProfileContext, ProfilePhase, Profiler},
+    observation::ObservationContext,
+    profiler::{ProfilePhase, Profiler},
 };
 
 #[derive(Debug)]
@@ -77,13 +78,14 @@ impl KernelBuilder {
             .as_ref()
             .map(Profiler::session)
             .unwrap_or_default();
+        let profile = ObservationContext::capture(profile);
         profile.observe(ProfilePhase::Prepare, |context| {
             self.prepare_profiled(context)
         })
     }
 
     fn prepare_profiled(
-        self, profile: &ProfileContext,
+        self, profile: &ObservationContext,
     ) -> Result<(Kernel, Operation<EnabledPlugins>), ManagementError> {
         if self.conflicting_sources {
             return Err(ManagementError::InvalidConfig(
@@ -104,7 +106,8 @@ impl KernelBuilder {
             config.resolve_limits_with(&self.limits, self.allowance.as_ref())
         })?;
         let mut kernel = Kernel::construct(limits, policy, self.allowance, profile.clone())?;
-        let context = profile.clone().with_kernel(kernel.shared.state().kernel);
+        let kernel_id = kernel.shared.state().kernel;
+        let context = profile.clone().with_kernel(kernel_id);
         let operation = kernel.configure_profiled(config, &context)?;
         Ok((kernel, operation))
     }

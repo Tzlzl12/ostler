@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AssemblyError, AssemblyRequest, BindingTarget, InstanceCandidate, Kernel, LimitAllowance,
     LimitOverrides, Limits, ManagementError, PackageId, Phase, PluginCollection, PluginSource,
-    manifest::validate_name,
-    package,
-    profiler::{ProfileContext, ProfilePhase},
+    manifest::validate_name, observation::ObservationContext, package, profiler::ProfilePhase,
 };
 
 mod application;
@@ -72,11 +70,11 @@ impl RuntimeConfig {
     /// Synchronous, bounded file IO. Symlinks follow operating-system rules;
     /// relative paths use the given file's location, not its symlink target.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, ManagementError> {
-        Self::read_profiled(path, &ProfileContext::default())
+        Self::read_profiled(path, &ObservationContext::default())
     }
 
     fn read_profiled(
-        path: impl AsRef<Path>, profile: &ProfileContext,
+        path: impl AsRef<Path>, profile: &ObservationContext,
     ) -> Result<Self, ManagementError> {
         let path = path.as_ref();
         let path = if path.is_absolute() {
@@ -219,8 +217,14 @@ impl RuntimeConfig {
                 )));
             }
         }
-        if self.collections.iter().any(|path| path.as_os_str().is_empty()) {
-            return Err(ManagementError::InvalidConfig("empty collection index path".into()));
+        if self
+            .collections
+            .iter()
+            .any(|path| path.as_os_str().is_empty())
+        {
+            return Err(ManagementError::InvalidConfig(
+                "empty collection index path".into(),
+            ));
         }
         let mut names = BTreeSet::new();
         for instance in &self.instances {

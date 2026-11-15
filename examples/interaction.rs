@@ -1,5 +1,8 @@
 //! Show each library stage; the no-argument invocation selects the bundled demo.
 
+#[path = "support/logging.rs"]
+mod logging;
+
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -49,6 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "Ada".into(),
         )
     };
+    logging::init()?;
 
     // These explicit reads are host IO, not IO hidden inside Builder::prepare.
     eprintln!("[1] Read runtime configuration: {config_path:?}");
@@ -75,9 +79,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let plan = kernel.assemble(request)?;
     eprintln!("    roots: {:?}", plan.roots());
     for candidate in plan.starts() {
-        eprintln!("    start {:?}, bindings: {:?}", candidate.name, candidate.bindings);
+        eprintln!(
+            "    start {:?}, bindings: {:?}",
+            candidate.name, candidate.bindings
+        );
     }
-    eprintln!("    initialization order: {:?}", plan.initialization_order());
+    eprintln!(
+        "    initialization order: {:?}",
+        plan.initialization_order()
+    );
     eprintln!("    reused: {:?}", plan.reused());
 
     eprintln!("[6] Prepare selected packages: read, verify, compile, then queue activation");

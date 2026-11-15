@@ -25,6 +25,23 @@ scripts/cargo-safe run --locked --example profiler
 
 `minimal` 和 `interaction` 的阶段说明、错误都写 stderr，成功停止后才把业务响应写 stdout（追加一个换行）。只看阶段可将 stdout 重定向到文件；只看业务结果可将 stderr 重定向到文件。缺失或损坏的包会真实报错，不重建、不下载、不回退到源码。
 
+### 宿主日志与信任边界
+
+`interaction`、`profiler` 通过私有 [`support/logging.rs`](support/logging.rs) 在参数解析成功后初始化一次宿主 subscriber；`minimal` 保持不变。默认 `RUST_LOG` 未设置或为空时明确为 `off`。例如：
+
+```sh
+RUST_LOG=ostler=debug scripts/cargo-safe run --locked --example interaction
+RUST_LOG=ostler=debug scripts/cargo-safe run --locked --example profiler
+RUST_LOG=off scripts/cargo-safe run --locked --example profiler
+```
+
+日志 target 统一为 `ostler`，DEBUG 阶段 span/结束事件展示 phase、outcome、elapsed_us，普通调用还展示身份、能力、方法、深度及字节数；故障有 WARN 摘要。标签限长且转义，不记录载荷或业务错误字节，不提供 guest 日志接口。日志只写 stderr、禁用 ANSI，不改变 stdout。过滤器严格解析并禁用 regex；非法过滤器、非 UTF-8 `RUST_LOG` 和初始化失败都报错，不吞失败。库本身不读环境、不安装 subscriber，也不创建隐藏线程。
+
+subscriber 是受信任宿主代码，不是故障隔离：回调可同步阻塞或 panic，不得回驱或等待同一个 Kernel；阶段可能仍持有生命周期或 guest 执行槽租约。状态、策略与 Profiler 锁之外调用 subscriber 不代表任意重入安全。
+
+`Profiler` 是独立的有界结构化记录通道，`snapshot()` 不依赖 subscriber。`RUST_LOG=off` 不影响 `.profiler(...)` 启用的记录；上面的第三条命令仍输出快照表。日志与快照都不是 CPU 采样，父子历时不能直接相加。
+
+
 三个宿主的默认路径都从 `CARGO_MANIFEST_DIR/examples` 定位，不依赖进程工作目录。显式给出的路径仍按调用方工作目录解释；配置中的相对索引路径按配置文件所在目录解析，索引中的包路径按索引目录解析。
 
 ### 最小链路：一个组件

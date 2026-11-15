@@ -16,8 +16,9 @@ use super::{
     slot::Slot,
 };
 use crate::{
-    BehaviorPolicy, Error, LimitAllowance, Limits, Manifest, Result, profiler::ProfileContext,
+    BehaviorPolicy, Error, LimitAllowance, Limits, Manifest, Result,
     package::{PackageId, PackageRegistration},
+    profiler::ProfileContext,
 };
 
 /// An incarnation, not a reusable instance name. IDs are scoped to a kernel.
@@ -151,33 +152,57 @@ impl Shared {
     }
 
     pub(super) fn end(&self, id: InstanceId, error: Option<Error>) {
-        let mut state = self.state();
-        if let Some(entry) = state.instances.get_mut(&id) {
-            if entry.phase == Phase::Ended {
-                return;
-            }
-            entry.phase = Phase::Ended;
-            entry.termination = Some(if error.is_some() {
-                Termination::Faulted
+        let queue = {
+            let mut state = self.state();
+            let queue = if let Some(entry) = state.instances.get_mut(&id) {
+                if entry.phase == Phase::Ended {
+                    return;
+                }
+                entry.phase = Phase::Ended;
+                entry.termination = Some(if error.is_some() {
+                    Termination::Faulted
+                } else {
+                    Termination::Clean
+                });
+                // Diagnostics retain the category, not business error payloads.
+                entry.last_error = error.map(|error| match error {
+                    Error::Application(_) => Error::Application(Vec::new()),
+                    other => other,
+                });
+                entry.handles = 0;
+                entry.bindings.clear();
+                std::mem::take(&mut entry.queue)
             } else {
-                Termination::Clean
-            });
-            // Diagnostics retain the category, not business error payloads.
-            entry.last_error = error.map(|error| match error {
-                Error::Application(_) => Error::Application(Vec::new()),
-                other => other,
-            });
-            entry.handles = 0;
-            entry.bindings.clear();
-            for mut request in entry.queue.drain(..) {
-                request.completion.finish(Err(Error::Revoked));
+                VecDeque::new()
+            };
+            if state.instances.contains_key(&id) {
+                state.history.push_back(id);
             }
-            state.history.push_back(id);
+            queue
+        };
+        for request in queue {
+            request.finish(Err(Error::Revoked));
         }
-        while state.history.len() > self.limits.max_history {
-            if let Some(old) = state.history.pop_front() {
-                state.instances.remove(&old);
+        // Evict by ownership transfer, without an intermediate allocation or
+        // dropping an entry's observation guards under the state mutex.
+        loop {
+            let evicted = {
+                let mut state = self.state();
+                let mut evicted = None;
+                while state.history.len() > self.limits.max_history {
+                    if let Some(old) = state.history.pop_front() {
+                        evicted = state.instances.remove(&old);
+                        if evicted.is_some() {
+                            break;
+                        }
+                    }
+                }
+                evicted
+            };
+            if evicted.is_none() {
+                break;
             }
+            drop(evicted);
         }
     }
 }

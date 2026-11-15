@@ -18,6 +18,7 @@ mod error;
 mod kernel;
 mod limits;
 mod manifest;
+mod observation;
 mod operation;
 mod package;
 mod policy;

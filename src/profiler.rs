@@ -228,6 +228,10 @@ impl ProfileContext {
         self
     }
 
+    pub(crate) fn kernel(&self) -> Option<u64> {
+        self.kernel
+    }
+
     pub(crate) fn detached(mut self) -> Self {
         self.parent = None;
         self.operation = 0;
@@ -241,9 +245,12 @@ impl ProfileContext {
         self
     }
 
-    pub(crate) fn begin(&self, phase: ProfilePhase) -> ProfileGuard {
+    pub(crate) fn begin(&self, phase: ProfilePhase) -> ProfileTicket {
         let Some(profiler) = &self.profiler else {
-            return ProfileGuard::default();
+            return ProfileTicket {
+                context: self.clone(),
+                id: None,
+            };
         };
         let id = profiler.0.next_id();
         let operation = if self.operation == 0 {
@@ -280,39 +287,21 @@ impl ProfileContext {
         } else {
             state.dropped = state.dropped.saturating_add(1);
         }
-        ProfileGuard {
+        ProfileTicket {
             context,
             id: retained.then_some(id),
         }
     }
-
-    pub(crate) fn measure<T, E>(
-        &self, phase: ProfilePhase, work: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        let guard = self.begin(phase);
-        let result = work();
-        guard.finish_result(&result);
-        result
-    }
-
-    pub(crate) fn observe<T, E>(
-        &self, phase: ProfilePhase, work: impl FnOnce(&ProfileContext) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let guard = self.begin(phase);
-        let result = work(&guard.context());
-        guard.finish_result(&result);
-        result
-    }
 }
 
-/// Dropping an unfinished guard means interruption, never an inferred success.
+/// Pure recorder ticket. Its owner explicitly chooses the terminal outcome.
 #[derive(Default)]
-pub(crate) struct ProfileGuard {
+pub(crate) struct ProfileTicket {
     context: ProfileContext,
     id: Option<u64>,
 }
 
-impl ProfileGuard {
+impl ProfileTicket {
     pub(crate) fn context(&self) -> ProfileContext {
         self.context.clone()
     }
@@ -353,14 +342,6 @@ impl ProfileGuard {
         }
     }
 
-    pub(crate) fn finish_result<T, E>(self, result: &Result<T, E>) {
-        self.finish(if result.is_ok() {
-            ProfileOutcome::Success
-        } else {
-            ProfileOutcome::Failed
-        });
-    }
-
     pub(crate) fn finish(mut self, outcome: ProfileOutcome) {
         self.close(outcome);
     }
@@ -386,12 +367,6 @@ impl ProfileGuard {
             }
             state.completed.push_back(record);
         }
-    }
-}
-
-impl Drop for ProfileGuard {
-    fn drop(&mut self) {
-        self.close(ProfileOutcome::Interrupted);
     }
 }
 

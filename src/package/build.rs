@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{COMPONENT_FILE, MANIFEST_FILE, MAX_TEXT_BYTES};
-use crate::{Error, Limits, Manifest};
+use crate::{Error, Limits, Manifest, observation::StageGuard};
 
 /// Failures while validating or writing a directory package.
 #[derive(Debug, thiserror::Error)]
@@ -81,40 +81,46 @@ impl PluginPackager {
     pub fn package(
         &self, input: impl AsRef<Path>, directory: impl AsRef<Path>,
     ) -> Result<PackagedPlugin, PackagingError> {
-        let input = input.as_ref();
-        let directory = directory.as_ref();
-        let module = fs::read(input).map_err(|source| io_error(input, source))?;
-        let manifest = Manifest::from_wasm(&module)?;
-        let component = wit_component::ComponentEncoder::default()
-            .module(&module)
-            .and_then(|encoder| encoder.validate(true).encode())
-            .map_err(|error| PackagingError::Component(error.to_string()))?;
-        if Manifest::from_wasm(&component)? != manifest {
-            return Err(PackagingError::Metadata(Error::InvalidManifest(
-                "component encoding changed the embedded contract".into(),
-            )));
-        }
-        if component.len() > self.max_component_bytes {
-            return Err(PackagingError::ComponentTooLarge {
-                limit: self.max_component_bytes,
-                actual: component.len(),
-            });
-        }
-        let text = toml::to_string(&manifest)?;
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(PackagingError::ManifestTooLarge { actual: text.len() });
-        }
+        let guard = StageGuard::trace("package");
+        let result = guard.scope(|| {
+            let input = input.as_ref();
+            let directory = directory.as_ref();
+            let module = fs::read(input).map_err(|source| io_error(input, source))?;
+            let manifest = Manifest::from_wasm(&module)?;
+            guard.name(&manifest.id);
+            let component = wit_component::ComponentEncoder::default()
+                .module(&module)
+                .and_then(|encoder| encoder.validate(true).encode())
+                .map_err(|error| PackagingError::Component(error.to_string()))?;
+            if Manifest::from_wasm(&component)? != manifest {
+                return Err(PackagingError::Metadata(Error::InvalidManifest(
+                    "component encoding changed the embedded contract".into(),
+                )));
+            }
+            if component.len() > self.max_component_bytes {
+                return Err(PackagingError::ComponentTooLarge {
+                    limit: self.max_component_bytes,
+                    actual: component.len(),
+                });
+            }
+            let text = toml::to_string(&manifest)?;
+            if text.len() > MAX_TEXT_BYTES {
+                return Err(PackagingError::ManifestTooLarge { actual: text.len() });
+            }
 
-        fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
-        let component_path = directory.join(COMPONENT_FILE);
-        fs::write(&component_path, component)
-            .map_err(|source| io_error(&component_path, source))?;
-        let manifest_path = directory.join(MANIFEST_FILE);
-        fs::write(&manifest_path, text).map_err(|source| io_error(&manifest_path, source))?;
-        Ok(PackagedPlugin {
-            directory: directory.to_owned(),
-            manifest,
-        })
+            fs::create_dir_all(directory).map_err(|source| io_error(directory, source))?;
+            let component_path = directory.join(COMPONENT_FILE);
+            fs::write(&component_path, component)
+                .map_err(|source| io_error(&component_path, source))?;
+            let manifest_path = directory.join(MANIFEST_FILE);
+            fs::write(&manifest_path, text).map_err(|source| io_error(&manifest_path, source))?;
+            Ok(PackagedPlugin {
+                directory: directory.to_owned(),
+                manifest,
+            })
+        });
+        guard.finish_result(&result);
+        result
     }
 }
 

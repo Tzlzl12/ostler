@@ -19,7 +19,7 @@ use wasmtime::{Config, Engine};
 
 use crate::{
     BehaviorPolicy, Error, KernelBuilder, LimitAllowance, Limits, Result,
-    profiler::{ProfileContext, ProfilePhase},
+    observation::ObservationContext, profiler::ProfilePhase,
 };
 
 mod artifact;
@@ -67,13 +67,13 @@ impl Kernel {
             limits,
             BehaviorPolicy::unrestricted(),
             None,
-            ProfileContext::default(),
+            ObservationContext::default(),
         )
     }
 
     /// Restrict this Kernel's directory loading, assembly and dependency reuse.
     pub fn with_policy(limits: Limits, policy: BehaviorPolicy) -> Result<Self> {
-        Self::construct(limits, policy, None, ProfileContext::default())
+        Self::construct(limits, policy, None, ObservationContext::default())
     }
 
     /// Prepare configuration-driven work with explicit program-side grants.
@@ -83,11 +83,11 @@ impl Kernel {
 
     pub(crate) fn construct(
         limits: Limits, policy: BehaviorPolicy, allowance: Option<LimitAllowance>,
-        profile: ProfileContext,
+        profile: ObservationContext,
     ) -> Result<Self> {
         let guard = profile.begin(ProfilePhase::Construct);
         let context = guard.context();
-        let result = (|| {
+        let result = guard.scope(|| {
             limits.validate()?;
             let policy = policy.freeze()?;
             let mut config = Config::new();
@@ -101,7 +101,7 @@ impl Kernel {
                 limits,
                 policy: Mutex::new(policy),
                 allowance,
-                profile: profile.with_kernel(kernel).detached(),
+                profile: profile.recording().with_kernel(kernel).detached(),
                 lifecycle: AsyncMutex::new(()),
                 changed: Arc::new(Event::new()),
                 state: Mutex::new(State {
@@ -117,7 +117,7 @@ impl Kernel {
                 shared: Arc::new(shared),
                 work: FuturesUnordered::new(),
             })
-        })();
+        });
         guard.finish_result(&result);
         result
     }
@@ -127,8 +127,8 @@ impl Kernel {
         &self.shared.limits
     }
 
-    pub(crate) fn profile_context(&self) -> &ProfileContext {
-        &self.shared.profile
+    pub(crate) fn profile_context(&self) -> ObservationContext {
+        ObservationContext::capture(self.shared.profile.clone())
     }
 
     /// Authorize this running incarnation for subsequent reuse requests.

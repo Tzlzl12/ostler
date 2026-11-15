@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use super::{CollectionError, PackageId, PackageInfo, PackageRef, collection};
 use crate::{
-    Kernel, ManagementError, Manifest, package,
-    profiler::{ProfileContext, ProfileOutcome, ProfilePhase},
+    Kernel, ManagementError, Manifest,
+    observation::ObservationContext,
+    package,
+    profiler::{ProfileOutcome, ProfilePhase},
 };
 
 /// Package identity is occupied only by directory admission, never by raw install.
@@ -68,18 +70,31 @@ impl Kernel {
 
     /// Directory registrations sorted by identity. Raw installs are not packages.
     pub fn packages(&self) -> Vec<PackageInfo> {
-        self.shared.state().packages.values().map(|entry| entry.info.clone()).collect()
+        self.shared
+            .state()
+            .packages
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect()
     }
 
     /// Look up an exact package identity without IO or guest execution.
     pub fn package(&self, identity: &PackageId) -> Option<PackageInfo> {
-        self.shared.state().packages.get(identity).map(|entry| entry.info.clone())
+        self.shared
+            .state()
+            .packages
+            .get(identity)
+            .map(|entry| entry.info.clone())
     }
 
     /// All registered sources for an identity, in registration order.
     pub fn package_sources(&self, identity: &PackageId) -> Vec<PathBuf> {
-        self.shared.state().packages.get(identity)
-            .map(|entry| entry.info.directories.clone()).unwrap_or_default()
+        self.shared
+            .state()
+            .packages
+            .get(identity)
+            .map(|entry| entry.info.directories.clone())
+            .unwrap_or_default()
     }
 
     /// Read a handwritten or SDK package, validate/compile, then register.
@@ -90,24 +105,31 @@ impl Kernel {
     pub fn register(
         &mut self, directory: impl AsRef<Path>,
     ) -> Result<PackageInfo, ManagementError> {
-        self.register_profiled(directory.as_ref(), &self.shared.profile.clone())
+        self.register_profiled(directory.as_ref(), &self.profile_context())
     }
 
     fn register_profiled(
-        &mut self, directory: &Path, profile: &ProfileContext,
+        &mut self, directory: &Path, profile: &ObservationContext,
     ) -> Result<PackageInfo, ManagementError> {
         profile.observe(ProfilePhase::PackageLoad, |context| {
             let directory = self.authorize_package_directory(directory)?;
             let text = context.measure(ProfilePhase::ManifestRead, || {
                 package::read_text(&directory.join(package::MANIFEST_FILE))
             })?;
-            let manifest = context.measure(ProfilePhase::ManifestValidate, || Manifest::parse(&text))?;
-            let identity = PackageId { id: manifest.id.clone(), version: manifest.version.clone() };
+            let manifest =
+                context.measure(ProfilePhase::ManifestValidate, || Manifest::parse(&text))?;
+            let identity = PackageId {
+                id: manifest.id.clone(),
+                version: manifest.version.clone(),
+            };
             if self.shared.state().packages.contains_key(&identity) {
                 return Err(ManagementError::DuplicatePackage(identity));
             }
             let bytes = context.measure(ProfilePhase::ComponentRead, || {
-                package::read_bytes(&directory.join(package::COMPONENT_FILE), self.shared.limits.max_component_bytes)
+                package::read_bytes(
+                    &directory.join(package::COMPONENT_FILE),
+                    self.shared.limits.max_component_bytes,
+                )
             })?;
             let digest = collection::digest(&bytes);
             let artifact = self.install_profiled(manifest.clone(), &bytes, context)?;
@@ -117,9 +139,14 @@ impl Kernel {
                 manifest,
                 artifact,
             };
-            self.shared.state().packages.insert(identity, PackageRegistration {
-                info: info.clone(), digest, verified: false,
-            });
+            self.shared.state().packages.insert(
+                identity,
+                PackageRegistration {
+                    info: info.clone(),
+                    digest,
+                    verified: false,
+                },
+            );
             Ok(info)
         })
     }
@@ -127,12 +154,12 @@ impl Kernel {
     /// Authorize this source, verify indexed content and compile only if necessary.
     /// Returns true only when a new compiled artifact was registered.
     pub(crate) fn prepare_package(
-        &mut self, package: &PackageRef, profile: &ProfileContext,
+        &mut self, package: &PackageRef, profile: &ObservationContext,
     ) -> Result<(PackageInfo, bool), ManagementError> {
         let guard = profile.begin(ProfilePhase::PackageLoad);
         guard.name(&package.manifest().id);
         let context = guard.context();
-        let result = (|| {
+        let result = guard.scope(|| {
             // Authorization is for this request, even when another source has
             // already supplied exactly the same verified compiled content.
             let directory = self.authorize_package_directory(package.directory())?;
@@ -141,8 +168,12 @@ impl Kernel {
                 let state = self.shared.state();
                 match state.packages.get(&identity) {
                     Some(entry) => {
-                        if entry.digest != *package.digest() || entry.info.manifest != *package.manifest() {
-                            return Err(ManagementError::PackageContentConflict { package: identity });
+                        if entry.digest != *package.digest()
+                            || entry.info.manifest != *package.manifest()
+                        {
+                            return Err(ManagementError::PackageContentConflict {
+                                package: identity,
+                            });
                         }
                         Some((entry.info.artifact, entry.verified))
                     }
@@ -165,7 +196,12 @@ impl Kernel {
             if existing.is_some() {
                 // The existing artifact was compiled from these exact bytes,
                 // but its explicit registration had no metadata requirement.
-                self.shared.state().packages.get_mut(&identity).expect("registered identity").verified = true;
+                self.shared
+                    .state()
+                    .packages
+                    .get_mut(&identity)
+                    .expect("registered identity")
+                    .verified = true;
                 return Ok((self.record_package_source(&identity, directory), false));
             }
             let artifact = self.install_profiled(package.manifest().clone(), &bytes, &context)?;
@@ -175,11 +211,16 @@ impl Kernel {
                 manifest: package.manifest().clone(),
                 artifact,
             };
-            self.shared.state().packages.insert(identity, PackageRegistration {
-                info: info.clone(), digest: *package.digest(), verified: true,
-            });
+            self.shared.state().packages.insert(
+                identity,
+                PackageRegistration {
+                    info: info.clone(),
+                    digest: *package.digest(),
+                    verified: true,
+                },
+            );
             Ok((info, true))
-        })();
+        });
         if let Ok((info, _)) = &result {
             guard.artifact(info.artifact());
         }
@@ -193,7 +234,10 @@ impl Kernel {
 
     fn record_package_source(&self, identity: &PackageId, directory: PathBuf) -> PackageInfo {
         let mut state = self.shared.state();
-        let entry = state.packages.get_mut(identity).expect("registered identity");
+        let entry = state
+            .packages
+            .get_mut(identity)
+            .expect("registered identity");
         if !entry.info.directories.contains(&directory) {
             entry.info.directories.push(directory.clone());
         }
@@ -214,7 +258,8 @@ impl Kernel {
             match self.register(directory) {
                 Ok(info) => report.registered.push(info),
                 Err(error) => report.failures.push(PackageLoadFailure {
-                    directory: directory.to_owned(), error,
+                    directory: directory.to_owned(),
+                    error,
                 }),
             }
         }

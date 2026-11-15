@@ -92,6 +92,7 @@ fn build(manifest: &str, extra: &[&str]) {
 pub fn cli(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kernel"));
     command.current_dir(cwd);
+    command.env_remove("RUST_LOG");
     command
 }
 
@@ -238,7 +239,10 @@ fn fixture_core(stop_error: bool) -> &'static Path {
         use wasm_encoder::{Encode, Section};
         let section = wasm_encoder::CustomSection {
             name: "kernel.plugin.manifest.v1".into(),
-            data: toml::to_string(&fixture_manifest()).unwrap().into_bytes().into(),
+            data: toml::to_string(&fixture_manifest())
+                .unwrap()
+                .into_bytes()
+                .into(),
         };
         core.push(section.id());
         section.encode(&mut core);

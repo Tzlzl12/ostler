@@ -4,9 +4,8 @@ use wasmtime::component::Component;
 
 use super::Kernel;
 use crate::{
-    Error, Manifest, Result,
-    component::Guest,
-    profiler::{ProfileContext, ProfilePhase},
+    Error, Manifest, Result, component::Guest, observation::ObservationContext,
+    profiler::ProfilePhase,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -25,17 +24,16 @@ impl Kernel {
     /// Validate and compile bytes, without executing the component. This is a
     /// synchronous admission boundary; compilation is not covered by guest fuel.
     pub fn install(&mut self, manifest: Manifest, bytes: &[u8]) -> Result<ArtifactId> {
-        self.install_profiled(manifest, bytes, &self.shared.profile.clone())
+        self.install_profiled(manifest, bytes, &self.profile_context())
     }
 
     pub(crate) fn install_profiled(
-        &mut self, manifest: Manifest, bytes: &[u8],
-        profile: &ProfileContext,
+        &mut self, manifest: Manifest, bytes: &[u8], profile: &ObservationContext,
     ) -> Result<ArtifactId> {
         let guard = profile.begin(ProfilePhase::Install);
         guard.name(&manifest.id);
         let context = guard.context();
-        let result = (|| {
+        let result = guard.scope(|| {
             context.measure(ProfilePhase::ManifestValidate, || manifest.validate())?;
             self.shared
                 .check_size(bytes.len(), self.shared.limits.max_component_bytes)?;
@@ -61,7 +59,7 @@ impl Kernel {
                 },
             );
             Ok(id)
-        })();
+        });
         if let Ok(id) = &result {
             guard.artifact(*id);
         }

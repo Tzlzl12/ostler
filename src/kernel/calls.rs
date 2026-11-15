@@ -20,6 +20,7 @@ use super::{
 use crate::{
     Error, Limits, Operation, Result,
     component::{Guest, Invocation},
+    observation::StageGuard,
     operation::Completion,
 };
 
@@ -31,8 +32,8 @@ pub struct CapabilityHandle {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Target {
-    pub(super) instance: InstanceId,
-    pub(super) capability: String,
+    pub(crate) instance: InstanceId,
+    pub(crate) capability: String,
 }
 
 /// Identity of the invocation actually entered, never a guest-supplied label.
@@ -46,7 +47,7 @@ pub(crate) enum InvocationScope {
 
 #[derive(Clone)]
 pub(crate) struct CallContext {
-    pub(super) chain: Vec<InstanceId>,
+    pub(crate) chain: Vec<InstanceId>,
     pub(super) batch: Option<u64>,
     pub(super) teardown: Option<u64>,
     pub(super) deadline: Option<Instant>,
@@ -91,6 +92,16 @@ pub(super) struct Request {
     pub(super) payload: Vec<u8>,
     pub(super) completion: Completion<Vec<u8>>,
     pub(super) deadline: Instant,
+    pub(super) call: StageGuard,
+    pub(super) queue: StageGuard,
+}
+
+impl Request {
+    pub(super) fn finish(mut self, result: Result<Vec<u8>>) {
+        self.queue.finish_runtime(&result);
+        self.call.finish_runtime(&result);
+        self.completion.finish(result);
+    }
 }
 
 impl Kernel {
@@ -116,44 +127,72 @@ impl Kernel {
     pub fn submit(
         &mut self, handle: &CapabilityHandle, method: &str, payload: Vec<u8>,
     ) -> Result<Operation<Vec<u8>>> {
-        self.shared.check_request(method, &payload)?;
-        let mut state = self.shared.state();
-        if handle.kernel != state.kernel {
-            return Err(Error::Revoked);
+        let mut call = Some(StageGuard::trace("call"));
+        call.as_ref().expect("call stage").call(
+            handle.target.instance,
+            &handle.target.capability,
+            method,
+            0,
+            payload.len(),
+        );
+        let mut queue = Some(
+            call.as_ref()
+                .expect("call stage")
+                .scope(|| StageGuard::trace("call_queue_wait")),
+        );
+        let mut cancelled = Vec::new();
+        let result = (|| {
+            self.shared.check_request(method, &payload)?;
+            let mut state = self.shared.state();
+            if handle.kernel != state.kernel {
+                return Err(Error::Revoked);
+            }
+            let entry = state
+                .instances
+                .get_mut(&handle.target.instance)
+                .ok_or(Error::Revoked)?;
+            if entry.phase != Phase::Running {
+                return Err(Error::Revoked);
+            }
+            entry.manifest.command(&handle.target.capability, method)?;
+            cancelled = prune_cancelled(&mut entry.queue);
+            if entry.queue.len() >= self.shared.limits.queue_capacity {
+                return Err(Error::QueueFull);
+            }
+            let (operation, completion) = Completion::pair(self.shared.changed.clone());
+            let deadline = Instant::now()
+                .checked_add(self.shared.limits.call_timeout)
+                .ok_or_else(|| {
+                    Error::InvalidLimits("call deadline is outside the clock range".into())
+                })?;
+            entry.queue.push_back(Request {
+                target: handle.target.clone(),
+                method: method.into(),
+                payload,
+                completion,
+                deadline,
+                call: call.take().expect("call stage"),
+                queue: queue.take().expect("queue stage"),
+            });
+            if !entry.worker {
+                entry.worker = true;
+                let shared = self.shared.clone();
+                let id = handle.target.instance;
+                self.work
+                    .push(async move { shared.run_queue(id).await }.boxed());
+            }
+            Ok(operation)
+        })();
+        for request in cancelled {
+            request.finish(Err(Error::Cancelled));
         }
-        let entry = state
-            .instances
-            .get_mut(&handle.target.instance)
-            .ok_or(Error::Revoked)?;
-        if entry.phase != Phase::Running {
-            return Err(Error::Revoked);
+        if let Some(queue) = queue {
+            queue.finish_runtime(&result);
         }
-        entry.manifest.command(&handle.target.capability, method)?;
-        prune_cancelled(&mut entry.queue);
-        if entry.queue.len() >= self.shared.limits.queue_capacity {
-            return Err(Error::QueueFull);
+        if let Some(call) = call {
+            call.finish_runtime(&result);
         }
-        let (operation, completion) = Completion::pair(self.shared.changed.clone());
-        let deadline = Instant::now()
-            .checked_add(self.shared.limits.call_timeout)
-            .ok_or_else(|| {
-                Error::InvalidLimits("call deadline is outside the clock range".into())
-            })?;
-        entry.queue.push_back(Request {
-            target: handle.target.clone(),
-            method: method.into(),
-            payload,
-            completion,
-            deadline,
-        });
-        if !entry.worker {
-            entry.worker = true;
-            let shared = self.shared.clone();
-            let id = handle.target.instance;
-            self.work
-                .push(async move { shared.run_queue(id).await }.boxed());
-        }
-        Ok(operation)
+        result
     }
 }
 
@@ -287,22 +326,33 @@ impl Shared {
         loop {
             // Notifications are not state: subscribe before checking either barrier.
             let changed = self.changed.listen();
+            let mut cancelled = Vec::new();
+            let mut revoked = VecDeque::new();
             let slot = {
                 let mut state = self.state();
-                let Some(entry) = state.instances.get_mut(&id) else {
-                    return;
-                };
-                prune_cancelled(&mut entry.queue);
-                if entry.phase != Phase::Running {
-                    for mut request in entry.queue.drain(..) {
-                        request.completion.finish(Err(Error::Revoked));
+                if let Some(entry) = state.instances.get_mut(&id) {
+                    cancelled = prune_cancelled(&mut entry.queue);
+                    if entry.phase != Phase::Running {
+                        revoked = std::mem::take(&mut entry.queue);
                     }
+                    if entry.queue.is_empty() {
+                        entry.worker = false;
+                        None
+                    } else {
+                        Some(entry.slot.clone())
+                    }
+                } else {
+                    None
                 }
-                if entry.queue.is_empty() {
-                    entry.worker = false;
-                    return;
-                }
-                entry.slot.clone()
+            };
+            for request in cancelled {
+                request.finish(Err(Error::Cancelled));
+            }
+            for request in revoked {
+                request.finish(Err(Error::Revoked));
+            }
+            let Some(slot) = slot else {
+                return;
             };
             // Root waiters own no execution slot while waiting for admission.
             let reserved = self
@@ -328,20 +378,24 @@ impl Shared {
                 continue;
             };
             if Instant::now() >= request.deadline {
-                request.completion.finish(Err(Error::DeadlineExceeded));
+                request.finish(Err(Error::DeadlineExceeded));
                 continue;
             }
             if !request.completion.start() {
-                request.completion.finish(Err(Error::Cancelled));
+                request.finish(Err(Error::Cancelled));
                 continue;
             }
+            request
+                .queue
+                .finish(crate::profiler::ProfileOutcome::Success);
             let context = CallContext {
                 chain: vec![id],
                 deadline: Some(request.deadline),
                 ..CallContext::new(&self.limits)
             };
-            let result = self
-                .run_guest(
+            let result = request
+                .call
+                .instrument(self.run_guest(
                     id,
                     &mut guard,
                     context,
@@ -350,8 +404,9 @@ impl Shared {
                         method: request.method,
                         payload: request.payload,
                     },
-                )
+                ))
                 .await;
+            request.call.finish_runtime(&result);
             request.completion.finish(result);
             drop(guard);
             yield_now().await;
@@ -359,13 +414,20 @@ impl Shared {
     }
 }
 
-fn prune_cancelled(queue: &mut VecDeque<Request>) {
-    queue.retain_mut(|request| {
+fn prune_cancelled(queue: &mut VecDeque<Request>) -> Vec<Request> {
+    // The common path allocates nothing; retired guards are finished only after
+    // the caller releases state, since subscriber callbacks may inspect it.
+    if queue.iter().all(|request| !request.completion.cancelled()) {
+        return Vec::new();
+    }
+    let mut cancelled = Vec::new();
+    for _ in 0..queue.len() {
+        let request = queue.pop_front().expect("queued request");
         if request.completion.cancelled() {
-            request.completion.finish(Err(Error::Cancelled));
-            false
+            cancelled.push(request);
         } else {
-            true
+            queue.push_back(request);
         }
-    });
+    }
+    cancelled
 }

@@ -1,4 +1,7 @@
-//! Host-owned presentation of lifecycle observations; no global subscriber needed.
+//! Host-owned tracing presentation and independent lifecycle snapshots.
+
+#[path = "support/logging.rs"]
+mod logging;
 
 use std::path::PathBuf;
 
@@ -10,12 +13,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/runtime.toml")
-        });
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/runtime.toml"));
     if args.next().is_some() {
         return Err("usage: profiler [runtime.toml]".into());
     }
+    logging::init()?;
     let profiler = Profiler::default();
     let result = run(config, profiler.clone());
     // This also works after preparation failed or the Kernel was dropped. A GUI

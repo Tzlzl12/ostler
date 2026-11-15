@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::profiler::{ProfileContext, ProfilePhase};
 use crate::{
     ArtifactId, BindingTarget, CapabilityDecl, Error, InstanceId, InstanceSpec, Kernel, Manifest,
     PackageRef, Phase, manifest::validate_name,
 };
+use crate::{observation::ObservationContext, profiler::ProfilePhase};
 
 mod activation;
 mod graph;
@@ -195,11 +195,11 @@ impl Kernel {
     pub fn assemble(
         &self, request: AssemblyRequest,
     ) -> std::result::Result<AssemblyPlan, AssemblyError> {
-        self.assemble_profiled(request, self.profile_context())
+        self.assemble_profiled(request, &self.profile_context())
     }
 
     pub(crate) fn assemble_profiled(
-        &self, request: AssemblyRequest, profile: &ProfileContext,
+        &self, request: AssemblyRequest, profile: &ObservationContext,
     ) -> std::result::Result<AssemblyPlan, AssemblyError> {
         profile.observe(ProfilePhase::Assemble, |context| {
             let AssemblyRequest {
@@ -277,88 +277,90 @@ impl Kernel {
                 }
                 Ok::<_, AssemblyError>((names, providers))
             })?;
-            let (starts, reused, dependency_starts) = context.measure(ProfilePhase::DependencyExpansion, || {
-                let mut selected = vec![false; candidates.len()];
-                let mut pending = VecDeque::new();
-                let mut seen_roots = BTreeSet::new();
-                for root in &roots {
-                    validate_name(root)?;
-                    if !seen_roots.insert(root) {
-                        return Err(AssemblyError::DuplicateRoot(root.clone()));
+            let (starts, reused, dependency_starts) =
+                context.measure(ProfilePhase::DependencyExpansion, || {
+                    let mut selected = vec![false; candidates.len()];
+                    let mut pending = VecDeque::new();
+                    let mut seen_roots = BTreeSet::new();
+                    for root in &roots {
+                        validate_name(root)?;
+                        if !seen_roots.insert(root) {
+                            return Err(AssemblyError::DuplicateRoot(root.clone()));
+                        }
+                        let index = *names
+                            .get(root)
+                            .ok_or_else(|| AssemblyError::RootNotAllowed(root.clone()))?;
+                        selected[index] = true;
+                        pending.push_back(index);
                     }
-                    let index = *names
-                        .get(root)
-                        .ok_or_else(|| AssemblyError::RootNotAllowed(root.clone()))?;
-                    selected[index] = true;
-                    pending.push_back(index);
-                }
-                let mut reused = BTreeSet::new();
-                let mut dependency_starts = BTreeSet::new();
-                while let Some(index) = pending.pop_front() {
-                    for (alias, dependency) in &providers[index].manifest.dependencies {
-                        let provider = if let Some(target) = candidates[index].bindings.get(alias) {
-                            providers
-                                .iter()
-                                .find(|provider| &provider.identity.target == target)
-                                .expect("validated override")
-                        } else {
-                            if dependency.optional {
-                                continue;
-                            }
-                            let required = dependency.capability();
-                            let eligible: Vec<_> = providers
-                                .iter()
-                                .filter(|provider| {
-                                    provider.start != Some(index)
-                                        && provider.manifest.provides_capability(&required)
-                                })
-                                .collect();
-                            match eligible.as_slice() {
-                                [] => {
-                                    return Err(AssemblyError::MissingProvider {
-                                        instance: candidates[index].name.clone(),
-                                        alias: alias.clone(),
-                                        capability: Box::new(required),
-                                    });
-                                }
-                                [provider] => *provider,
-                                _ => {
-                                    let mut choices: Vec<_> = eligible
+                    let mut reused = BTreeSet::new();
+                    let mut dependency_starts = BTreeSet::new();
+                    while let Some(index) = pending.pop_front() {
+                        for (alias, dependency) in &providers[index].manifest.dependencies {
+                            let provider =
+                                if let Some(target) = candidates[index].bindings.get(alias) {
+                                    providers
                                         .iter()
-                                        .map(|provider| provider.identity.clone())
+                                        .find(|provider| &provider.identity.target == target)
+                                        .expect("validated override")
+                                } else {
+                                    if dependency.optional {
+                                        continue;
+                                    }
+                                    let required = dependency.capability();
+                                    let eligible: Vec<_> = providers
+                                        .iter()
+                                        .filter(|provider| {
+                                            provider.start != Some(index)
+                                                && provider.manifest.provides_capability(&required)
+                                        })
                                         .collect();
-                                    choices.sort_by(|a, b| a.name.cmp(&b.name));
-                                    return Err(AssemblyError::AmbiguousProvider {
-                                        instance: candidates[index].name.clone(),
-                                        alias: alias.clone(),
-                                        capability: Box::new(dependency.capability()),
-                                        candidates: choices,
-                                    });
+                                    match eligible.as_slice() {
+                                        [] => {
+                                            return Err(AssemblyError::MissingProvider {
+                                                instance: candidates[index].name.clone(),
+                                                alias: alias.clone(),
+                                                capability: Box::new(required),
+                                            });
+                                        }
+                                        [provider] => *provider,
+                                        _ => {
+                                            let mut choices: Vec<_> = eligible
+                                                .iter()
+                                                .map(|provider| provider.identity.clone())
+                                                .collect();
+                                            choices.sort_by(|a, b| a.name.cmp(&b.name));
+                                            return Err(AssemblyError::AmbiguousProvider {
+                                                instance: candidates[index].name.clone(),
+                                                alias: alias.clone(),
+                                                capability: Box::new(dependency.capability()),
+                                                candidates: choices,
+                                            });
+                                        }
+                                    }
+                                };
+                            candidates[index]
+                                .bindings
+                                .insert(alias.clone(), provider.identity.target.clone());
+                            if let Some(next) = provider.start {
+                                if !selected[next] {
+                                    self.authorize_dependency_start(&candidates[next].name)?;
+                                    dependency_starts.insert(candidates[next].name.clone());
+                                    selected[next] = true;
+                                    pending.push_back(next);
                                 }
+                            } else if let BindingTarget::Existing(id) = &provider.identity.target {
+                                reused.insert(*id);
                             }
-                        };
-                        candidates[index]
-                            .bindings
-                            .insert(alias.clone(), provider.identity.target.clone());
-                        if let Some(next) = provider.start {
-                            if !selected[next] {
-                                self.authorize_dependency_start(&candidates[next].name)?;
-                                dependency_starts.insert(candidates[next].name.clone());
-                                selected[next] = true;
-                                pending.push_back(next);
-                            }
-                        } else if let BindingTarget::Existing(id) = &provider.identity.target {
-                            reused.insert(*id);
                         }
                     }
-                }
-                let starts: Vec<_> = candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, spec)| selected[index].then_some(spec))
-                    .collect();
-                Ok::<_, AssemblyError>((starts, reused, dependency_starts))
-            })?;
+                    let starts: Vec<_> = candidates
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(index, spec)| selected[index].then_some(spec))
+                        .collect();
+                    Ok::<_, AssemblyError>((starts, reused, dependency_starts))
+                })?;
             let order = context.measure(ProfilePhase::GraphValidate, || {
                 self.validate_candidates(&starts)
             })?;
@@ -404,8 +406,11 @@ impl Kernel {
             .filter(|instance| instance.phase != Phase::Ended)
             .map(|instance| instance.name.as_str())
             .collect();
-        let remaining_instances =
-            self.shared.limits.max_instances.saturating_sub(active_names.len());
+        let remaining_instances = self
+            .shared
+            .limits
+            .max_instances
+            .saturating_sub(active_names.len());
         if candidates.len() > remaining_instances {
             return Err(Error::ResourceLimit("instances".into()));
         }

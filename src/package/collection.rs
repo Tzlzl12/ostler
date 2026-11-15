@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{COMPONENT_FILE, MANIFEST_FILE, MAX_TEXT_BYTES, PackageId};
-use crate::{Error, Limits, ManagementError, Manifest};
+use crate::{Error, Limits, ManagementError, Manifest, observation::StageGuard};
 
 /// Bounds applied independently to an index and to each package it declares.
 #[derive(Clone, Copy, Debug)]
@@ -165,19 +165,24 @@ impl PluginCollection {
     pub fn read(
         index_path: impl AsRef<Path>, limits: &CollectionLimits,
     ) -> Result<Self, CollectionError> {
-        let index_path = index_path.as_ref();
-        let absolute = fs::canonicalize(index_path).map_err(|source| CollectionError::Io {
-            path: index_path.to_owned(),
-            source,
-        })?;
-        let text = read_text(&absolute, limits.max_index_bytes)?;
-        let index: Index =
-            toml::from_str(&text).map_err(|error| CollectionError::Syntax(Box::new(error)))?;
-        let directory = absolute
-            .parent()
-            .expect("absolute file has a parent")
-            .to_owned();
-        Self::from_index(directory, index, limits)
+        let guard = StageGuard::trace("collection_read");
+        let result = guard.scope(|| {
+            let index_path = index_path.as_ref();
+            let absolute = fs::canonicalize(index_path).map_err(|source| CollectionError::Io {
+                path: index_path.to_owned(),
+                source,
+            })?;
+            let text = read_text(&absolute, limits.max_index_bytes)?;
+            let index: Index =
+                toml::from_str(&text).map_err(|error| CollectionError::Syntax(Box::new(error)))?;
+            let directory = absolute
+                .parent()
+                .expect("absolute file has a parent")
+                .to_owned();
+            Self::from_index(directory, index, limits)
+        });
+        guard.finish_result(&result);
+        result
     }
 
     fn from_index(
@@ -244,52 +249,56 @@ pub fn build_collection_index(
     root: impl AsRef<Path>, relative_package_dirs: impl IntoIterator<Item = impl AsRef<Path>>,
     limits: &CollectionLimits,
 ) -> Result<String, CollectionError> {
-    let root = root.as_ref();
-    let mut entries = BTreeMap::new();
-    let mut identities = BTreeSet::new();
-    for directory in relative_package_dirs {
-        check_count(entries.len().saturating_add(1), limits)?;
-        let path = relative_path(directory.as_ref())?;
-        if entries.contains_key(&path) {
-            return Err(CollectionError::DuplicatePath(path));
-        }
-        let directory = root.join(&path);
-        let manifest_path = directory.join(MANIFEST_FILE);
-        let manifest =
-            Manifest::parse(&read_text(&manifest_path, MAX_TEXT_BYTES)?).map_err(|source| {
-                CollectionError::Metadata {
-                    path: manifest_path,
-                    source,
+    let guard = StageGuard::trace("collection_index_build");
+    let result =
+        guard.scope(|| {
+            let root = root.as_ref();
+            let mut entries = BTreeMap::new();
+            let mut identities = BTreeSet::new();
+            for directory in relative_package_dirs {
+                check_count(entries.len().saturating_add(1), limits)?;
+                let path = relative_path(directory.as_ref())?;
+                if entries.contains_key(&path) {
+                    return Err(CollectionError::DuplicatePath(path));
                 }
+                let directory = root.join(&path);
+                let manifest_path = directory.join(MANIFEST_FILE);
+                let manifest = Manifest::parse(&read_text(&manifest_path, MAX_TEXT_BYTES)?)
+                    .map_err(|source| CollectionError::Metadata {
+                        path: manifest_path,
+                        source,
+                    })?;
+                let identity = identity(&manifest);
+                if !identities.insert(identity.clone()) {
+                    return Err(CollectionError::DuplicatePackage(identity));
+                }
+                let component_path = directory.join(COMPONENT_FILE);
+                let bytes = read_bytes(&component_path, limits.max_component_bytes)?;
+                validate_embedded(&manifest, &bytes, &component_path)?;
+                entries.insert(
+                    path.clone(),
+                    Entry {
+                        path,
+                        sha256: encode_digest(&digest(&bytes)),
+                        manifest,
+                    },
+                );
+            }
+            let text = toml::to_string(&Index {
+                format_version: 1,
+                packages: entries.into_values().collect(),
             })?;
-        let identity = identity(&manifest);
-        if !identities.insert(identity.clone()) {
-            return Err(CollectionError::DuplicatePackage(identity));
-        }
-        let component_path = directory.join(COMPONENT_FILE);
-        let bytes = read_bytes(&component_path, limits.max_component_bytes)?;
-        validate_embedded(&manifest, &bytes, &component_path)?;
-        entries.insert(
-            path.clone(),
-            Entry {
-                path,
-                sha256: encode_digest(&digest(&bytes)),
-                manifest,
-            },
-        );
-    }
-    let text = toml::to_string(&Index {
-        format_version: 1,
-        packages: entries.into_values().collect(),
-    })?;
-    if text.len() > limits.max_index_bytes {
-        return Err(CollectionError::TooLarge {
-            path: root.to_owned(),
-            limit: limits.max_index_bytes,
-            actual: text.len(),
+            if text.len() > limits.max_index_bytes {
+                return Err(CollectionError::TooLarge {
+                    path: root.to_owned(),
+                    limit: limits.max_index_bytes,
+                    actual: text.len(),
+                });
+            }
+            Ok(text)
         });
-    }
-    Ok(text)
+    guard.finish_result(&result);
+    result
 }
 
 pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {

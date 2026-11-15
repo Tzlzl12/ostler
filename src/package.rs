@@ -9,7 +9,7 @@ use std::{
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::{ArtifactId, ManagementError, Manifest};
+use crate::{ArtifactId, ManagementError, Manifest, observation::StageGuard};
 
 #[cfg(feature = "packaging")]
 mod build;
@@ -78,8 +78,13 @@ impl PackageInfo {
 /// prove that the package is loadable. Paths must be trusted and stable; symlinks
 /// follow operating-system rules, as they do during registration.
 pub fn read_package_manifest(directory: impl AsRef<Path>) -> Result<Manifest, ManagementError> {
-    let text = read_text(&directory.as_ref().join(MANIFEST_FILE))?;
-    Ok(Manifest::parse(&text)?)
+    let guard = StageGuard::trace("package_manifest_read");
+    let result = guard.scope(|| {
+        let text = read_text(&directory.as_ref().join(MANIFEST_FILE))?;
+        Ok(Manifest::parse(&text)?)
+    });
+    guard.finish_result(&result);
+    result
 }
 
 pub(super) fn read_text(path: &Path) -> Result<String, ManagementError> {

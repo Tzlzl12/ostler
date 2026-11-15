@@ -18,10 +18,11 @@ use crate::{
     BindingTarget, Error, InstanceId, InstanceSpec, Limits, Operation, Result,
     assembly::{ManifestNode, validate_manifest_graph},
     component::{Guest, Invocation},
+    observation::ObservationContext,
     operation::Completion,
 };
 
-use crate::profiler::{ProfileContext, ProfileOutcome, ProfilePhase};
+use crate::profiler::{ProfileOutcome, ProfilePhase};
 
 impl Kernel {
     pub(crate) fn validate_activation(&self, specs: &[InstanceSpec]) -> Result<Vec<usize>> {
@@ -32,19 +33,19 @@ impl Kernel {
     /// Publish a batch only after every new instance has initialized. Errors
     /// occurring after admission are reported by the returned operation.
     pub fn activate(&mut self, specs: Vec<InstanceSpec>) -> Result<Operation<Vec<InstanceId>>> {
+        let profile = self.profile_context();
         if specs.is_empty() {
-            self.shared
-                .profile
+            profile
                 .begin(ProfilePhase::Activate)
                 .finish(ProfileOutcome::Failed);
             return Err(Error::InvalidManifest("empty activation plan".into()));
         }
-        self.enqueue_activation(specs, |ids| ids, &self.shared.profile.clone())
+        self.enqueue_activation(specs, |ids| ids, &profile)
     }
 
     pub(crate) fn enqueue_activation<T: Send + 'static>(
         &mut self, specs: Vec<InstanceSpec>,
-        publish: impl FnOnce(Vec<InstanceId>) -> T + Send + 'static, profile: &ProfileContext,
+        publish: impl FnOnce(Vec<InstanceId>) -> T + Send + 'static, profile: &ObservationContext,
     ) -> Result<Operation<T>> {
         let total = profile.clone().deferred().begin(ProfilePhase::Activate);
         let context = total.context();
@@ -75,7 +76,10 @@ impl Kernel {
                     return;
                 }
                 queue.finish(ProfileOutcome::Success);
-                let result = activate(shared, specs, context).await.map(publish);
+                let result = total
+                    .instrument(activate(shared, specs, context))
+                    .await
+                    .map(|ids| total.scope(|| publish(ids)));
                 total.finish_result(&result);
                 completion.finish(result);
             }
@@ -86,7 +90,7 @@ impl Kernel {
 
     /// Refuse implicit cascading. An ended instance is an idempotent stop.
     pub fn stop(&mut self, instance: InstanceId) -> Result<Operation<()>> {
-        let total = self.shared.profile.begin(ProfilePhase::Stop);
+        let total = self.profile_context().begin(ProfilePhase::Stop);
         total.instance(instance, "");
         let admitted = (|| {
             let state = self.shared.state();
@@ -112,8 +116,8 @@ impl Kernel {
                     completion.finish(Err(Error::Cancelled));
                     return;
                 }
-                let result = stop(shared, instance).await;
-                total.finish_result(&result);
+                let result = total.instrument(stop(shared, instance)).await;
+                total.finish_cleanup(instance, &result);
                 completion.finish(result);
             }
             .boxed(),
@@ -131,7 +135,7 @@ struct Planned {
 }
 
 async fn activate(
-    shared: Arc<Shared>, specs: Vec<InstanceSpec>, profile: ProfileContext,
+    shared: Arc<Shared>, specs: Vec<InstanceSpec>, profile: ObservationContext,
 ) -> Result<Vec<InstanceId>> {
     let waiting = profile.begin(ProfilePhase::LifecycleWait);
     let _lifecycle = shared.lifecycle.lock().await;
@@ -189,25 +193,31 @@ async fn activate(
         let instantiate = instance_profile.begin(ProfilePhase::Instantiate);
         instantiate.instance(plan.id, &plan.name);
         instantiate.artifact(plan.artifact_id);
-        let instantiated = Guest::instantiate(
-            shared.clone(),
-            plan.id,
-            &plan.artifact.component,
-            init_context.clone(),
-        )
-        .await;
-        instantiate.finish_result(&instantiated);
+        let instantiated = instantiate
+            .instrument(Guest::instantiate(
+                shared.clone(),
+                plan.id,
+                &plan.artifact.component,
+                init_context.clone(),
+            ))
+            .await;
+        instantiate.finish_runtime(&instantiated);
         let result = match instantiated {
             Ok(guest) => {
                 *guard = Some(guest);
                 let init = instance_profile.begin(ProfilePhase::Init);
                 init.instance(plan.id, &plan.name);
                 init.artifact(plan.artifact_id);
-                let result = shared
-                    .run_guest(plan.id, &mut guard, init_context, Invocation::Init)
+                let result = init
+                    .instrument(shared.run_guest(
+                        plan.id,
+                        &mut guard,
+                        init_context,
+                        Invocation::Init,
+                    ))
                     .await
                     .map(|_| ());
-                init.finish_result(&result);
+                init.finish_runtime(&result);
                 result
             }
             Err(error) => Err(error),
@@ -270,7 +280,7 @@ async fn activate(
 }
 
 async fn rollback(
-    shared: &Arc<Shared>, ids: &[InstanceId], cause: Error, profile: &ProfileContext,
+    shared: &Arc<Shared>, ids: &[InstanceId], cause: Error, profile: &ObservationContext,
 ) -> Error {
     let total = profile.begin(ProfilePhase::Rollback);
     let context = total.context();
@@ -278,8 +288,8 @@ async fn rollback(
     for id in ids.iter().rev() {
         let cleanup_record = context.begin(ProfilePhase::Cleanup);
         cleanup_record.instance(*id, "");
-        let result = cleanup_one(shared, *id).await;
-        cleanup_record.finish_result(&result);
+        let result = cleanup_record.instrument(cleanup_one(shared, *id)).await;
+        cleanup_record.finish_cleanup(*id, &result);
         if let Err(error) = result {
             cleanup.push(error);
         }
@@ -315,7 +325,13 @@ fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Va
     }
     let artifacts = specs
         .iter()
-        .map(|spec| state.artifacts.get(&spec.artifact).cloned().ok_or(Error::UnknownArtifact))
+        .map(|spec| {
+            state
+                .artifacts
+                .get(&spec.artifact)
+                .cloned()
+                .ok_or(Error::UnknownArtifact)
+        })
         .collect::<Result<Vec<_>>>()?;
     let nodes: Vec<_> = specs
         .iter()
@@ -407,7 +423,7 @@ async fn stop(shared: Arc<Shared>, id: InstanceId) -> Result<()> {
 }
 
 async fn cleanup_one(shared: &Arc<Shared>, id: InstanceId) -> Result<()> {
-    let (slot, needs_stop) = {
+    let (slot, needs_stop, queue) = {
         let mut state = shared.state();
         let Some(entry) = state.instances.get_mut(&id) else {
             return Ok(());
@@ -418,11 +434,12 @@ async fn cleanup_one(shared: &Arc<Shared>, id: InstanceId) -> Result<()> {
         let needs_stop = entry.phase != Phase::Initializing
             || entry.slot.try_lock().is_some_and(|slot| slot.is_some());
         entry.phase = Phase::Stopping;
-        for mut request in entry.queue.drain(..) {
-            request.completion.finish(Err(Error::Revoked));
-        }
-        (entry.slot.clone(), needs_stop)
+        let queue = std::mem::take(&mut entry.queue);
+        (entry.slot.clone(), needs_stop, queue)
     };
+    for request in queue {
+        request.finish(Err(Error::Revoked));
+    }
     // Reserve the declared dependency closure before holding any execution slot.
     // Roots wait; unrelated nested callers receive Busy. In-flight guest work
     // drains under fuel, then teardown can call its retained dependencies.

@@ -1,5 +1,6 @@
 mod args;
 mod commands;
+mod logging;
 
 use clap::Parser;
 
@@ -17,6 +18,10 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(code as u8);
         }
     };
+    if let Err(error) = logging::init() {
+        eprintln!("{}", error.to_string().escape_debug());
+        return std::process::ExitCode::FAILURE;
+    }
     match commands::run(cli.command) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

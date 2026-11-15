@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use super::{AssemblyError, AssemblyPlan, PluginSource};
 use crate::{
     ArtifactId, AssemblyRequest, InstanceId, InstanceSpec, Kernel, ManagementError, Manifest,
-    Operation, PackageLoadFailure, PackageLoadReport,
-    profiler::{ProfileContext, ProfilePhase},
+    Operation, PackageLoadFailure, PackageLoadReport, observation::ObservationContext,
+    profiler::ProfilePhase,
 };
 
 /// Receipt for one successful activation, not a second owner of guest resources.
@@ -57,11 +57,11 @@ impl Kernel {
     fn enqueue_assembly(
         &mut self, request: AssemblyRequest,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
-        self.enqueue_assembly_profiled(request, &self.shared.profile.clone())
+        self.enqueue_assembly_profiled(request, &self.profile_context())
     }
 
     pub(crate) fn enqueue_assembly_profiled(
-        &mut self, request: AssemblyRequest, profile: &ProfileContext,
+        &mut self, request: AssemblyRequest, profile: &ObservationContext,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
         profile.observe(ProfilePhase::EnableSubmit, |context| {
             let plan = self.assemble_profiled(request, context)?;
@@ -77,11 +77,11 @@ impl Kernel {
     pub fn prepare_activation(
         &mut self, plan: AssemblyPlan,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
-        self.prepare_activation_profiled(plan, &self.shared.profile.clone())
+        self.prepare_activation_profiled(plan, &self.profile_context())
     }
 
     pub(crate) fn prepare_activation_profiled(
-        &mut self, plan: AssemblyPlan, profile: &ProfileContext,
+        &mut self, plan: AssemblyPlan, profile: &ObservationContext,
     ) -> Result<Operation<EnabledPlugins>, ManagementError> {
         self.validate_frozen_plan(&plan)?;
         let mut report = PackageLoadReport::default();
@@ -136,7 +136,10 @@ impl Kernel {
             // anything. Lifecycle activation repeats graph checks under its lock.
             self.validate_frozen_plan(&plan)?;
             let names: Vec<_> = plan.starts.iter().map(|spec| spec.name.clone()).collect();
-            let specs: Vec<_> = plan.starts.into_iter().zip(artifacts)
+            let specs: Vec<_> = plan
+                .starts
+                .into_iter()
+                .zip(artifacts)
                 .map(|(candidate, artifact)| InstanceSpec {
                     name: candidate.name,
                     artifact: artifact.expect("successful package preparation"),
@@ -148,7 +151,8 @@ impl Kernel {
                 specs,
                 move |ids| {
                     let instances: BTreeMap<_, _> = names.into_iter().zip(ids).collect();
-                    let stop_order = plan.initialization_order
+                    let stop_order = plan
+                        .initialization_order
                         .into_iter()
                         .rev()
                         .map(|name| {

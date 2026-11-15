@@ -43,6 +43,7 @@ src/
   manifest.rs              业务声明及精确契约
   manifest/artifact.rs     Wasm 产物中的声明元数据提取
   profiler.rs              可选生命周期记录、有界存储和宿主快照
+  observation.rs           私有 tracing 阶段与异步上下文；与 Profiler 独立
   operation.rs             操作观察者、结果及排队取消
   error.rs                 运行及配置/包管理的结构化错误
 wit/plugin.wit           唯一的固定动态交换协议
@@ -366,7 +367,7 @@ existing_instances = false
 
 ### 可选的生命周期观测原型
 
-观测默认关闭，只能由宿主程序显式启用，不增加运行配置或授权字段：
+结构化 `Profiler` 记录默认关闭，由宿主程序显式启用，不增加运行配置或授权字段；它不需要 tracing subscriber：
 
 ```rust
 use ostler::{Kernel, Profiler};
@@ -392,13 +393,42 @@ for record in &snapshot.completed {
 - 活动记录和完成记录分别按 ProfileOptions 有界（默认 64 / 256）。活动满则丢弃新记录并累计 dropped；完成满则淘汰最旧完成记录并累计 evicted；零容量合法。字符串标签最多 128 UTF-8 字节，不采集业务载荷、配置全文、完整路径或错误消息，错误详情仍通过原操作结果取得。父记录可能已淘汰，非零丢失计数表示报告可能不完整。
 - snapshot 是独立副本，完成项按结束顺序排列，不是增量游标；宿主自行轮询。采集与复制使用短互斥锁，不调用宿主回调、不安装全局 subscriber、不另建后台线程，但并非无锁或硬实时。每个入队操作另持有固定大小的观测上下文，不能用记录容量替代入口节流。
 - 丢弃 Operation 不取消工作。仅在驱动处理显式排队取消时记录 Cancelled；Kernel 在工作得到结果前被丢弃则为 Interrupted，不会代替 guest stop。没有捕获到的进程崩溃/OOM 不保证生成终态。
-- 首版不提供普通调用追踪、CPU/fuel 采样、内存统计、在线切换、增量游标或外部 trace 导出；不引入 tracing/OTel 依赖。公共观测 API 仍是原型。
+- Profiler 不新增高频普通调用记录，也不提供 CPU/fuel 采样、内存统计、在线切换或增量游标；公共观测 API 仍是原型。普通调用诊断使用下面独立的 tracing 通道。
 
 完整可运行消费者见 [examples/profiler.rs](examples/profiler.rs)。采集开销实验（不作为性能阈值）：
 
 ```sh
 cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- --ignored --nocapture
 ```
+
+### 宿主拥有的 tracing 日志
+
+库向统一 target `ostler` 发出 DEBUG `ostler.stage` span 与显式结束事件，包含 `phase`、`outcome`、`elapsed_us` 等字段；调用附带身份、能力、方法、深度、载荷字节数，故障摘要为 WARN，常规拒绝和业务错误为 DEBUG。标签限长并转义控制字符，不记录 payload、业务错误字节、配置全文或原始路径；这不是 guest 日志接口，SDK/WIT 不增加日志能力。
+
+库不读取 `RUST_LOG`、不安装 subscriber、不创建隐藏线程。嵌入应用自行选择 subscriber；CLI、`interaction` 和 `profiler` 在参数解析成功后初始化一次 stderr、无 ANSI 的 subscriber。`RUST_LOG` 未设置或设置为空都明确为 `off`，例如：
+
+```sh
+RUST_LOG=ostler=debug scripts/cargo-safe run --locked -p kernel-cli -- call --config examples/runtime.toml --instance welcome --capability example:greeter --method greet --data Ada
+RUST_LOG=ostler=debug scripts/cargo-safe run --locked --example interaction
+RUST_LOG=off scripts/cargo-safe run --locked --example profiler
+```
+
+过滤器严格解析且禁用正则匹配；非法过滤器、非 UTF-8 环境值或 subscriber 初始化失败均可见地报错退出，不静默降级。日志只写 stderr，不改变 CLI stdout 的业务字节或最终错误契约。`minimal` 不安装 subscriber。
+
+`Profiler` 与日志是独立通道：`RUST_LOG=off` 只关闭日志，不影响显式启用的有界记录或 `snapshot()`，快照无需 subscriber。tracing subscriber 是受信任宿主代码，不是故障隔离边界：回调可能同步执行、阻塞或 panic；不得回驱或等待同一个 Kernel（生命周期和 guest 执行槽租约可能仍在持有），也应避免在回调中递归访问内核。库在状态、策略和 Profiler 互斥锁外调用 subscriber，但不保证任意重入安全。
+
+一次本机 debug 构建的纯装配微基准（单候选、不执行 guest，轮换顺序 5 轮 × 1000 次，取每轮 ns/op 的中位数）：
+
+| 诊断模式 | ns/op |
+|---|---:|
+| 两者关闭 | 15453 |
+| 仅 Profiler | 20177 |
+| tracing Registry + 事件计数 | 36214 |
+| tracing 格式化至 sink | 83926 |
+| Profiler + tracing 格式化至 sink | 91500 |
+
+格式化测量不含终端 IO 和日志时间戳；它不是实际插件调用吞吐量或性能门槛。这里的关闭状态也不是重构前基线，不能据此宣称接入零开销或没有性能回归。宿主应按需过滤，慢输出和非阻塞写入策略由宿主决定。
+
 
 
 ### 异步基础设施
