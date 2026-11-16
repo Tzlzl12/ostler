@@ -21,26 +21,26 @@
 ```text
 src/
   lib.rs                   统一公共导出；内部目录不构成新的公开 API
-  kernel.rs                唯一运行时所有者、构造、授权入口及宿主驱动
+  kernel/mod.rs            唯一运行时所有者、构造、授权入口及宿主驱动
   kernel/artifact.rs       制品身份、组件编译登记和制品声明查询
   kernel/state.rs          实例身份、权威状态、快照、实例声明及结束历史
   kernel/calls.rs          能力句柄、命令准入、FIFO 队列及嵌套调用
   kernel/slot.rs           Store 独占执行槽、解锁通知及排空等待
   kernel/lifecycle.rs      激活/停止入口、依赖预检、批次提交及失败收尾
   component.rs             Wasmtime Component Model、生成绑定及宿主 imports
-  assembly.rs              授权候选选择、依赖展开及无副作用装配计划
+  assembly/mod.rs          授权候选选择、依赖展开及无副作用装配计划
   assembly/activation.rs   装配执行、批次回执及按依赖逆序停止
-  config.rs                源中立运行配置、文档解析及装配请求转换
+  config/mod.rs            源中立运行配置、文档解析及装配请求转换
   config/builder.rs        一次性准备并交回 Kernel 和启动操作
   config/application.rs    向已有 Kernel 应用配置，不拥有运行时
-  limits.rs                实际执行限额及校验
+  limits/mod.rs            实际执行限额及校验
   limits/overrides.rs      参数请求及可选的宿主覆盖约束
   policy.rs                程序侧行为授权，不从运行文档反序列化
-  package.rs               目录包协议、限长读取及不可变描述
+  package/mod.rs           目录包协议、限长读取及不可变描述
   package/registry.rs      目录授权、制品登记、包查询及批量加载回执
   package/build.rs         可选打包 API，不创建 Kernel 或执行插件
   client_generation.rs     可选具名 guest 客户端生成，纯清单到源码转换
-  manifest.rs              业务声明及精确契约
+  manifest/mod.rs          业务声明及精确契约
   manifest/artifact.rs     Wasm 产物中的声明元数据提取
   profiler.rs              可选生命周期记录、有界存储和宿主快照
   observation.rs           私有 tracing 阶段与异步上下文；与 Profiler 独立
@@ -60,9 +60,11 @@ tests/                   子代理编写的集成测试与真实 guest 夹具
 
 核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`sdk/macros` 属于作者接口，`policy-macros` 只适配宿主策略；单独成包是 Rust 过程宏的编译要求，两者都不依赖 Wasmtime 或增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
+已有子模块的模块入口统一放在 `src/<模块>/mod.rs`，相关实现留在同一目录，减少 `src/` 顶层文件；简单模块不因此强拆子文件。目录迁移不改变模块名称、可见性或公共 API。
+
 CLI 的 clap、JSON 展示和命令行生命周期编排只存在于 `kernel-cli`，不进入核心库依赖。workspace 默认成员为根 `ostler` 包；普通根目录 `cargo build` 只构建库，CLI 使用 `-p kernel-cli` 显式构建。`--workspace` 才覆盖全部成员；原根包二进制入口已移除，不保留旧位置参数协议。
 
-Kernel 是唯一公共运行时所有者，不另套 Manager。`kernel/` 只承载运行机制；配置、目录包、装配、限额、策略和观测各有独立归属，通过同一个 Kernel 应用操作，不维护平行的运行状态。`impl Kernel` 随职责放在对应模块，而不是全部堆在 `kernel.rs`。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
+Kernel 是唯一公共运行时所有者，不另套 Manager。`kernel/` 只承载运行机制；配置、目录包、装配、限额、策略和观测各有独立归属，通过同一个 Kernel 应用操作，不维护平行的运行状态。`impl Kernel` 随职责放在对应模块，而不是全部堆在 `kernel/mod.rs`。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
 后续工作见[待办索引](records/pi/todos/index.md)；待办方向不代表已经实现或已获实施授权。
 
