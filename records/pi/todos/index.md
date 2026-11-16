@@ -2,6 +2,8 @@
 
 正式条目一项一个文件，状态以对应文件的最新状态更新为准；此索引同时链接已经讨论的后续方向，不把“方向登记”冒充具体设计或实施授权，也不以正式条目数量代表全部后续工作。
 
+**本聊天的十五项原始改进清单：[直接阅读](../../omp/discussions/2026-11-17-library-improvement-list.md)。查找“之前列过的后续改进”时先读此文件，不以以下两条正式任务或方向概括替代。**
+
 | 编号 | 待办 | 分类 | 状态 |
 | --- | --- | --- | --- |
 | 001 | [插件现场编译与冷启动优化](001-plugin-compilation.md) | 后续优化 | 待办，暂不执行 |
@@ -9,7 +11,7 @@
 
 ## 已讨论的后续方向
 
-依据：[原发展方向](../../omp/discussions/2026-11-12-development-directions.md)、[2026-11-16 当前状态恢复](../../omp/discussions/2026-11-16-kernel-progress-recovery.md)、[对应交付补记](../../omp/reports/2026-11-16-kernel-progress-recovery-report.md)。
+依据：[十五项原始清单](../../omp/discussions/2026-11-17-library-improvement-list.md)、[后来的主题整理](../../omp/discussions/2026-11-12-development-directions.md)、[2026-11-16 交付状态恢复](../../omp/discussions/2026-11-16-kernel-progress-recovery.md)、[对应交付补记](../../omp/reports/2026-11-16-kernel-progress-recovery-report.md)。下表为概括，不删减原清单条目，也不是完整的逐项完成状态核对。
 
 | 方向 | 当前边界 |
 | --- | --- |
