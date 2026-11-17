@@ -117,6 +117,7 @@ scripts/cargo-safe run --locked --example profiler
 | [`minimal`](examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
 | [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
+| [`packaging`](examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
 | [`plugins/`](examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
 | [`packages/`](examples/packages/) | 两个固定目录包及共同 `plugins.toml` 索引，正常运行的实际输入 |
 | [`prepare_plugins`](examples/prepare_plugins.rs) | 仅维护时调用打包和索引 API；不执行 Cargo 或插件 |
@@ -129,6 +130,8 @@ scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml w
 ```
 
 它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory> <new-delivery-root>`，在全新交付根目录生成组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
+
+单包 API 教学另见 [`packaging`](examples/README.md#单包发布配置结果与拒绝覆盖)：显式构建已有 core，再按源码四步阅读，不与固定集合维护入口混用。
 
 ## 嵌入宿主
 

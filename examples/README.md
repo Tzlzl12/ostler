@@ -4,6 +4,8 @@
 
 后续库能力的变化优先在可运行示例中说明：解决什么问题、输入是什么、经过哪些阶段、失败后如何清理。示例是阅读库设计的入口，不要求读者先通读测试或内部实现；插件交付物只在插件源码或 SDK 契约变化时显式重新生成。
 
+独立使用场景的新公开能力或重要行为契约优先新增聚焦 example；同一场景增加步骤时更新现有示例，纯内部优化和普通修复不机械新增文件。源码应直接展示 API 调用顺序、输入、结果、典型错误和清理责任，不把主流程藏进辅助层。
+
 - [`plugins/`](plugins/)：独立 guest workspace，保存共享接口和两个插件的 Rust 源码。
 - [`packages/`](packages/)：预构建交付物；`uppercase/`、`greeter/` 各含 `plugin.wasm` 和生成的 `plugin.toml`，共同索引为 `plugins.toml`。组件和索引随仓库交付，不是运行时缓存。
 - [`runtime.toml`](runtime.toml)：实例选择和参数，引用 `packages/plugins.toml`。
@@ -154,6 +156,29 @@ scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
 它驱动初始化并显式停止，然后把 `profiler.snapshot()` 的阶段、父子/提交关联、历时和结果展示到 stderr；stdout 为空。即使准备或初始化失败，也先展示已获得的记录再返回错误。应用 UI 可以直接消费结构化快照，无需解析这些文本。
 
 默认最多 64 条活动记录、最近 256 条完成记录，解释前检查 dropped/evicted。历时包括宿主暂停推进和嵌套等待，不是 CPU 时间；父子阶段不能相加。parent 是包含关系，cause（submitted_by）是提交来源。完整边界见[主 README](../README.md#可选的生命周期观测原型)。
+
+## 单包发布：配置、结果与拒绝覆盖
+
+阅读 [`packaging.rs`](packaging.rs)，只看一个真实 core 如何成为目录包，不创建 Kernel、不生成集合索引，也不启动插件：
+
+1. `PluginPackager { max_component_bytes }`：沿用预期宿主的 `Limits` 输出预算；这不是输入读取、编码 CPU 或内存限制。
+2. `package(core, directory)`：完整准备后发布到显式指定的新目录，首次失败就返回错误。
+3. `PackagedPlugin::manifest()` / `directory()`：获取生成身份及交付路径。
+4. 再次发布到同一路径，匹配 `PackagingError::TargetExists`；明确展示调用者可以换新路径，而不是删掉旧包或忽略任意错误。
+
+这个示例需要真实 core 输入；仓库现有 `packages/*/plugin.wasm` 是 component，不能反过来当 core。可显式构建已有 uppercase 插件，然后运行：
+
+```sh
+rustup target add wasm32-unknown-unknown
+scripts/cargo-safe build --locked --release --manifest-path examples/plugins/Cargo.toml -p example-uppercase --target wasm32-unknown-unknown --target-dir target/packaging-example-guests
+scripts/cargo-safe run --locked --features packaging --example packaging -- target/packaging-example-guests/wasm32-unknown-unknown/release/example_uppercase.wasm target/packaging-demo-v1
+# 示例完成后，独立 guest 编译中间产物可清理；生成的目录包仍保留。
+scripts/cargo-safe clean --manifest-path examples/plugins/Cargo.toml --target-dir target/packaging-example-guests
+```
+
+阶段与包身份写 stderr，最后会显示 `TargetExists` 已处理；stdout 输出转义后、带引号的包目录。示例内部第二次发布的拒绝是预期演示，因此首次运行成功退出；外部重新运行并指定已有目录时，第一次发布就失败，stdout 为空，不删除或续写交付物。重跑需保留/重新提供 core 并选择另一个新目录；示例不自动重建 guest。
+
+输出包归调用者管理，不自动清理、不修改固定 `examples/packages`；`Cleanup` 等非预期错误向外返回，原始错误与残留位置遵守库契约。成功打包不证明运行时 ABI 正确，也不切换集合或实例。平台及发布限制同下方维护入口；Linux 已验证，不据此声称 macOS／Windows 已实测。
 
 ## 仅修改插件时：重新生成交付包
 

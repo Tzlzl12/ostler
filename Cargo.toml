@@ -19,6 +19,10 @@ client-generation = ["dep:quote", "dep:syn"]
 name = "prepare_plugins"
 required-features = ["packaging"]
 
+[[example]]
+name = "packaging"
+required-features = ["packaging"]
+
 [dependencies]
 async-lock = "3.4.2"
 event-listener = "5.4.2"
