@@ -14,6 +14,8 @@ use crate::{ArtifactId, ManagementError, Manifest, observation::StageGuard};
 #[cfg(feature = "packaging")]
 mod build;
 mod collection;
+#[cfg(feature = "packaging")]
+mod publish;
 mod registry;
 
 #[cfg(feature = "packaging")]
@@ -21,8 +23,8 @@ pub use build::{PackagedPlugin, PackagingError, PluginPackager};
 pub use collection::{
     CollectionError, CollectionLimits, PackageRef, PluginCollection, build_collection_index,
 };
-pub use registry::{PackageLoadFailure, PackageLoadReport};
 pub(crate) use registry::PackageRegistration;
+pub use registry::{PackageLoadFailure, PackageLoadReport};
 
 pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub(crate) const MANIFEST_FILE: &str = "plugin.toml";

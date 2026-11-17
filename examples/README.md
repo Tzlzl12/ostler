@@ -162,13 +162,15 @@ scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
 ```sh
 rustup target add wasm32-unknown-unknown
 scripts/cargo-safe build --release --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked
-scripts/cargo-safe run --features packaging --locked --example prepare_plugins -- examples/plugins/target/wasm32-unknown-unknown/release
+scripts/cargo-safe run --features packaging --locked --example prepare_plugins -- examples/plugins/target/wasm32-unknown-unknown/release dist/example-delivery-v2
 # 打包完成后清理本次独立 guest workspace 的编译中间产物。
 scripts/cargo-safe clean --manifest-path examples/plugins/Cargo.toml --target-dir examples/plugins/target
 ```
 
-[`prepare_plugins.rs`](prepare_plugins.rs) 只接收一个 **core 输出目录**，读取其中的 `example_uppercase.wasm`、`example_greeter.wasm`，调用 `PluginPackager` 将最终组件及清单写入固定的 `examples/packages/{uppercase,greeter}`，再用 `build_collection_index` 生成共同的 `examples/packages/plugins.toml`。它不调用 Cargo、不执行插件，也不自动删除构建目录；不会被正常宿主隐式调用。
+[`prepare_plugins.rs`](prepare_plugins.rs) 必须接收 **core 输出目录** 和 **尚不存在的新交付根目录**。它先创建缺失父目录，再用 `create_dir` 原子占用交付根目录；已有目录（包括空目录和 `.`）、文件及有效／悬空符号链接均拒绝，不采用先检查再创建。随后读取 `example_uppercase.wasm`、`example_greeter.wasm`，调用 `PluginPackager` 将最终组件及清单发布到新根下的 `{uppercase,greeter}`，再用 `build_collection_index` 生成共同索引，以 `create_new` 创建 `plugins.toml` 并完整写入，绝不覆盖。它不调用 Cargo、不执行插件，也不自动删除构建目录；不会被正常宿主隐式调用，不改写仓库固定的 `examples/packages`。
 
-SDK 将清单嵌入 core module；打包后才是可安装的 component。维护者不手写第二份 plugin.toml。打包会验证元数据和输出大小；生成索引会核对外部与内嵌声明并计算最终组件 SHA-256。固定生成物覆盖同名文件，但两文件写入不是原子发布，IO 失败可能留下不完整目录；必须完成全部打包和索引生成后再运行、分发或提交最终包。交付目录不保存 core module 或 guest 编译缓存。
+SDK 将清单嵌入 core module；打包后才是可安装的 component。维护者不手写第二份 plugin.toml。单包先验证元数据和输出大小，以 `tempfile` 在同父目录暂存完整两文件，关闭句柄后严格 no-replace 发布；已有目标或竞争者创建的目标不会被覆盖。Unix 权限遵守普通新建目录／文件与 umask，Windows 遵守父目录 ACL 继承。生成索引核对外部与内嵌声明并计算最终组件 SHA-256。交付根不是集合事务：失败可能留下已完成的包或部分索引，下次须选择另一个新根，不自动续写、回滚或切换集合／运行实例。必须完成全部打包和索引生成后再运行、分发或提交最终包；固定交付物的替换及配置切换由维护者明确安排。交付目录不保存 core module 或 guest 编译缓存。
+
+`packaging` 才启用可选的 `tempfile` 及系统绑定：Linux／macOS 使用 `rustix`，Windows 使用 `windows-sys`。严格发布分别使用 Linux `renameat2(RENAME_NOREPLACE)`、macOS 排他 rename、Windows `MoveFileExW`（不设置替换或复制标志）。其他平台或内核／文件系统缺少能力时明确失败，不降级为普通 rename、覆盖、跨盘复制或备份回滚。保证限于稳定、可信父路径下的本地文件系统，不承诺 fsync／断电持久性、远程文件系统语义、恶意父路径替换防护或沙箱；异常退出可能留下暂存包，提交后返回前退出也可能已发布完整包。正常失败尽力清理本次暂存内容，清理失败保留主错误及残留位置，不清理调用者的目录树。
 
 正式 CLI 在独立的 `kernel-cli` crate，见[主 README](../README.md#cli)。这里的维护入口只演示库打包 API，不是额外的运行时 CLI。

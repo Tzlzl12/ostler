@@ -496,10 +496,9 @@ fn fixed_package_manifests_match_the_embedded_author_contracts() {
 #[cfg(feature = "packaging")]
 #[test]
 fn packaging_rejects_a_core_without_generated_contract_instead_of_falling_back() {
-    let dir = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-no-contract");
-    fs::create_dir_all(&dir).unwrap();
-    let input = dir.join("bare.wasm");
-    let output = dir.join("missing-package");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bare.wasm");
+    let output = dir.path().join("missing-package");
     fs::write(&input, wat::parse_str("(module)").unwrap()).unwrap();
     assert!(matches!(
         ostler::PluginPackager::default().package(&input, &output),
@@ -524,10 +523,9 @@ fn packaging_core(directory: &Path) -> (PathBuf, Manifest) {
 #[cfg(feature = "packaging")]
 #[test]
 fn packaging_preserves_metadata_and_reports_output_io_errors() {
-    let directory = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-metadata");
-    fs::create_dir_all(&directory).unwrap();
-    let (input, manifest) = packaging_core(&directory);
-    let output = directory.join("package");
+    let directory = tempfile::tempdir().unwrap();
+    let (input, manifest) = packaging_core(directory.path());
+    let output = directory.path().join("nested/package");
     ostler::PluginPackager::default()
         .package(&input, &output)
         .unwrap();
@@ -540,10 +538,10 @@ fn packaging_preserves_metadata_and_reports_output_io_errors() {
         manifest
     );
     // Encoding and metadata preservation do not prove this core implements the runtime ABI.
-    let blocked = directory.join("output-is-file");
+    let blocked = directory.path().join("output-is-file");
     fs::write(&blocked, b"not a directory").unwrap();
     assert!(matches!(
-        ostler::PluginPackager::default().package(&input, &blocked),
+        ostler::PluginPackager::default().package(&input, blocked.join("child")),
         Err(ostler::PackagingError::Io { .. })
     ));
     assert_eq!(fs::read(blocked).unwrap(), b"not a directory");
@@ -551,14 +549,11 @@ fn packaging_preserves_metadata_and_reports_output_io_errors() {
 
 #[cfg(feature = "packaging")]
 #[test]
-fn component_size_rejection_preserves_an_existing_package() {
-    let output = target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("packaging-size-limit");
-    fs::create_dir_all(&output).unwrap();
-    let (input, _) = packaging_core(&output);
-    let original_component = b"previous component";
-    let original_manifest = b"previous manifest";
-    fs::write(output.join("plugin.wasm"), original_component).unwrap();
-    fs::write(output.join("plugin.toml"), original_manifest).unwrap();
+fn packaging_size_rejection_does_not_create_output_parents() {
+    let directory = tempfile::tempdir().unwrap();
+    let (input, _) = packaging_core(directory.path());
+    let parent = directory.path().join("new-parent");
+    let output = parent.join("package");
     let packager = ostler::PluginPackager {
         max_component_bytes: 1,
     };
@@ -566,12 +561,80 @@ fn component_size_rejection_preserves_an_existing_package() {
         packager.package(&input, &output),
         Err(ostler::PackagingError::ComponentTooLarge { limit: 1, actual }) if actual > 1
     ));
+    assert!(!parent.exists());
+}
+
+#[cfg(feature = "packaging")]
+#[test]
+fn packaging_rejects_existing_packages_and_other_targets_without_modifying_them() {
+    let root = tempfile::tempdir().unwrap();
+    let (input, _) = packaging_core(root.path());
+    let packager = ostler::PluginPackager::default();
+    let package = root.path().join("package");
+    packager.package(&input, &package).unwrap();
+    fs::write(package.join("unrelated"), b"keep").unwrap();
+    let old_component = fs::read(package.join("plugin.wasm")).unwrap();
+    let old_manifest = fs::read(package.join("plugin.toml")).unwrap();
+    let empty = root.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, b"keep file").unwrap();
+    let targets = vec![package.clone(), empty.clone(), file.clone()];
+    #[cfg(unix)]
+    let targets = {
+        let mut targets = targets;
+        for (name, target) in [
+            ("link", &package),
+            ("dangling", &root.path().join("absent")),
+        ] {
+            let link = root.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            targets.push(link);
+        }
+        targets
+    };
+    for target in targets {
+        let error = packager.package(&input, &target).unwrap_err();
+        assert!(matches!(
+            error,
+            ostler::PackagingError::TargetExists { path, source }
+                if path == target && source.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+    }
     assert_eq!(
-        fs::read(output.join("plugin.wasm")).unwrap(),
-        original_component
+        fs::read(package.join("plugin.wasm")).unwrap(),
+        old_component
     );
-    assert_eq!(
-        fs::read(output.join("plugin.toml")).unwrap(),
-        original_manifest
-    );
+    assert_eq!(fs::read(package.join("plugin.toml")).unwrap(), old_manifest);
+    assert_eq!(fs::read(package.join("unrelated")).unwrap(), b"keep");
+    assert!(fs::read_dir(empty).unwrap().next().is_none());
+    assert_eq!(fs::read(file).unwrap(), b"keep file");
+    #[cfg(unix)]
+    {
+        assert_eq!(fs::read_link(root.path().join("link")).unwrap(), package);
+        assert_eq!(
+            fs::read_link(root.path().join("dangling")).unwrap(),
+            root.path().join("absent")
+        );
+    }
+}
+
+#[cfg(feature = "packaging")]
+#[test]
+fn packaging_encoding_rejection_does_not_create_output() {
+    let root = tempfile::tempdir().unwrap();
+    let (input, manifest) = packaging_core(root.path());
+    let text = toml::to_string(&manifest).unwrap();
+    let invalid_core = wat::parse_str(format!(
+        "(module (@custom \"kernel.plugin.manifest.v1\" {text:?}) \
+         (func (result i32) i64.const 0))"
+    ))
+    .unwrap();
+    fs::write(&input, invalid_core).unwrap();
+    let parent = root.path().join("uncreated");
+    assert!(matches!(
+        ostler::PluginPackager::default().package(&input, parent.join("package")),
+        Err(ostler::PackagingError::Component(_))
+    ));
+    assert!(!parent.exists());
 }

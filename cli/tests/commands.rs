@@ -265,15 +265,18 @@ fn greeter_manifest() -> Value {
 }
 
 #[test]
-fn package_defaults_to_cwd_and_is_immediately_callable_without_moving_files() {
-    let directory = TempDir::new("default-package");
+fn package_is_immediately_callable_from_an_explicit_new_directory() {
+    let directory = TempDir::new("new-package");
+    let package = directory.path().join("deployed");
     let packaged = output(
         cli(directory.path())
             .arg("package")
-            .arg(package_core()),
+            .arg(package_core())
+            .arg("--out-dir")
+            .arg(&package),
     );
     success(&packaged);
-    let mut entries: Vec<_> = fs::read_dir(directory.path())
+    let mut entries: Vec<_> = fs::read_dir(&package)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
@@ -282,7 +285,7 @@ fn package_defaults_to_cwd_and_is_immediately_callable_without_moving_files() {
 
     let config = config(
         directory.path(),
-        &["."],
+        &["deployed"],
         &[("echoer", "cleanup-fixture")],
         "echoer",
         None,
@@ -290,14 +293,7 @@ fn package_defaults_to_cwd_and_is_immediately_callable_without_moving_files() {
     // Runtime package paths are relative to the config, not this process cwd.
     let elsewhere = TempDir::new("unrelated-cwd");
     let response = output(
-        call(
-            elsewhere.path(),
-            &config,
-            "echoer",
-            "echo",
-            "echo",
-        )
-        .args(["--data", "Straße"]),
+        call(elsewhere.path(), &config, "echoer", "echo", "echo").args(["--data", "Straße"]),
     );
     success(&response);
     assert_eq!(response.stdout, "Straße".as_bytes());
@@ -316,13 +312,38 @@ fn package_honors_an_explicit_output_directory() {
     assert!(!directory.path().join("plugin.wasm").exists());
     assert!(!directory.path().join("plugin.toml").exists());
     let package = directory.path().join("deployed");
-    let manifest = ostler::Manifest::parse(
-        &fs::read_to_string(package.join("plugin.toml")).unwrap(),
-    )
-    .unwrap();
+    let manifest =
+        ostler::Manifest::parse(&fs::read_to_string(package.join("plugin.toml")).unwrap()).unwrap();
     let wasm = fs::read(package.join("plugin.wasm")).unwrap();
     assert_eq!(ostler::Manifest::from_wasm(&wasm).unwrap(), manifest);
     assert_eq!(manifest.id, "cleanup-fixture");
+}
+
+#[test]
+fn package_requires_an_output_directory() {
+    let directory = TempDir::new("required-package-output");
+    let rejected = output(cli(directory.path()).arg("package").arg("unused.core.wasm"));
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--out-dir"));
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn package_rejects_an_existing_output_directory_without_changing_it() {
+    let directory = TempDir::new("existing-package-output");
+    let package = directory.path().join("deployed");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("unrelated"), b"preserved").unwrap();
+    let rejected = output(
+        cli(directory.path())
+            .arg("package")
+            .arg(package_core())
+            .arg("--out-dir")
+            .arg(&package),
+    );
+    failure(&rejected, 1);
+    assert_eq!(fs::read(package.join("unrelated")).unwrap(), b"preserved");
+    assert_eq!(fs::read_dir(&package).unwrap().count(), 1);
 }
 
 #[test]

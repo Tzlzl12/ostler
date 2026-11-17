@@ -39,6 +39,7 @@ src/
   package/mod.rs           目录包协议、限长读取及不可变描述
   package/registry.rs      目录授权、制品登记、包查询及批量加载回执
   package/build.rs         可选打包 API，不创建 Kernel 或执行插件
+  package/publish.rs       私有 no-replace 平台适配，不复制、不替换已有目标
   client_generation.rs     可选具名 guest 客户端生成，纯清单到源码转换
   manifest/mod.rs          业务声明及精确契约
   manifest/artifact.rs     Wasm 产物中的声明元数据提取
@@ -127,7 +128,7 @@ scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml w
 # stdout: Hello, ADA!
 ```
 
-它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory>`，生成最终组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
+它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory> <new-delivery-root>`，在全新交付根目录生成组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
 
 ## 嵌入宿主
 
@@ -191,7 +192,9 @@ let mut kernel = Kernel::new(limits)?;
 let registered = kernel.register(package.directory())?;
 ```
 
-输出目录固定含 `plugin.toml` 和 `plugin.wasm`，不开放各自路径或文件名配置；`package.manifest()` 可查看生成身份。打包前验证嵌入清单、组件编码后的清单一致性及输出大小，失败时尚未写入目录；该大小限制不约束输入读取、编码 CPU 或宿主分配。有效输出覆盖同名文件，不触碰其他文件；两文件写入不保证原子发布，IO 失败可能留下部分输出，须完成打包后再登记／分发。实际 Kernel 仍检查其限额、ABI 和加载授权。`packaging` 不需要运行中的 Kernel，不调用 Cargo、不执行 guest；只消费包的应用无需启用它。
+输出目录固定含 `plugin.toml` 和 `plugin.wasm`，不开放各自路径或文件名配置；`package.manifest()` 可查看生成身份。目标必须不存在：已有包、空目录、文件、有效或悬空符号链接及 `.` 均拒绝，更新须选择新目录。打包先验证嵌入清单、组件编码后的清单一致性及输出大小，再在目标同父目录以 `tempfile` 暂存完整包，关闭写入句柄后严格 no-replace 提交整个目录；提交原语阻止竞争覆盖，不以预检查保证。允许创建缺失父目录，失败可能留下空父目录；暂存清理尽力执行，清理失败保留主错误及残留位置和原因。Unix 交付权限遵守普通新建目录／文件与 umask，Windows 遵守父目录 ACL 继承。该大小限制不约束输入读取、编码 CPU 或宿主分配。实际 Kernel 仍检查其限额、ABI 和加载授权。
+
+`packaging` 可选启用 `tempfile` 和平台系统绑定（Linux／macOS 的 `rustix`、Windows 的 `windows-sys`）；只消费包的应用无需启用。支持边界是稳定、可信父路径下的本地文件系统：Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用排他 rename，Windows 使用不含替换或复制标志的 `MoveFileExW`。不支持严格操作时失败，能明确识别时返回 `PublicationUnsupported`；例如 Unix `EINVAL` 也可能表示非法路径关系，保留其原始 IO 原因，不猜测为不支持。任何失败都不退回普通 rename、逐文件覆盖、跨盘复制或备份回滚。不承诺 fsync／断电持久性、NFS／SMB 等远程文件系统语义、恶意父路径替换防护或文件系统沙箱，也不防护任意并发删除／修改。进程异常终止可能留下暂存目录，提交后返回前终止也可能已发布完整包；这不是可回滚或可幂等重试的事务。打包不调用 Cargo、不执行 guest、不需要运行中的 Kernel，也不自动切换集合索引、PackageRef 或运行实例。
 
 #### 部署集合与按需加载
 
@@ -485,7 +488,7 @@ dependencies = ["convert"]
 
 普通调用的依赖列表是允许使用的上界，不是静态分析得到的实际调用图。核在 resolve 与每次资源调用时都检查当前能力与方法，不能把其他命令或初始化时取得的句柄用来绕过限制。生命周期 init/stop 保留使用实例已声明、合法绑定依赖的规则；普通方法恰好叫 init 或 stop 不会变成生命周期入口。
 
-上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。维护示例 `prepare_plugins` 调用该 API，将交付物写入 `examples/packages`。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
+上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。维护示例 `prepare_plugins` 调用该 API，将交付物写入显式指定的全新交付根目录，不改写固定的 `examples/packages`。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
 
 ### CLI
 
@@ -499,11 +502,11 @@ target/debug/kernel --help
 以下 `kernel` 指该二进制，可使用绝对路径调用或自行加入 PATH。命令行使用 clap，提供以下子命令：
 
 ```sh
-# 在插件工程根目录执行，直接生成 ./plugin.toml 和 ./plugin.wasm。
-kernel package path/to/plugin.core.wasm
+# 显式选择尚不存在的包目录；不调用 Cargo。
+kernel package path/to/plugin.core.wasm --out-dir ./dist/plugin-v2
 
 # 只读取包清单；不编译或运行组件，不证明包可运行。
-kernel inspect . --json
+kernel inspect ./dist/plugin-v2 --json
 
 # 从已打包插件的清单生成消费端源码；输出父目录必须已存在。
 kernel generate-client ./counter-package --capability example:counter \
@@ -513,7 +516,7 @@ kernel call --config runtime.toml --instance welcome \
   --capability example:greeter --method greet --data Ada
 ```
 
-- `package` 默认输出当前工作目录，不追加 `dist/`、插件名或其他子目录。可选 `--out-dir <directory>` 显式覆盖；复用库的 `PluginPackager`，不调用 Cargo。覆盖和非原子写入边界与库 API 相同。
+- `package` 必须显式指定 `--out-dir <directory>`，目标必须不存在，不默认输出到当前目录，也不追加 `dist/`、插件名或其他子目录。复用库的 `PluginPackager`，严格新目录发布及平台／失败边界与库 API 相同，不调用 Cargo。
 - `inspect <package-directory>` 默认显示身份、能力、命令、依赖及命令授权；`--json` 输出 Manifest。它复用 `read_package_manifest` 的固定文件名、64 KiB 限长和普通文件检查，只读 `plugin.toml`，不读取或核对 `plugin.wasm`。
 - `generate-client <package-directory>` 同样只读取清单，必须显式指定 `--capability`、`--client-name` 和 `--output`。复用库生成器，不运行 Wasm 或 Cargo。完成校验和源码生成后才创建输出文件；不创建父目录、不覆盖已有文件，IO 写入失败可能留下新建的部分文件。成功时 stdout 输出文件路径。
 - `call` 读取运行配置并驱动启动、一次调用和本批显式停止。`--data`、`--input-file`、`--stdin` 互斥；全部省略时发送空字节，不隐式等待标准输入。按配置实际 `max_payload_bytes` 检查输入，文件和 stdin 有界读取；启动准备可同步读取和编译组件，但输入错误在 guest 执行前返回。

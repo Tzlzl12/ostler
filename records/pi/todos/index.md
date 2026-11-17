@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | 001 | [插件现场编译与冷启动优化](001-plugin-compilation.md) | 后续优化 | 待办，暂不执行 |
 | 002 | [可选目录依赖分析与按需加载](002-optional-dependency-loading.md) | 功能边界与依赖装配 | 主线已交付；集合索引方案，见条目末尾状态更新 |
-| 003 | [包发布一致性](003-package-publication-consistency.md) | 库层打包与可靠性 | 具体方案已整理；新目录发布/停止覆盖待确认，未实施 |
+| 003 | [包发布一致性](003-package-publication-consistency.md) | 库层打包与可靠性 | 实现已交付、Linux 验证通过；macOS / Windows 未实测，见报告 |
 
 ## 已讨论的后续方向
 

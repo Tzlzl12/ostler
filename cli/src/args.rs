@@ -16,8 +16,8 @@ pub(crate) enum Command {
         /// Core Wasm input file.
         #[arg(value_name = "core.wasm")]
         input: PathBuf,
-        /// Output directory; defaults to the current working directory.
-        #[arg(long, default_value = ".", value_name = "directory")]
+        /// New output directory; must not already exist.
+        #[arg(long, value_name = "directory")]
         out_dir: PathBuf,
     },
     /// Generate a named byte client from manifest declarations without running a guest.

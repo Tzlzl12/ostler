@@ -12,7 +12,7 @@ exclude = ["examples/plugins"]
 resolver = "3"
 
 [features]
-packaging = ["dep:wit-component"]
+packaging = ["dep:wit-component", "dep:tempfile", "dep:rustix", "dep:windows-sys"]
 client-generation = ["dep:quote", "dep:syn"]
 
 [[example]]
@@ -32,11 +32,18 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 syn = { version = "3", optional = true, default-features = false, features = ["parsing", "printing"] }
 thiserror = "2"
+tempfile = { version = "3.27", optional = true }
 toml = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 wit-component = { version = "=0.263.0", optional = true }
 wasmparser = "=0.263.0"
 wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "async", "component-model"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", optional = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry"] }

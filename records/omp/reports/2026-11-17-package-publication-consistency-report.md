@@ -1,50 +1,60 @@
-# 包发布一致性方案调研报告
+# 包发布一致性实现报告
 
 日期：2026-11-17。
-性质：方案阶段完成，不是实现完成或新覆盖契约已经批准。
-方案：[库层包发布一致性](../discussions/2026-11-17-package-publication-consistency.md)。
+状态：代码与调用迁移已实现，Linux 针对性运行验证通过；macOS / Windows 未实测，不能视为跨平台验收完成。
+方案：[统一方案与批准记录](../discussions/2026-11-17-package-publication-consistency.md)。
 正式条目：[003](../../pi/todos/003-package-publication-consistency.md)。
 
-## 已核对
+## 实现
 
-- `src/package/build.rs:74-80,111-116`：现有固定两文件直接覆盖，IO 可能留下部分输出；输入元数据、编码与输出大小已经先行校验。
-- LSP 定位到 7 个打包调用点，分布于 CLI commands、维护示例、library_examples 和 client_generation 四个调用文件；没有依据猜测新增使用场景。
-- `cli/src/args.rs:19-21` 默认输出目录是 `.`；`examples/prepare_plugins.rs` 向固定已有交付目录写入。推荐安全发布契约会影响这两类用法，必须明确确认和迁移。
-- `tests/library_examples.rs` 已有元数据/IO/大小拒绝验证，但不能据此宣称两个文件写入和发布失败已具备事务保证。
-- Rust rename 官方文档说明不能跨挂载点、不能普通替换已有非空目录；评估了 tempfile 同目录临时目录能力和清理边界，以及仅支持单文件原子写的 atomicwrites。
+- `src/package/build.rs`：保持 PluginPackager::package 签名与两文件格式；拒绝已有目标；输入、元数据、编码和大小验证后在同父目录暂存，完整写入并关闭句柄后一次严格发布。成功只解除暂存清理责任；失败清理自己的暂存包。
+- PackagingError 增加 TargetExists、PublicationUnsupported、Publication、Cleanup；普通 IO 保留 operation/path/source，提交失败保留目标与暂存路径；清理错误携带残留路径、清理原因和原始错误链，不取代主错误。StageGuard 仍记录结果，库不新增打印或订阅器。
+- `src/package/publish.rs`：私有平台适配。Linux/macOS 复用 rustix 排他 rename；Windows 用 windows-sys 的 MoveFileExW(flags=0)，转换绝对/扩展 Unicode 与 UNC 路径并拒绝 NUL。不复制、不替换、不备份或降级。
+- Unix 可确认的 NOSYS / NOTSUP / OPNOTSUPP 归为 Unsupported；含义不唯一的 EINVAL 保留原始 IO 原因，EXDEV 保留底层错误。错误归一化不是文件系统能力探测或远程事务保证。
+- `Cargo.toml` / `Cargo.lock`：tempfile 3.27.0、rustix 1.1.6、windows-sys 0.61.2 按 packaging 与目标平台启用；离线解析锁文件，不升级无关依赖。
+- `cli/src/args.rs` / `cli/tests/commands.rs`：--out-dir 必填，取消默认 `.`，保留 stdout 路径、参数错误 2 和操作错误 1；回归同时验证真实包能够调用 guest。
+- `examples/prepare_plugins.rs`：显式输入 core 目录和新交付根目录；create_dir 原子占用根，create_new 写索引。失败可留下部分集合，下次换新根，不续写、不删除旧交付物。
+- `tests/library_examples.rs`：改用隔离的新目标，覆盖元数据、编码、大小错误、输出 IO、已有完整包/文件/空目录/链接保护。
+- README、examples/README.md、docs/src/not-this.md：同步接口边界、维护命令和平台限制，补充私有模块归属；普通示例仍读取固定 examples/packages。
 
-## 方案结论
+实现前用 LSP 重新核对 package 和 PackagingError 引用。package 定义之外 7 个调用点分布于 CLI、维护示例、library_examples、client_generation。后者已有隔离的项目目录与全新包路径，不需语义改写；不为迁移数量机械修改正确调用。
 
-整合方案统一采用新目录严格 no-replace 发布：保持包格式、函数入口和运行内核不变，完整准备后一次目录提交，拒绝已有目标。不再并列保留普通 rename 加预检的旧推荐。选择 tempfile 加基于 rustix / Windows API 绑定的私有薄适配，新增依赖仅由 packaging 启用，不支持时明确失败。
+## 实际验证
 
-这要求用户确认停止原地覆盖及默认 `.` 用法的迁移；当前只有方案，没有修改库行为、CLI、维护示例、Cargo 依赖或运行代码。单包发布不等于集合索引或运行实例的原子切换。
+所有 Cargo 命令经 scripts/cargo-safe，限制 3 GiB 内存、256 MiB swap、单编译任务和单测试线程。
 
-## 记录范围与验证边界
+| 命令 | 观察结果 |
+| --- | --- |
+| `scripts/cargo-safe tree --offline --depth 1 --no-default-features` | 成功；根普通依赖未引入 tempfile、rustix 或 windows-sys 直接依赖 |
+| `scripts/cargo-safe test --offline --locked --all-features --lib package::` | 22 通过：发布、竞争、错误、清理与既有 collection 回归；无忽略 |
+| `scripts/cargo-safe test --offline --locked --features packaging --test library_examples packaging_` | 5 通过；元数据/编码/大小错误不发布，已有对象不变 |
+| `scripts/cargo-safe test --offline --locked -p kernel-cli --test commands package_` | 4 通过；包含真实 SDK core 打包后启动并回显 Straße |
+| `scripts/cargo-safe build --offline --locked --features packaging --example prepare_plugins` | 成功 |
+| `scripts/cargo-safe check --offline --locked --no-default-features --lib` | 成功，默认库路径可独立编译 |
 
-最初阶段新增方案讨论、报告、条目 003，并登记待办索引；当时仅源码与文档调研，没有实际目录发布。后续网上调研增加一次 Linux 系统调用探针，结果单列如下；本次整合仅改三个记录文件，没有运行 Cargo 或新增平台实测。记录校验不代表功能验收。
+一次性 Python 场景实际启动构建后的 CLI 与维护工具，使用最小含元数据 core（不是运行时 ABI 夹具）：
 
-## 遗留
+- 维护工具生成两份完整新包及可解析索引；重复根和缺失参数被拒绝，原有输出不变。
+- 缺第二份 core 时保留第一份完整包，无第二包或索引；重跑同一部分根被拒绝，不自动续写。
+- CLI 相对新目录成功、inspect 成功；已存在目标、`.`、缺 --out-dir 分别按预期失败。
+- 子进程 umask 027 得到目录 750 / 两文件 640，umask 077 得到目录 700 / 两文件 600；不修改父进程 umask。
+- 无暂存包残留；脚本输入输出全部自动清除，未改固定示例交付物。
 
-待批准实施的统一决策包含：取消原地覆盖、CLI 必填新输出目录、维护工具新交付根目录，以及 packaging 专用依赖与严格平台适配。方案明确 Linux/macOS/Windows 实测要求；不支持的平台或文件系统不做弱化降级。当前没有实现交付。
+初次编译发现回归测试误写 rustix 常量 ACCES，已改为 ACCESS，随后上述针对性测试全部通过。rustfmt 已对本次 Rust 文件执行；全局 formatter 配置含 stable 不支持的 nightly 选项及旧 fn_args_layout 名称，产生配置警告，未修改全局配置。
 
-## 记录校验结果
+## 审阅与保证边界
 
-4 个方案/索引文件的 17 个本地链接均存在；正式条目编号为 001、002、003，无重复；方案、报告和条目均保留待确认及未实施状态。上述文档校验通过，不代表运行实现或跨平台行为已经验收。
+- 只增加 package 私有平台边界，不建设通用文件系统 trait、事务框架或第二套加载协议。
+- 预检不承担并发正确性；提交后不执行必要写入或成功后清理，不误报已发布包。
+- 整包不修改旧目标；集合生成仍非事务，不能冒充集合或运行实例原子切换。
+- 不保证断电持久性、网络文件系统、恶意父路径变化或任意并发目录删除；进程在提交后返回前退出可能已发布完整包。
 
-## 网上成熟实现调研补充
+macOS / Windows 的分支与测试已实现，但当前环境只有 Linux target，没有对应运行环境，未进行编译或运行验收。Windows 两个 symlink 回归明确标记需要 Developer Mode/权限而忽略，须在具备权限的 Windows 环境显式运行；不是静默跳过后宣称通过。实际跨挂载点与不支持文件系统未做挂载级实验，现有测试验证错误映射及无降级代码路径，不把它写成真实跨盘验收。
 
-用户进一步要求查找最佳实践，随后要求统一方案。研究结论已合入[方案依据](../discussions/2026-11-17-package-publication-consistency.md#九、成熟实现调研与依据)，不新增平行方案文件；旧提案与调研过程可追溯到 a179fbec0264、c481476d8af1。
+## 交付范围
 
-核对了 uv archive store/平台引用源码、Deployer release/symlink 模式、rustup 备份回滚源码，以及 Rust/Linux/Windows 官方 rename 文档。结论不是照搬完整发布系统：单包保持新目录发布；未来集合选择可复用 plugins.toml，当前不增加 symlink/store/自动更新。
+仅提交上述实现、调用迁移、必要说明及本任务讨论/报告/待办记录。用户既有 docs/README.md、docs/book.toml、docs/theme 及其他讨论记录保持原状，不混入提交。仅本地提交，不推送。
 
-调研阶段提出严格 no-replace 替代普通 rename 的建议，并评估 renamore 的目录测试、平台实现和 C 构建探测。整合后明确推荐 tempfile 与系统绑定薄适配，不引入通用事务或新的存储系统。该选择是待批准方案，不是已添加依赖。
+本地交付 change：`zopmzuvn`；Linux 运行验证通过，macOS / Windows 未实测。未推送。
 
-实际验证仅有一次 Linux 调研脚本：5 类已有目标均 EEXIST 且保持原状；16 轮双写者竞争均一成功一 EEXIST，最终两文件来自同一胜出方。脚本临时输出已清除，未运行 Cargo，未测试 Rust 封装及 Windows/macOS，不宣称发布功能已完成。
-
-## 本次整合
-
-统一了目标路径、成功/失败、正常发布者竞争、异常终止、权限、清理及不支持平台的契约。明确预检不承担安全保证；已提交后不因清理失败误报发布失败；进程在提交后返回前终止可能已经留下完整包。
-
-将 API/错误、tracing、调用迁移、实现顺序和验收集中在一份方案中，待办同步指向该契约。保留“仅方案，待批准实施”状态，不把用户要求整合解释为授权行为变更。
-
-本次整合校验：3 个记录文件的 10 个本地链接及引用标题有效，均保留待批准状态；未执行运行代码测试，未改变历史平台验证结论。
+交付记录校验：4 个记录文件的 18 个本地链接及引用标题有效。
