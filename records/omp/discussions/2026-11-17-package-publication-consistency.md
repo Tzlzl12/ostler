@@ -4,6 +4,8 @@
 状态：用户已同意研究“失败不破坏旧包”，本文件为具体方案；新目录发布及停止原地覆盖尚待确认，未授权修改当前覆盖契约或开始实现。
 对应原建议：[十五项清单第 6 项](2026-11-17-library-improvement-list.md)。
 正式条目：[003 包发布一致性](../../pi/todos/003-package-publication-consistency.md)。
+补充状态：已完成网上源码调研，见文末“成熟实现调研与修订建议”。建议将提交原语由普通 rename 加预检升级为严格 no-replace；仍是待批准方案，未修改库行为或新增依赖。
+
 调研报告：[本阶段报告](../reports/2026-11-17-package-publication-consistency-report.md)。
 
 ## 目标与当前事实
@@ -91,3 +93,65 @@
 - [tempfile Builder：目录位置和权限配置](https://docs.rs/tempfile/3.27.0/tempfile/struct.Builder.html)
 - [tempfile 3.27.0 元数据、许可证与 MSRV](https://docs.rs/crate/tempfile/3.27.0/source/Cargo.toml)
 - [atomicwrites：单文件原子写能力](https://docs.rs/atomicwrites/0.4.4/atomicwrites/)
+
+## 成熟实现调研与修订建议
+
+本节为 2026-11-17 用户要求查找最佳实践后的增补。前文保留原始提案；本节建议修订提交原语，不代表用户已批准停止覆盖、平台适配或依赖变更。
+
+### 成熟项目实际上怎样做
+
+| 项目 | 直接核对的实现 | 对本库的启发 |
+| --- | --- | --- |
+| uv | `Cache::persist` 先将完整临时目录移动到唯一 ID 的 archive store，再建立引用；Unix 引用用 symlink，Windows 用包含 ID/version 的普通文件；同 ID 竞争复用依赖 ID 唯一标识内容 | 包内容与“当前选择哪个包”分离，不试图普通 rename 覆盖非空目录 |
+| Deployer | 新建编号 release，准备后用临时 symlink rename 替换 `current`；不支持原子路径时存在非原子降级 | 可以切换引用，但不能因此声称所有平台和所有读取过程都是整包快照 |
+| rustup | `Transaction` 将旧文件/目录放入临时备份，失败时逆序回滚；源码写明 attempt，回滚失败记录 error | 备份回滚是另一种可接受的安装契约，不等于旧路径始终可用或回滚绝不会失败 |
+
+源码依据：
+
+- [uv cache：persist、persist_with_id、create_link、resolve_link](https://github.com/astral-sh/uv/blob/main/crates/uv-cache/src/lib.rs)。
+- [uv fs：replace_symlink、write_atomic_sync、rename_with_retry](https://github.com/astral-sh/uv/blob/main/crates/uv-fs/src/lib.rs)。
+- [uv 官方缓存并发与锁边界](https://docs.astral.sh/uv/concepts/cache/#cache-safety)。
+- [Deployer 维护者说明](https://deployer.org/blog/atomic-symlinks)。
+- [rustup Transaction 源码](https://github.com/rust-lang/rustup/blob/main/src/dist/component/transaction.rs)。
+
+这些实现不能整套照搬：uv 的锁、唯一 ID 和受控缓存命名空间是其契约的一部分；其 Windows 引用首次创建还直接写入普通文件，不能据此推导所有路径都具备同一强保证。Deployer 文章把跨文件系统复制降级说成 rename 行为并不严谨：系统调用 rename 会报跨设备错误，复制降级属于 mv 等上层工具。本方案以系统 API 文档为准，不采用复制降级。
+
+### 比原方案更强的提交原语
+
+存在性预检可以保留为快速失败，但不负责正确性。建议最终提交使用系统级 no-replace：
+
+- Linux：`renameat2(..., RENAME_NOREPLACE)`；目标已存在则失败，不存在“预检后被抢占再覆盖”的空目录竞争。
+- Darwin：已有库使用 `renamex_np(..., RENAME_EXCL)`；rustix 的 `renameat_with` 也有 Apple 目标适配。
+- Windows：候选封装使用 `MoveFileExW(..., 0)`，不设置 `REPLACE_EXISTING` 或 `COPY_ALLOWED`；微软文档支持移动完整同盘目录。不能仅凭包装库的“atomic”名称宣称 Windows 断电或所有文件系统的事务保证。
+- OS/文件系统不支持所需原语时明确失败，不退回“检查后普通 rename”、逐文件覆盖或跨盘复制。
+
+这能强化同目标发布竞争的保护，但不自动提供父目录被恶意替换时的沙箱，也不保证掉电持久性。
+
+依据：[Linux rename/renameat2](https://man7.org/linux/man-pages/man2/rename.2.html)、[Rust rename](https://doc.rust-lang.org/std/fs/fn.rename.html)、[Windows MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)。
+
+### Rust 复用候选与选择
+
+- `tempfile`：仍推荐负责同父目录暂存与生命周期，不负责把目录提交到指定新名称；Drop 清理错误会被忽略，若要观察错误应显式 `close()`，异常退出仍可能残留。
+- `renamore 0.3.2`：提供 `rename_exclusive`，有目录迁移测试，覆盖 Linux/Darwin/Windows，MIT OR Apache-2.0；严格入口不支持时失败。其 `rename_exclusive_fallback` 明确存在非原子降级，不采用。
+- 不直接确定引入 renamore：最新发布为 2023-07-17，构建脚本使用 C 编译/链接探测并带 musl 分支；Windows 源码也明确承认是否原子更难判定。发布时间本身不证明有缺陷，但不足以据文档名称直接认定为最佳依赖。
+- 当前更倾向 `tempfile` 加一个私有的严格发布适配：Linux/Apple 复用 rustix 的已有 rename API，Windows 使用官方 API 绑定。只封装系统调用、错误和路径转换，不复制 renamore 源码，不写随机命名器或通用文件系统事务框架。最终依赖和支持平台仍在方案阶段，新增依赖仅归 packaging。
+
+依据：[renamore 文档及版本](https://docs.rs/crate/renamore/0.3.2)、[严格入口](https://docs.rs/renamore/0.3.2/renamore/fn.rename_exclusive.html)、[非原子 fallback](https://docs.rs/renamore/0.3.2/renamore/fn.rename_exclusive_fallback.html)、[构建脚本](https://docs.rs/crate/renamore/0.3.2/source/build.rs)、[目录测试](https://docs.rs/crate/renamore/0.3.2/source/src/tests.rs)、[Windows 源码](https://docs.rs/crate/renamore/0.3.2/source/src/windows.rs)、[rustix renameat_with](https://docs.rs/rustix/1.1.6/rustix/fs/fn.renameat_with.html)。
+
+### 与本库的对应关系
+
+建议仍然把本次范围限定为：校验完成 → 同父目录临时包 → 写完两文件并关闭句柄 → 严格 no-replace 发布新目录。已有目标不变，无需备份旧包或回滚旧包；停止覆盖的核心决策仍待确认。
+
+不额外引入 `current` symlink 或另一套 store。`src/package/collection.rs:118-133` 已有包含 path、manifest、digest 的索引条目及不可变 PackageRef；`registry.rs:186-194` 会验证读取字节与索引摘要、嵌入清单一致。若以后需要切换集合，应优先复用既有 `plugins.toml` 做选择层，而不是平行建设入口。
+
+这是设计推论，不是本次实现：集合更新需要单独定义索引发布、写者协调、读取快照及旧目录保留期。即使 symlink 替换本身不可分割，读取者多次解析 `current/...` 也可能跨越两代；必须固定一次解析出的版本或快照，不能只凭链接原子就声称任意多文件读取一致。
+
+### 本次实际观察
+
+一次性 Python/ctypes 脚本直接调用当前 Linux libc `renameat2`，在本地临时文件系统观察：
+
+- 空目录、含旧内容目录、普通文件、有效 symlink、悬空 symlink，共 5 类已有目标，均返回 `EEXIST`；目标元数据与旧内容保持不变。
+- 16 轮双写者同时发布，每轮恰好一方成功、一方 `EEXIST`；最终两文件均来自胜出方，失败方临时包仍在。
+- 临时目录在脚本退出时清除，无仓库运行代码、依赖或固定交付物变更。
+
+这只是当前 Linux 系统调用行为的调研证据，不是 Rust 封装验收，不是 Windows/macOS 验证，不是抗断电或所有文件系统证明。没有执行 Cargo 检查。
