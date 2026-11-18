@@ -19,6 +19,18 @@ pub(crate) struct PackageRegistration {
     verified: bool,
 }
 
+impl PackageRegistration {
+    fn info_for_source(&self, directory: PathBuf) -> PackageInfo {
+        // Report the requested source without changing the primary source.
+        PackageInfo {
+            directory,
+            directories: self.info.directories.clone(),
+            manifest: self.info.manifest.clone(),
+            artifact: self.info.artifact,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PackageLoadFailure {
     pub directory: PathBuf,
@@ -175,14 +187,17 @@ impl Kernel {
                                 package: identity,
                             });
                         }
-                        Some((entry.info.artifact, entry.verified))
+                        let known_source = entry.info.directories.contains(&directory);
+                        if entry.verified && known_source {
+                            return Ok((entry.info_for_source(directory), false));
+                        }
+                        Some((entry.verified, known_source))
                     }
                     None => None,
                 }
             };
-            if let Some((_, true)) = existing {
-                return Ok((self.record_package_source(&identity, directory), false));
-            }
+            // A new directory must supply the indexed bytes before it becomes
+            // a registered source, even if the compiled artifact is reusable.
             let path = directory.join(package::COMPONENT_FILE);
             let bytes = context.measure(ProfilePhase::ComponentRead, || {
                 package::read_bytes(&path, self.shared.limits.max_component_bytes)
@@ -190,19 +205,24 @@ impl Kernel {
             if collection::digest(&bytes) != *package.digest() {
                 return Err(CollectionError::DigestMismatch(path).into());
             }
-            context.measure(ProfilePhase::ManifestValidate, || {
-                collection::validate_embedded(package.manifest(), &bytes, &path)
-            })?;
-            if existing.is_some() {
-                // The existing artifact was compiled from these exact bytes,
-                // but its explicit registration had no metadata requirement.
-                self.shared
-                    .state()
+            // Matching bytes and declarations inherit the artifact's previous
+            // embedded-manifest check, but an explicit registration has none.
+            if !matches!(existing, Some((true, _))) {
+                context.measure(ProfilePhase::ManifestValidate, || {
+                    collection::validate_embedded(package.manifest(), &bytes, &path)
+                })?;
+            }
+            if let Some((_, known_source)) = existing {
+                let mut state = self.shared.state();
+                let entry = state
                     .packages
                     .get_mut(&identity)
-                    .expect("registered identity")
-                    .verified = true;
-                return Ok((self.record_package_source(&identity, directory), false));
+                    .expect("registered identity");
+                entry.verified = true;
+                if !known_source {
+                    entry.info.directories.push(directory.clone());
+                }
+                return Ok((entry.info_for_source(directory), false));
             }
             let artifact = self.install_profiled(package.manifest().clone(), &bytes, &context)?;
             let info = PackageInfo {
@@ -230,22 +250,6 @@ impl Kernel {
             guard.finish_result(&result);
         }
         result
-    }
-
-    fn record_package_source(&self, identity: &PackageId, directory: PathBuf) -> PackageInfo {
-        let mut state = self.shared.state();
-        let entry = state
-            .packages
-            .get_mut(identity)
-            .expect("registered identity");
-        if !entry.info.directories.contains(&directory) {
-            entry.info.directories.push(directory.clone());
-        }
-        let mut info = entry.info.clone();
-        // Report the source used by this request without rewriting the primary
-        // source retained by package()/packages().
-        info.directory = directory;
-        info
     }
 
     /// Attempt every directory independently, never starting guest instances.

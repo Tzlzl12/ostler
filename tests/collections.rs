@@ -270,7 +270,7 @@ fn matching_cached_content_does_not_authorize_another_source() {
 }
 
 #[test]
-fn another_directory_reuses_verified_content_and_records_its_source() {
+fn new_directory_must_match_index_before_reusing_verified_artifact() {
     let deployment = Deployment::new("reuse");
     let manifest = support::provider_manifest("counter");
     let component = support::component("");
@@ -284,38 +284,67 @@ fn another_directory_reuses_verified_content_and_records_its_source() {
         ..Limits::default()
     })
     .unwrap();
-    for (name, collection) in [("first", first), ("second", second)] {
-        let enabled = execute(
+    let id = identity("counter");
+    let first_dir = deployment.0.join("first");
+    let second_dir = deployment.0.join("second");
+    let enabled = execute(
+        &mut kernel,
+        AssemblyRequest::new(["first"]).allow_start(InstanceCandidate::new(
+            "first",
+            first.package(&id).unwrap(),
+        )),
+    );
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+    let artifact = kernel.package(&id).unwrap().artifact();
+
+    let request_second = || {
+        AssemblyRequest::new(["second"])
+            .allow_start(InstanceCandidate::new("second", second.package(&id).unwrap()))
+    };
+    let frozen = kernel.assemble(request_second()).unwrap();
+    let path = second_dir.join("plugin.wasm");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"not the indexed component").unwrap();
+    let report = loading_failure(kernel.prepare_activation(frozen).unwrap_err());
+    let [failure] = report.failures.as_slice() else {
+        panic!("expected one failed source, got {report:?}");
+    };
+    assert_eq!(failure.directory, second_dir);
+    assert!(matches!(
+        &failure.error,
+        ManagementError::Collection(CollectionError::DigestMismatch(actual)) if actual == &path
+    ));
+    assert_eq!(kernel.package_sources(&id), std::slice::from_ref(&first_dir));
+    block_on(kernel.drive());
+    assert!(
+        kernel
+            .instances()
+            .iter()
+            .all(|instance| instance.name != "second")
+    );
+
+    fs::write(&path, original).unwrap();
+    let enabled = execute(&mut kernel, request_second());
+    assert_eq!(
+        support::call(
             &mut kernel,
-            AssemblyRequest::new([name]).allow_start(InstanceCandidate::new(
-                name,
-                collection.package(&identity("counter")).unwrap(),
-            )),
-        );
-        assert_eq!(
-            support::call(
-                &mut kernel,
-                enabled.instance(name).unwrap(),
-                "record",
-                name.as_bytes()
-            )
-            .unwrap(),
-            format!("provider:1:{name}").as_bytes()
-        );
-        assert!(block_on(kernel.stop_batch(&enabled)).is_success());
-    }
-    let registered = kernel.package(&identity("counter")).unwrap();
-    assert_eq!(registered.directories().len(), 2);
-    assert!(
-        registered
-            .directories()
-            .contains(&deployment.0.join("first"))
+            enabled.instance("second").unwrap(),
+            "record",
+            b"second"
+        )
+        .unwrap(),
+        b"provider:1:second"
     );
-    assert!(
-        registered
-            .directories()
-            .contains(&deployment.0.join("second"))
-    );
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+    let registered = kernel.package(&id).unwrap();
+    assert_eq!(registered.artifact(), artifact);
+    assert_eq!(registered.directories(), [first_dir, second_dir]);
+
+    // Once verified, the same source stays a compiled snapshot, not a live
+    // file binding. The removal must not turn that snapshot into a cache miss.
+    fs::remove_file(path).unwrap();
+    let enabled = execute(&mut kernel, request_second());
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
 }
 
 #[test]

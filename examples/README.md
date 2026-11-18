@@ -76,7 +76,7 @@ scripts/cargo-safe run --locked --example minimal -- examples/packages/uppercase
 3. `PluginCollection::read`：读取索引中的声明快照，不读取子包组件、不编译。
 4. `config.assembly_request`：将配置与已有集合快照纯转换为请求，不做 IO。
 5. `kernel.assemble`：生成计划，展示根、选中实例、绑定、初始化顺序和实际复用项；不读组件、不执行 guest，也不预约资源。
-6. `prepare_activation`：只读取选中包，校验摘要和嵌入声明、编译，再提交激活操作；返回时 guest 尚未执行。
+6. `prepare_activation`：只处理选中包。首次使用某个目录会读取组件核对摘要，即使能复用已有编译制品；新制品用同一份读入字节校验内嵌声明并编译。已验证的同一目录可直接复用快照。准备完成后提交激活，返回时 guest 尚未执行。
 7. `drive`，再 `startup.wait`：应用推进初始化，取得 `EnabledPlugins`。
 8. `capability / submit / drive / wait`：调用业务入口。
 9. `stop_batch`：按逆初始化顺序尝试停止本批全部新实例，检查每项结果，再输出响应。
