@@ -144,6 +144,18 @@ package = { id = "example-uppercase", version = "0.1.0" }
 
 本地示例原样输出业务字节，不要把不可信插件响应直接显示到交互终端。IO 和编译同步，guest fuel 不限制编译开销；固定包布局和摘要校验也不是签名或文件系统沙箱。
 
+## 批量装配歧义与复用选择
+
+运行 [`assembly_choices.rs`](assembly_choices.rs)：
+
+```sh
+scripts/cargo-safe run --locked --example assembly_choices
+```
+
+内嵌一份运行 TOML：两个 greeter 根共享两个合格的 uppercase 候选，均不设 `bindings`。通过 `RuntimeConfig::parse` 和已有索引构造请求，匹配 `AssemblyError::AmbiguousProviders`，由示例宿主为两条依赖选出不同提供者。
+
+确认计划有效后，宿主把 `ProviderChoice` 保留在内存。相同请求不再询问；只换一个消费者，另一条继续命中；增加共用候选时，两条都失效。示例只读集合索引，不读组件、不编译或执行 guest，也不写配置或选择文件。
+
 ## 高级观测：保留 Builder 便利入口
 
 [`profiler.rs`](profiler.rs) 读取同一份固定 runtime，刻意保留 `Kernel::builder().profiler(...).policy(...).config_file(...).prepare()`，与 interaction 的展开写法对照。Builder 是一次性准备入口，不是第二个运行时，返回的仍是 Kernel 与启动 Operation。

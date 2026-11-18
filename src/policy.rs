@@ -144,8 +144,12 @@ impl BehaviorPolicy {
         }
     }
 
+    pub(crate) fn permits_dependency_start(&self) -> bool {
+        self.dependency_start
+    }
+
     pub(crate) fn check_dependency_start(&self, name: &str) -> Result<()> {
-        if self.dependency_start {
+        if self.permits_dependency_start() {
             Ok(())
         } else {
             Err(denied("automatic dependency startup", Some(name.into())))

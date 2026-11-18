@@ -106,9 +106,13 @@ impl Manifest {
 
     /// Exact capability name and version. No range and no empty-command fallback.
     pub(crate) fn provides_capability(&self, capability: &CapabilityDecl) -> bool {
+        self.provides_version(&capability.name, &capability.version)
+    }
+
+    pub(crate) fn provides_version(&self, name: &str, version: &Version) -> bool {
         self.provides
-            .get(&capability.name)
-            .is_some_and(|provided| provided.version == capability.version)
+            .get(name)
+            .is_some_and(|provided| &provided.version == version)
     }
 
     /// Resolve a declared method. Missing capability and missing method stay distinct.

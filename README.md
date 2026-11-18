@@ -110,12 +110,13 @@ scripts/cargo-safe run --locked --example profiler
 # stdout 为空；stderr 为生命周期观测表。
 ```
 
-阶段说明与错误写 stderr，业务响应在显式停止成功后写 stdout。默认路径从构建时的仓库位置定位，不依赖运行期工作目录；包缺失、校验或编译失败会真实报错，不自动重建。
+`minimal` 和 `interaction` 的阶段说明与错误写 stderr，业务响应在显式停止成功后写 stdout。默认路径从构建时的仓库位置定位，不依赖运行期工作目录；包缺失、校验或编译失败会真实报错，不自动重建。
 
 | 示例 | 学习内容 |
 | --- | --- |
 | [`minimal`](examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
+| [`assembly_choices`](examples/assembly_choices.rs) | 内嵌 TOML、一次获取多处歧义、复用宿主选择；只规划，不启动插件 |
 | [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
 | [`packaging`](examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
 | [`plugins/`](examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
@@ -130,6 +131,8 @@ scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml w
 ```
 
 它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory> <new-delivery-root>`，在全新交付根目录生成组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
+
+依赖选择单独见 [`assembly_choices`](examples/README.md#批量装配歧义与复用选择)；输出是宿主演示如何消费库返回的数据，不需要额外配置文件。
 
 单包 API 教学另见 [`packaging`](examples/README.md#单包发布配置结果与拒绝覆盖)：显式构建已有 core，再按源码四步阅读，不与固定集合维护入口混用。
 
@@ -168,7 +171,9 @@ let enabled = activation.wait().await?;
 ```
 
 - 选择只来自本次 allowlist；安装不等于授权。`allow_start` 的候选只有被根或依赖选中才启动，`allow_existing` 只复用 Running 实例。此授权是可信宿主的装配策略，不是 OS 沙箱或全局动态撤权系统。
-- 必需依赖按能力名及精确版本选择：唯一候选自动绑定；缺失返回 `AssemblyError::MissingProvider`；多个候选返回含名称和目标的 `AmbiguousProvider`。自动选择排除实例自身。
+- 必需依赖按能力名及精确版本选择：在当前允许的候选中，唯一匹配者自动绑定，多个候选时可使用宿主确认的旧选择。缺失返回 `AssemblyError::MissingProvider`，只匹配无权启动的目标则返回权限错误。自动选择排除实例自身。
+- `AssemblyError::AmbiguousProviders` 一次返回本轮可确定的歧义，每条包含消费者、依赖别名、所需能力和可选目标。宿主用 `choose` 得到 `ProviderChoice`，通过 `AssemblyRequest::with_provider_choices` 重新规划；未选分支暂不展开。选择只在候选集合与身份完全匹配时适用，不绕过权限或图校验。
+- 记忆由宿主按用户和配置范围保存；库不读写缓存。集合包的选择可用 `persistent_parts` / `from_persistent` 往返，带本地制品或运行实例身份的选择仅在原 Kernel 有效。
 - `InstanceCandidate::bind` 可显式覆盖；目标必须在同一请求授权范围内，配置无效直接报错，不偷偷选另一个。未显式绑定的可选依赖保持缺席，不自动拉起其他插件。低层 `InstanceSpec::bind` 继续服务显式激活。
 - `assemble` 不读文件、不编译组件、不执行 guest、不创建实例或预约名字。所有候选身份与覆盖声明需有效；只有被选中的新实例会继续展开依赖、检查环及数量。
 - `starts()` 保持入选候选的 `allow_start` 插入顺序；`initialization_order()` 是依赖先行顺序。准备按来源去重，不把同一制品的多个实例合并；`EnabledPlugins` 保留名称映射、实际复用项和逆序停止依据。

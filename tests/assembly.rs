@@ -394,33 +394,91 @@ fn ambiguous_provider_lists_only_authorized_choices_by_name() {
                 .allow_existing(mid_id),
         )
         .unwrap_err();
+    let AssemblyError::AmbiguousProviders(ambiguities) = error else {
+        panic!("expected provider choices, got {error:?}");
+    };
+    let [question] = ambiguities.as_slice() else {
+        panic!("expected one ambiguity, got {ambiguities:?}");
+    };
+    assert_eq!(question.instance, "consumer");
+    assert_eq!(question.alias, "dep");
+    assert_eq!(question.capability, cap("echo", "1.0.0"));
     assert_eq!(
-        error,
-        AssemblyError::AmbiguousProvider {
-            instance: "consumer".into(),
-            alias: "dep".into(),
-            capability: Box::new(cap("echo", "1.0.0")),
-            candidates: vec![
-                ProviderCandidate {
-                    name: "alpha".into(),
-                    target: BindingTarget::Batch("alpha".into()),
-                },
-                ProviderCandidate {
-                    name: "mid".into(),
-                    target: BindingTarget::Existing(mid_id),
-                },
-                ProviderCandidate {
-                    name: "zeta".into(),
-                    target: BindingTarget::Batch("zeta".into()),
-                },
-            ],
-        }
+        question.candidates(),
+        [
+            ProviderCandidate {
+                name: "alpha".into(),
+                target: BindingTarget::Batch("alpha".into()),
+            },
+            ProviderCandidate {
+                name: "mid".into(),
+                target: BindingTarget::Existing(mid_id),
+            },
+            ProviderCandidate {
+                name: "zeta".into(),
+                target: BindingTarget::Batch("zeta".into()),
+            },
+        ]
     );
+    assert!(question.choose("hidden").is_none());
+    let answer = question.choose("mid").unwrap();
+    assert!(answer.persistent_parts().is_none());
+    let request = AssemblyRequest::new(["consumer"])
+        .allow_start(spec("consumer", consumer))
+        .allow_start(spec("alpha", alpha))
+        .allow_start(spec("zeta", zeta))
+        .allow_existing(mid_id)
+        .with_provider_choices([answer]);
+    let plan = k.assemble(request.clone()).unwrap();
+    assert_eq!(bound(&plan, "consumer", "dep"), &BindingTarget::Existing(mid_id));
+    let expanded = request.allow_start(spec("duplicate", hidden));
+    let error = k.assemble(expanded).unwrap_err();
+    assert!(matches!(error, AssemblyError::AmbiguousProviders(_)));
     assert!(absent(&k, "alpha"));
     assert!(absent(&k, "zeta"));
     assert!(absent(&k, "consumer"));
     assert!(absent(&k, "hidden"));
-    let _ = hidden;
+}
+
+#[test]
+fn choosing_a_branch_reveals_its_own_question_without_losing_the_first_answer() {
+    let mut k = kernel();
+    let bytes = component("");
+    let mut manifest = caller("consumer", "bridge");
+    manifest.provides.get_mut("echo").unwrap().version = "1.0.0".parse().unwrap();
+    let consumer = k.install(manifest, &bytes).unwrap();
+    let bridge = k.install(bridge("route"), &bytes).unwrap();
+    let leaf = k.install(provider_manifest("leaf"), &bytes).unwrap();
+    let request = AssemblyRequest::new(["consumer"])
+        .allow_start(spec("consumer", consumer))
+        .allow_start(spec("route-a", bridge))
+        .allow_start(spec("route-b", bridge))
+        .allow_start(spec("leaf-a", leaf))
+        .allow_start(spec("leaf-b", leaf));
+    let AssemblyError::AmbiguousProviders(first) = k.assemble(request.clone()).unwrap_err() else {
+        panic!("expected a route choice");
+    };
+    let [route] = first.as_slice() else { panic!("only the root is determined") };
+    assert_eq!(route.instance, "consumer");
+    let selected_route = request.with_provider_choices([route.choose("route-a").unwrap()]);
+    let AssemblyError::AmbiguousProviders(second) =
+        k.assemble(selected_route.clone()).unwrap_err()
+    else {
+        panic!("expected a leaf choice for the selected route");
+    };
+    let [leaf] = second.as_slice() else { panic!("only route-a was selected") };
+    assert_eq!(leaf.instance, "route-a");
+    let cyclic = selected_route
+        .clone()
+        .with_provider_choices([leaf.choose("consumer").unwrap()]);
+    assert!(matches!(
+        k.assemble(cyclic),
+        Err(AssemblyError::Kernel(Error::Cycle(_)))
+    ));
+    let plan = k
+        .assemble(selected_route.with_provider_choices([leaf.choose("leaf-b").unwrap()]))
+        .unwrap();
+    assert_eq!(plan.initialization_order(), ["leaf-b", "route-a", "consumer"]);
 }
 
 #[test]

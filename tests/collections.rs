@@ -4,9 +4,9 @@ use std::{fs, path::PathBuf};
 
 use futures::executor::block_on;
 use ostler::{
-    AssemblyError, AssemblyRequest, BehaviorPolicy, BindingTarget, CancelResult, CollectionError,
-    CollectionLimits, Error, InstanceCandidate, Kernel, Limits, ManagementError, Manifest,
-    PackageId, PluginCollection, build_collection_index,
+    AssemblyError, AssemblyPlan, AssemblyRequest, BehaviorPolicy, BindingTarget, CancelResult,
+    CollectionError, CollectionLimits, Error, InstanceCandidate, Kernel, Limits, ManagementError,
+    Manifest, PackageId, PluginCollection, ProviderChoice, build_collection_index,
 };
 
 struct Deployment(PathBuf);
@@ -345,6 +345,108 @@ fn new_directory_must_match_index_before_reusing_verified_artifact() {
     fs::remove_file(path).unwrap();
     let enabled = execute(&mut kernel, request_second());
     assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+}
+
+#[test]
+fn saved_choices_reuse_exact_indexed_candidates_without_bypassing_policy() {
+    let deployment = Deployment::new("remembered-providers");
+    let echo_consumer = support::consumer_manifest("echo-consumer", false);
+    let mut other_consumer = support::consumer_manifest("other-consumer", false);
+    other_consumer.provides.clear();
+    other_consumer.dependencies.get_mut("dep").unwrap().id = "other".into();
+    let echo = support::provider_manifest("echo");
+    let mut other = support::provider_manifest("other");
+    let capability = other.provides.remove("echo").unwrap();
+    other.provides.insert("other".into(), capability);
+    let bytes = support::component("");
+    for (path, manifest) in [
+        ("echo-consumer", &echo_consumer),
+        ("other-consumer", &other_consumer),
+        ("echo", &echo),
+        ("other", &other),
+    ] {
+        deployment.package(path, manifest, &bytes);
+    }
+    let original = deployment.publish(&["echo-consumer", "other-consumer", "echo", "other"]);
+    deployment.package("changed", &echo, &support::component("forward"));
+    let changed = deployment.publish(&["changed"]);
+
+    let request = |roots: &[&str], echo_b: &PluginCollection, pin_echo: bool| {
+        let mut consumer_a = InstanceCandidate::new(
+            "consumer-a",
+            original.package(&identity("echo-consumer")).unwrap(),
+        );
+        if pin_echo {
+            consumer_a = consumer_a.bind("dep", BindingTarget::Batch("echo-a".into()));
+        }
+        let mut request = AssemblyRequest::new(roots.iter().copied()).allow_start(consumer_a);
+        for (name, package, collection) in [
+            ("consumer-b", "other-consumer", &original),
+            ("echo-a", "echo", &original),
+            ("echo-b", "echo", echo_b),
+            ("other-a", "other", &original),
+            ("other-b", "other", &original),
+        ] {
+            request = request.allow_start(InstanceCandidate::new(
+                name,
+                collection.package(&identity(package)).unwrap(),
+            ));
+        }
+        request
+    };
+    let roots = ["consumer-b", "consumer-a"];
+    let host = Kernel::new(Limits::default()).unwrap();
+    let AssemblyError::AmbiguousProviders(questions) =
+        host.assemble(request(&roots, &original, false)).unwrap_err()
+    else {
+        panic!("expected both provider questions");
+    };
+    let [echo, other] = questions.as_slice() else { panic!("expected two questions") };
+    assert_eq!(echo.instance, "consumer-a");
+    assert_eq!(other.instance, "consumer-b");
+    let answers = [echo.choose("echo-b").unwrap(), other.choose("other-b").unwrap()];
+    let restored = answers.map(|answer| {
+        let (key, provider) = answer.persistent_parts().unwrap();
+        ProviderChoice::from_persistent(key, provider)
+    });
+    let check_binding = |plan: &AssemblyPlan, instance: &str, target: &str| {
+        let spec = plan.starts().iter().find(|item| item.name == instance).unwrap();
+        assert_eq!(spec.bindings["dep"], BindingTarget::Batch(target.into()));
+    };
+    let fresh = Kernel::new(Limits::default()).unwrap();
+    let plan = fresh
+        .assemble(request(&roots, &original, false).with_provider_choices(restored.clone()))
+        .unwrap();
+    check_binding(&plan, "consumer-a", "echo-b");
+    check_binding(&plan, "consumer-b", "other-b");
+
+    let pinned = fresh
+        .assemble(request(&roots, &original, true).with_provider_choices(restored.clone()))
+        .unwrap();
+    check_binding(&pinned, "consumer-a", "echo-a");
+    check_binding(&pinned, "consumer-b", "other-b");
+
+    let AssemblyError::AmbiguousProviders(questions) = fresh
+        .assemble(request(&roots, &changed, false).with_provider_choices(restored.clone()))
+        .unwrap_err()
+    else {
+        panic!("a changed component must invalidate its old choice");
+    };
+    let [question] = questions.as_slice() else { panic!("only echo-b changed") };
+    assert_eq!(question.instance, "consumer-a");
+
+    let restricted = Kernel::with_policy(
+        Limits::default(),
+        BehaviorPolicy::default().allow_package_loading(),
+    )
+    .unwrap();
+    let allowed_roots = ["consumer-b", "consumer-a", "echo-a", "other-a", "other-b"];
+    let plan = restricted
+        .assemble(request(&allowed_roots, &original, false).with_provider_choices(restored))
+        .unwrap();
+    check_binding(&plan, "consumer-a", "echo-a");
+    check_binding(&plan, "consumer-b", "other-b");
+    assert!(plan.starts().iter().all(|spec| spec.name != "echo-b"));
 }
 
 #[test]

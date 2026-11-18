@@ -9,11 +9,14 @@ use crate::{
 use crate::{observation::ObservationContext, profiler::ProfilePhase};
 
 mod activation;
+mod choice;
 mod graph;
 
 pub(crate) use graph::{ManifestNode, validate_manifest_graph};
 
 pub use activation::{EnabledPlugins, InstanceStopResult, StopReport};
+pub use choice::{ProviderAmbiguity, ProviderChoice};
+use choice::ChoiceKey;
 
 /// A fixed artifact or an indexed package snapshot, before package IO or compilation.
 #[derive(Clone, Debug)]
@@ -77,6 +80,7 @@ pub struct AssemblyRequest {
     roots: Vec<String>,
     candidates: Vec<InstanceCandidate>,
     existing: BTreeSet<InstanceId>,
+    provider_choices: BTreeMap<ChoiceKey, String>,
 }
 
 impl AssemblyRequest {
@@ -85,6 +89,7 @@ impl AssemblyRequest {
             roots: roots.into_iter().map(Into::into).collect(),
             candidates: Vec::new(),
             existing: BTreeSet::new(),
+            provider_choices: BTreeMap::new(),
         }
     }
 
@@ -97,6 +102,18 @@ impl AssemblyRequest {
     /// Permit an already-running instance as a provider. Repeating an ID is a no-op.
     pub fn allow_existing(mut self, instance: InstanceId) -> Self {
         self.existing.insert(instance);
+        self
+    }
+
+    /// Supply host-owned answers for ambiguities reported by a previous plan.
+    /// Explicit bindings take precedence. Stale answers are ignored; the last
+    /// answer for the same conflict wins.
+    pub fn with_provider_choices(
+        mut self, choices: impl IntoIterator<Item = ProviderChoice>,
+    ) -> Self {
+        for choice in choices {
+            self.provider_choices.insert(choice.key, choice.provider);
+        }
         self
     }
 }
@@ -167,13 +184,8 @@ pub enum AssemblyError {
         alias: String,
         capability: Box<CapabilityDecl>,
     },
-    #[error("ambiguous provider for {instance}.{alias}: {capability:?}; choices: {candidates:?}")]
-    AmbiguousProvider {
-        instance: String,
-        alias: String,
-        capability: Box<CapabilityDecl>,
-        candidates: Vec<ProviderCandidate>,
-    },
+    #[error("ambiguous providers: {}", choice::display_ambiguities(.0))]
+    AmbiguousProviders(Vec<ProviderAmbiguity>),
     #[error(transparent)]
     Kernel(#[from] Error),
 }
@@ -188,8 +200,10 @@ impl Kernel {
     /// Resolve declared dependencies using only the request's authorized candidates.
     ///
     /// This does not instantiate, initialize, allocate instance IDs, or enqueue work.
-    /// Explicit overrides are strict; automatic selection needs exactly one candidate
-    /// matching both capability name and exact version. Self is not an auto candidate.
+    /// Explicit overrides are strict. Automatic selection uses an exact capability
+    /// match among permitted candidates; self is not an auto candidate. Multiple
+    /// candidates use a matching host answer or contribute to a single ambiguity
+    /// report. Unchosen branches are not inspected for further dependencies.
     /// All candidate identities and explicit overrides are checked, even if unused;
     /// missing dependencies and cycles are checked only in the selected start graph.
     pub fn assemble(
@@ -206,6 +220,7 @@ impl Kernel {
                 roots,
                 mut candidates,
                 existing,
+                provider_choices,
             } = request;
             if roots.is_empty() {
                 return Err(AssemblyError::EmptyRoots);
@@ -295,6 +310,8 @@ impl Kernel {
                     }
                     let mut reused = BTreeSet::new();
                     let mut dependency_starts = BTreeSet::new();
+                    let mut ambiguities = Vec::new();
+                    let may_start_dependencies = self.shared.policy().permits_dependency_start();
                     while let Some(index) = pending.pop_front() {
                         for (alias, dependency) in &providers[index].manifest.dependencies {
                             let provider =
@@ -307,36 +324,70 @@ impl Kernel {
                                     if dependency.optional {
                                         continue;
                                     }
-                                    let required = dependency.capability();
-                                    let eligible: Vec<_> = providers
-                                        .iter()
-                                        .filter(|provider| {
-                                            provider.start != Some(index)
-                                                && provider.manifest.provides_capability(&required)
-                                        })
-                                        .collect();
-                                    match eligible.as_slice() {
-                                        [] => {
-                                            return Err(AssemblyError::MissingProvider {
+                                    let mut denied = None;
+                                    let mut matching = providers.iter().filter_map(|provider| {
+                                        if provider.start == Some(index)
+                                            || !provider.manifest.provides_version(
+                                                &dependency.id,
+                                                &dependency.version,
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        if provider.start.is_some()
+                                            && !may_start_dependencies
+                                            && !seen_roots.contains(&provider.identity.name)
+                                        {
+                                            denied.get_or_insert(provider.identity.name.as_str());
+                                            return None;
+                                        }
+                                        Some(provider)
+                                    });
+                                    let Some(first) = matching.next() else {
+                                        if let Some(name) = denied {
+                                            self.authorize_dependency_start(name)?;
+                                        }
+                                        return Err(AssemblyError::MissingProvider {
+                                            instance: candidates[index].name.clone(),
+                                            alias: alias.clone(),
+                                            capability: Box::new(dependency.capability()),
+                                        });
+                                    };
+                                    if let Some(second) = matching.next() {
+                                        let mut eligible = vec![first, second];
+                                        eligible.extend(matching);
+                                        eligible.sort_unstable_by(|a, b| {
+                                            a.identity.name.cmp(&b.identity.name)
+                                        });
+                                        let key = ChoiceKey::new(
+                                            &candidates[index],
+                                            alias,
+                                            dependency,
+                                            &candidates,
+                                            &eligible,
+                                        );
+                                        let chosen = provider_choices.get(&key).and_then(|name| {
+                                            eligible
+                                                .binary_search_by(|item| item.identity.name.cmp(name))
+                                                .ok()
+                                        });
+                                        if let Some(chosen) = chosen {
+                                            eligible[chosen]
+                                        } else {
+                                            ambiguities.push(ProviderAmbiguity {
                                                 instance: candidates[index].name.clone(),
                                                 alias: alias.clone(),
-                                                capability: Box::new(required),
+                                                capability: dependency.capability(),
+                                                candidates: eligible
+                                                    .into_iter()
+                                                    .map(|item| item.identity.clone())
+                                                    .collect(),
+                                                key,
                                             });
+                                            continue;
                                         }
-                                        [provider] => *provider,
-                                        _ => {
-                                            let mut choices: Vec<_> = eligible
-                                                .iter()
-                                                .map(|provider| provider.identity.clone())
-                                                .collect();
-                                            choices.sort_by(|a, b| a.name.cmp(&b.name));
-                                            return Err(AssemblyError::AmbiguousProvider {
-                                                instance: candidates[index].name.clone(),
-                                                alias: alias.clone(),
-                                                capability: Box::new(dependency.capability()),
-                                                candidates: choices,
-                                            });
-                                        }
+                                    } else {
+                                        first
                                     }
                                 };
                             candidates[index]
@@ -353,6 +404,12 @@ impl Kernel {
                                 reused.insert(*id);
                             }
                         }
+                    }
+                    if !ambiguities.is_empty() {
+                        ambiguities.sort_unstable_by(|a, b| {
+                            (&a.instance, &a.alias).cmp(&(&b.instance, &b.alias))
+                        });
+                        return Err(AssemblyError::AmbiguousProviders(ambiguities));
                     }
                     let starts: Vec<_> = candidates
                         .into_iter()

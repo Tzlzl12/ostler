@@ -394,15 +394,13 @@ fn duplicate_identity_is_rejected_and_versions_do_not_select_latest() {
     );
     host.register(root.join("caller")).unwrap();
     match expect_err(plan_from_config(&host, &ambiguous)) {
-        ManagementError::Assembly(AssemblyError::AmbiguousProvider {
-            instance,
-            candidates,
-            ..
-        }) => {
-            assert_eq!(instance, "caller");
-            let mut names: Vec<_> = candidates.into_iter().map(|item| item.name).collect();
-            names.sort();
-            assert_eq!(names, vec!["newer".to_owned(), "older".to_owned()]);
+        ManagementError::Assembly(AssemblyError::AmbiguousProviders(ambiguities)) => {
+            let [question] = ambiguities.as_slice() else {
+                panic!("expected one provider choice, got {ambiguities:?}");
+            };
+            assert_eq!(question.instance, "caller");
+            let names: Vec<_> = question.candidates().iter().map(|item| item.name.as_str()).collect();
+            assert_eq!(names, ["newer", "older"]);
         }
         other => panic!("expected ambiguity, got {other:?}"),
     }
