@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::{AssemblyError, InstanceId, PackageId, PackageLoadReport};
+use crate::{ArtifactId, AssemblyError, InstanceId, PackageId, PackageLoadReport};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -31,6 +31,11 @@ pub enum Error {
     Runtime(String),
     #[error("unknown artifact")]
     UnknownArtifact,
+    #[error("artifact {artifact:?} is still in use by {instances:?}")]
+    ArtifactInUse {
+        artifact: ArtifactId,
+        instances: Vec<InstanceId>,
+    },
     #[error("unknown instance")]
     UnknownInstance,
     #[error("instance name already active: {0}")]

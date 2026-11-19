@@ -2,7 +2,7 @@
 
 use wasmtime::component::Component;
 
-use super::Kernel;
+use super::{Kernel, state::Phase};
 use crate::{
     Error, Manifest, Result, component::Guest, observation::ObservationContext,
     profiler::ProfilePhase,
@@ -10,11 +10,10 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ArtifactId {
-    kernel: u64,
-    serial: u64,
+    pub(super) kernel: u64,
+    pub(super) serial: u64,
 }
 
-#[derive(Clone)]
 pub(crate) struct Artifact {
     pub(crate) manifest: Manifest,
     pub(super) component: Component,
@@ -65,6 +64,37 @@ impl Kernel {
         }
         guard.finish_result(&result);
         result
+    }
+
+    /// Remove a compiled artifact and its package registration, releasing one slot.
+    ///
+    /// Non-ended instances prevent removal. Plans and queued activations do not
+    /// reserve the artifact; an activation that later looks up this ID fails.
+    /// Files and ended instance history are not affected.
+    pub fn unload_artifact(&mut self, artifact: ArtifactId) -> Result<()> {
+        let removed = {
+            let mut state = self.shared.state();
+            if !state.artifacts.contains_key(&artifact) {
+                return Err(Error::UnknownArtifact);
+            }
+            let instances: Vec<_> = state
+                .instances
+                .iter()
+                .filter_map(|(&id, entry)| {
+                    (entry.artifact == artifact && entry.phase != Phase::Ended).then_some(id)
+                })
+                .collect();
+            if !instances.is_empty() {
+                return Err(Error::ArtifactInUse { artifact, instances });
+            }
+            state
+                .packages
+                .retain(|_, registration| registration.artifact() != artifact);
+            state.artifacts.remove(&artifact).expect("checked artifact")
+        };
+        // Drop the compiled component outside the state lock.
+        drop(removed);
+        Ok(())
     }
 
     /// Inspect the authoritative declaration without running or changing a component.

@@ -79,6 +79,7 @@ pub(crate) struct State {
 
 pub(super) struct Entry {
     pub(super) name: String,
+    pub(super) artifact: ArtifactId,
     pub(super) manifest: Manifest,
     pub(super) slot: Slot,
     pub(super) bindings: BTreeMap<String, Option<Target>>,

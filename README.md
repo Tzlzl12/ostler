@@ -117,6 +117,7 @@ scripts/cargo-safe run --locked --example profiler
 | [`minimal`](examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
 | [`assembly_choices`](examples/assembly_choices.rs) | 内嵌 TOML、一次获取多处歧义、复用宿主选择；只规划，不启动插件 |
+| [`artifact_unload`](examples/artifact_unload.rs) | 区分停止实例与卸载制品；在同一 Kernel 里释放额度并注册另一份包 |
 | [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
 | [`packaging`](examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
 | [`plugins/`](examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
@@ -668,7 +669,9 @@ mod plugin {
 
 旧句柄绑定原 ID，不会跟随同名新实例。Ended 诊断按 `max_history` 有界保留；超出历史预算后 `snapshot` 可以返回 UnknownInstance，旧能力仍然不会复活。
 
-停止释放实例的 Store，不移除已经编译的制品。制品在本 Kernel 生命周期内保留，尚无制品卸载 API。
+停止释放实例的 Store，不自动移除编译制品。宿主不用该制品时，可调用 `Kernel::unload_artifact(id)` 同步归还一个制品名额并移除对应包登记。非 Ended 的实例会阻止卸载，`Error::ArtifactInUse` 给出占用者 ID；卸载不等待、不级联停止，也不清除已结束实例的诊断。
+
+计划和排队激活不保留制品。旧 `ArtifactId` 不会随同名包重载而复活；激活执行时重新查验，使用已卸载 ID 的批次不能启动。磁盘包和集合索引不变，仍可按当前授权及索引校验重新加载，获得新 ID。卸载保证归还名额，不保证进程 RSS 立即下降。见 [`artifact_unload` 示例](examples/README.md#停止实例与释放编译制品)。
 
 ### 限额不是完整沙箱承诺
 

@@ -9,7 +9,7 @@ use futures::FutureExt;
 
 use super::{
     Kernel,
-    artifact::{Artifact, ArtifactId},
+    artifact::ArtifactId,
     calls::{CallContext, Target},
     slot::GuestSlot,
     state::{Entry, Phase, Shared, State},
@@ -26,8 +26,7 @@ use crate::profiler::{ProfileOutcome, ProfilePhase};
 
 impl Kernel {
     pub(crate) fn validate_activation(&self, specs: &[InstanceSpec]) -> Result<Vec<usize>> {
-        let state = self.shared.state();
-        Ok(validate(&state, &self.shared.limits, specs)?.order)
+        validate(&self.shared.state(), &self.shared.limits, specs)
     }
 
     /// Publish a batch only after every new instance has initialized. Errors
@@ -130,7 +129,6 @@ struct Planned {
     id: InstanceId,
     artifact_id: ArtifactId,
     name: String,
-    artifact: Artifact,
     bindings: BTreeMap<String, Option<Target>>,
 }
 
@@ -157,11 +155,13 @@ async fn activate(
     {
         let mut state = shared.state();
         for plan in &plans {
+            let manifest = state.artifacts[&plan.artifact_id].manifest.clone();
             state.instances.insert(
                 plan.id,
                 Entry {
                     name: plan.name.clone(),
-                    manifest: plan.artifact.manifest.clone(),
+                    artifact: plan.artifact_id,
+                    manifest,
                     slot: Arc::new(GuestSlot::new(shared.changed.clone())),
                     bindings: plan.bindings.clone(),
                     phase: Phase::Initializing,
@@ -186,7 +186,13 @@ async fn activate(
         startup.instance(plan.id, &plan.name);
         startup.artifact(plan.artifact_id);
         let instance_profile = startup.context();
-        let slot = shared.state().instances[&plan.id].slot.clone();
+        let (slot, component) = {
+            let state = shared.state();
+            (
+                state.instances[&plan.id].slot.clone(),
+                state.artifacts[&plan.artifact_id].component.clone(),
+            )
+        };
         let mut guard = slot.lock().await;
         let mut init_context = context.clone();
         init_context.chain.push(plan.id);
@@ -197,10 +203,13 @@ async fn activate(
             .instrument(Guest::instantiate(
                 shared.clone(),
                 plan.id,
-                &plan.artifact.component,
+                &component,
                 init_context.clone(),
             ))
             .await;
+        // Only instantiation needs this extra handle. Later init or rollback
+        // can yield after another batch member has already ended.
+        drop(component);
         instantiate.finish_runtime(&instantiated);
         let result = match instantiated {
             Ok(guest) => {
@@ -305,13 +314,8 @@ async fn rollback(
     }
 }
 
-struct Validated {
-    artifacts: Vec<Artifact>,
-    order: Vec<usize>,
-}
-
 /// Shared pure preflight for explicit activation and capability assembly.
-fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Validated> {
+fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Vec<usize>> {
     let active_names: BTreeSet<_> = state
         .instances
         .values()
@@ -319,30 +323,25 @@ fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Va
         .map(|entry| entry.name.as_str())
         .collect();
     let remaining_instances = limits.max_instances.saturating_sub(active_names.len());
-    // Bound metadata materialization before cloning any artifact declarations.
+    // Bound metadata materialization before building the graph.
     if specs.len() > remaining_instances {
         return Err(Error::ResourceLimit("instances".into()));
     }
-    let artifacts = specs
+    let nodes = specs
         .iter()
         .map(|spec| {
-            state
+            let artifact = state
                 .artifacts
                 .get(&spec.artifact)
-                .cloned()
-                .ok_or(Error::UnknownArtifact)
+                .ok_or(Error::UnknownArtifact)?;
+            Ok(ManifestNode {
+                name: &spec.name,
+                manifest: &artifact.manifest,
+                bindings: &spec.bindings,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
-    let nodes: Vec<_> = specs
-        .iter()
-        .zip(&artifacts)
-        .map(|(spec, artifact)| ManifestNode {
-            name: &spec.name,
-            manifest: &artifact.manifest,
-            bindings: &spec.bindings,
-        })
-        .collect();
-    let order = validate_manifest_graph(
+    validate_manifest_graph(
         &nodes,
         &active_names,
         remaining_instances,
@@ -353,13 +352,12 @@ fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Va
             }
             Ok(entry.manifest.provides_capability(capability))
         },
-    )?;
-    Ok(Validated { artifacts, order })
+    )
 }
 
 fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>, Vec<InstanceId>)> {
     let mut state = shared.state();
-    let validated = validate(&state, &shared.limits, &specs)?;
+    let order = validate(&state, &shared.limits, &specs)?;
     let batch = state.next()?;
     let mut ids = Vec::new();
     for _ in &specs {
@@ -373,14 +371,12 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
         .zip(&ids)
         .map(|(spec, id)| (spec.name.as_str(), *id))
         .collect();
-    let plans = validated
-        .order
+    let plans = order
         .into_iter()
         .map(|index| {
             let spec = &specs[index];
-            let artifact = &validated.artifacts[index];
-            let bindings = artifact
-                .manifest
+            let manifest = &state.artifacts[&spec.artifact].manifest;
+            let bindings = manifest
                 .dependencies
                 .iter()
                 .map(|(alias, dependency)| {
@@ -397,7 +393,6 @@ fn plan(shared: &Shared, specs: Vec<InstanceSpec>) -> Result<(u64, Vec<Planned>,
             Planned {
                 id: ids[index],
                 name: spec.name.clone(),
-                artifact: artifact.clone(),
                 artifact_id: spec.artifact,
                 bindings,
             }

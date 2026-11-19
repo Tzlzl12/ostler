@@ -418,6 +418,7 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Abi(_) => "abi",
         Error::Runtime(_) => "runtime",
         Error::UnknownArtifact => "unknown_artifact",
+        Error::ArtifactInUse { .. } => "artifact_in_use",
         Error::UnknownInstance => "unknown_instance",
         Error::DuplicateInstance(_) => "duplicate_instance",
         Error::MissingDependency { .. } => "missing_dependency",

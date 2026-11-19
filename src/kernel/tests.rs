@@ -17,6 +17,7 @@ use semver::Version;
 
 use super::{
     Kernel,
+    artifact::ArtifactId,
     calls::{InvocationScope, Request, Target},
     lifecycle::Reservation,
     slot::GuestSlot,
@@ -69,10 +70,16 @@ fn running(kernel: &Kernel, name: &str) -> InstanceId {
         kernel: state.kernel,
         serial: state.next().expect("serial"),
     };
+    // Queue fixtures model an instance without instantiating guest code.
+    let artifact = ArtifactId {
+        kernel: state.kernel,
+        serial: 0,
+    };
     state.instances.insert(
         id,
         Entry {
             name: name.into(),
+            artifact,
             manifest: Manifest {
                 id: name.into(),
                 version: Version::new(0, 1, 0),

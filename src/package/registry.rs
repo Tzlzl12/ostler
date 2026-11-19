@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::{CollectionError, PackageId, PackageInfo, PackageRef, collection};
 use crate::{
-    Kernel, ManagementError, Manifest,
+    ArtifactId, Kernel, ManagementError, Manifest,
     observation::ObservationContext,
     package,
     profiler::{ProfileOutcome, ProfilePhase},
@@ -20,6 +20,10 @@ pub(crate) struct PackageRegistration {
 }
 
 impl PackageRegistration {
+    pub(crate) fn artifact(&self) -> ArtifactId {
+        self.info.artifact()
+    }
+
     fn info_for_source(&self, directory: PathBuf) -> PackageInfo {
         // Report the requested source without changing the primary source.
         PackageInfo {

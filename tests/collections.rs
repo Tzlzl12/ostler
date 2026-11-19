@@ -531,6 +531,59 @@ fn embedded_metadata_must_match_even_when_index_digest_matches() {
 }
 
 #[test]
+fn unload_after_preparation_invalidates_the_whole_old_batch_but_not_package_refs() {
+    let deployment = Deployment::new("unload-prepared");
+    let bytes = support::component("");
+    for name in ["first", "second"] {
+        deployment.package(name, &support::provider_manifest(name), &bytes);
+    }
+    let collection = deployment.publish(&["first", "second"]);
+    let first_id = identity("first");
+    let first = collection.package(&first_id).unwrap();
+    let mut kernel = Kernel::new(Limits {
+        max_artifacts: 2,
+        ..Limits::default()
+    })
+    .unwrap();
+    let plan = kernel
+        .assemble(
+            AssemblyRequest::new(["first", "second"])
+                .allow_start(InstanceCandidate::new("first", first.clone()))
+                .allow_start(InstanceCandidate::new(
+                    "second",
+                    collection.package(&identity("second")).unwrap(),
+                )),
+        )
+        .unwrap();
+    let obsolete = kernel.prepare_activation(plan).unwrap();
+    let old = kernel.package(&first_id).unwrap().artifact();
+    let reload = kernel
+        .assemble(
+            AssemblyRequest::new(["replacement"])
+                .allow_start(InstanceCandidate::new("replacement", first)),
+        )
+        .unwrap();
+    kernel.unload_artifact(old).unwrap();
+    assert!(kernel.package(&first_id).is_none());
+    assert_eq!(kernel.artifact_manifest(old), Err(Error::UnknownArtifact));
+
+    let fresh = kernel.prepare_activation(reload).unwrap();
+    assert_ne!(kernel.package(&first_id).unwrap().artifact(), old);
+    let (_, stale, refreshed) = block_on(async {
+        futures::join!(kernel.drive(), obsolete.wait(), fresh.wait())
+    });
+    assert_eq!(stale.unwrap_err(), Error::UnknownArtifact);
+    let enabled = refreshed.unwrap();
+    let id = enabled.instance("replacement").unwrap();
+    assert_eq!(
+        support::call(&mut kernel, id, "record", b"fresh").unwrap(),
+        b"provider:1:fresh"
+    );
+    assert!(kernel.instances().iter().all(|entry| entry.id == id));
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+}
+
+#[test]
 fn raw_install_does_not_occupy_the_indexed_package_identity() {
     let deployment = Deployment::new("raw-install");
     let manifest = support::provider_manifest("counter");
@@ -553,6 +606,12 @@ fn raw_install_does_not_occupy_the_indexed_package_identity() {
         raw
     );
     assert_eq!(kernel.artifact_manifest(raw).unwrap(), restricted);
+    let registered = kernel.package(&identity("counter")).unwrap().artifact();
+    kernel.unload_artifact(raw).unwrap();
+    assert_eq!(
+        kernel.package(&identity("counter")).unwrap().artifact(),
+        registered
+    );
     assert_eq!(
         support::call(
             &mut kernel,

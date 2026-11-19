@@ -88,6 +88,18 @@ fn stop_keeps_the_in_flight_root_able_to_call_its_declared_dependency() {
         20_000
     ));
     let stopped = k.stop(aid).unwrap();
+    assert!(poll_until(
+        &mut k,
+        |kernel| kernel.snapshot(aid).unwrap().phase == Phase::Stopping,
+        20_000
+    ));
+    assert_eq!(
+        k.unload_artifact(consumer),
+        Err(Error::ArtifactInUse {
+            artifact: consumer,
+            instances: vec![aid],
+        })
+    );
     assert_eq!(
         block_on_wait(&mut k, root).unwrap(),
         b"provider:1:continued"
@@ -252,11 +264,31 @@ fn old_handle_cannot_reach_the_next_generation() {
 
 #[test]
 fn init_trap_faults_activation_without_calling_stop_on_a_broken_guest() {
-    let mut k = Kernel::new(Limits::default()).unwrap();
+    let mut k = Kernel::new(Limits {
+        fuel_yield_interval: 1,
+        ..Limits::default()
+    })
+    .unwrap();
     let artifact = k
         .install(provider_manifest("init"), &component("init-trap"))
         .unwrap();
-    let result = activate(&mut k, vec![spec("init", artifact)]);
+    let activation = k.activate(vec![spec("init", artifact)]).unwrap();
+    assert!(poll_until(
+        &mut k,
+        |kernel| kernel.instances().iter().any(|entry| {
+            entry.name == "init" && entry.phase == Phase::Initializing && entry.in_flight
+        }),
+        50_000
+    ));
+    let id = k.instances()[0].id;
+    assert_eq!(
+        k.unload_artifact(artifact),
+        Err(Error::ArtifactInUse {
+            artifact,
+            instances: vec![id],
+        })
+    );
+    let result = block_on_wait(&mut k, activation);
     let Err(Error::ActivationFailed { cause, cleanup }) = result else {
         panic!("expected activation failure, got {result:?}");
     };
@@ -276,6 +308,8 @@ fn init_trap_faults_activation_without_calling_stop_on_a_broken_guest() {
     assert_eq!(snap.phase, Phase::Ended);
     assert_eq!(snap.termination, Some(Termination::Faulted));
     assert_eq!(snap.resource_handles, 0);
+    k.unload_artifact(artifact).unwrap();
+    assert_eq!(k.snapshot(id).unwrap().termination, Some(Termination::Faulted));
 }
 
 #[test]
@@ -362,6 +396,40 @@ fn instance_limit_and_invalid_limits_are_distinct() {
         activate(&mut k, vec![spec("two", artifact)]).unwrap_err(),
         Error::ResourceLimit("instances".into())
     );
+}
+
+#[test]
+fn unload_waits_for_every_instance_sharing_an_artifact() {
+    let mut k = Kernel::new(Limits::default()).unwrap();
+    let artifact = k.install(provider_manifest("shared"), &component("")).unwrap();
+    let ids = activate(&mut k, vec![spec("first", artifact), spec("second", artifact)]).unwrap();
+    let stopping = k.stop(ids[0]).unwrap();
+    assert_eq!(
+        k.unload_artifact(artifact),
+        Err(Error::ArtifactInUse {
+            artifact,
+            instances: ids.clone(),
+        })
+    );
+    block_on_wait(&mut k, stopping).unwrap();
+    assert_eq!(
+        k.unload_artifact(artifact),
+        Err(Error::ArtifactInUse {
+            artifact,
+            instances: vec![ids[1]],
+        })
+    );
+    assert_eq!(
+        call(&mut k, ids[1], "record", b"still-running").unwrap(),
+        b"provider:1:still-running"
+    );
+    stop(&mut k, ids[1]).unwrap();
+    k.unload_artifact(artifact).unwrap();
+    assert_eq!(k.unload_artifact(artifact), Err(Error::UnknownArtifact));
+    for id in ids {
+        assert_eq!(k.snapshot(id).unwrap().termination, Some(Termination::Clean));
+        assert_eq!(k.instance_manifest(id).unwrap().id, "shared");
+    }
 }
 
 fn block_on_wait<T>(k: &mut Kernel, op: ostler::Operation<T>) -> ostler::Result<T> {

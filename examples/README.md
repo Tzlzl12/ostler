@@ -156,6 +156,18 @@ scripts/cargo-safe run --locked --example assembly_choices
 
 确认计划有效后，宿主把 `ProviderChoice` 保留在内存。相同请求不再询问；只换一个消费者，另一条继续命中；增加共用候选时，两条都失效。示例只读集合索引，不读组件、不编译或执行 guest，也不写配置或选择文件。
 
+## 停止实例与释放编译制品
+
+运行 [`artifact_unload.rs`](artifact_unload.rs)：
+
+```sh
+scripts/cargo-safe run --locked --example artifact_unload
+```
+
+只给 Kernel 一个制品名额。`uppercase` 正在运行时尝试卸载，得到 `ArtifactInUse`；停止并等待清理后，注册 `greeter` 仍因为名额不足被拒绝；显式卸载 `uppercase` 的编译制品后，在同一 Kernel 注册 `greeter` 成功。
+
+示例只注册、不启动 `greeter`：它运行时还需要 `uppercase`。使用固定交付包，不改文件，不构建 guest。
+
 ## 高级观测：保留 Builder 便利入口
 
 [`profiler.rs`](profiler.rs) 读取同一份固定 runtime，刻意保留 `Kernel::builder().profiler(...).policy(...).config_file(...).prepare()`，与 interaction 的展开写法对照。Builder 是一次性准备入口，不是第二个运行时，返回的仍是 Kernel 与启动 Operation。
