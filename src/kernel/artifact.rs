@@ -40,7 +40,8 @@ impl Kernel {
                 return Err(Error::ResourceLimit("artifacts".into()));
             }
             let component = context.measure(ProfilePhase::Compile, || {
-                Component::new(&self.shared.engine, bytes).map_err(|e| Error::Abi(e.to_string()))
+                Component::new(&self.shared.engine, bytes)
+                    .map_err(|e| Error::ComponentCompile(e.to_string()))
             })?;
             context.measure(ProfilePhase::AbiValidate, || {
                 Guest::validate(&self.shared.engine, &component)

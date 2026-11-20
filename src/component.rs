@@ -59,15 +59,15 @@ impl Guest {
     fn linker(engine: &Engine) -> Result<Linker<HostState>> {
         let mut linker = Linker::new(engine);
         Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|e| Error::Abi(e.to_string()))?;
+            .map_err(|e| Error::Runtime(e.to_string()))?;
         Ok(linker)
     }
 
     pub(crate) fn validate(engine: &Engine, component: &Component) -> Result<()> {
         let pre = Self::linker(engine)?
             .instantiate_pre(component)
-            .map_err(|e| Error::Abi(e.to_string()))?;
-        PluginPre::new(pre).map_err(|e| Error::Abi(e.to_string()))?;
+            .map_err(|e| Error::ComponentAbiMismatch(e.to_string()))?;
+        PluginPre::new(pre).map_err(|e| Error::ComponentAbiMismatch(e.to_string()))?;
         Ok(())
     }
 

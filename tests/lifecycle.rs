@@ -341,7 +341,7 @@ fn component_byte_limit_and_abi_mismatch_are_admission_errors() {
     let mut k = Kernel::new(Limits::default()).unwrap();
     assert!(matches!(
         k.install(provider_manifest("bad"), b"not wasm"),
-        Err(Error::Abi(_))
+        Err(Error::ComponentCompile(_))
     ));
     let missing = wat::parse_str("(component)").unwrap();
     assert_eq!(&missing[..4], b"\0asm");
@@ -350,7 +350,7 @@ fn component_byte_limit_and_abi_mismatch_are_admission_errors() {
         .install(provider_manifest("missing"), &missing)
         .unwrap_err();
     assert!(
-        matches!(missing_error, Error::Abi(ref message) if message.contains("guest") || message.contains("export")),
+        matches!(missing_error, Error::ComponentAbiMismatch(_)),
         "{missing_error}"
     );
     let wrong = wat::parse_str(
@@ -365,7 +365,7 @@ fn component_byte_limit_and_abi_mismatch_are_admission_errors() {
     .unwrap();
     assert_eq!(wrong[4], 0x0d);
     let wrong_error = k.install(provider_manifest("wrong"), &wrong).unwrap_err();
-    assert!(matches!(wrong_error, Error::Abi(_)), "{wrong_error}");
+    assert!(matches!(wrong_error, Error::ComponentAbiMismatch(_)), "{wrong_error}");
 }
 
 #[test]

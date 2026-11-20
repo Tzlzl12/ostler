@@ -1052,7 +1052,7 @@ fn failed_prepare_drops_the_kernel_and_reported_ids_are_unusable() {
     assert_eq!(report.failures[0].directory, bad);
     assert!(matches!(
         report.failures[0].error,
-        ManagementError::Kernel(Error::Abi(_))
+        ManagementError::Kernel(Error::ComponentAbiMismatch(_))
     ));
     let orphan = report.registered[0].artifact();
 
@@ -1210,7 +1210,7 @@ fn existing_kernel_partial_load_keeps_good_artifact_then_starts_it() {
             assert_eq!(report.failures[0].directory, bad);
             assert!(matches!(
                 report.failures[0].error,
-                ManagementError::Kernel(Error::Abi(_))
+                ManagementError::Kernel(Error::ComponentAbiMismatch(_))
             ));
             report.registered[0].artifact()
         }

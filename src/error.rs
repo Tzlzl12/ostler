@@ -25,8 +25,12 @@ pub enum Error {
     },
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
+    /// The engine could not compile the input as a component.
+    #[error("component compilation failed: {0}")]
+    ComponentCompile(String),
+    /// A compiled component's imports or exports do not match the host interface.
     #[error("component ABI mismatch: {0}")]
-    Abi(String),
+    ComponentAbiMismatch(String),
     #[error("runtime error: {0}")]
     Runtime(String),
     #[error("unknown artifact")]

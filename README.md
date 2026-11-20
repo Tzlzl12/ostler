@@ -501,6 +501,8 @@ dependencies = ["convert"]
 
 上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。维护示例 `prepare_plugins` 调用该 API，将交付物写入显式指定的全新交付根目录，不改写固定的 `examples/packages`。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
 
+`Kernel::install` 用 `Error::ComponentCompile(_)` 表示引擎无法编译输入，用 `Error::ComponentAbiMismatch(_)` 表示组件已编译、但导入或导出与宿主接口不匹配。原先匹配 `Error::Abi(_)` 的宿主应改为匹配这两个变体；`register` 和批量加载报告通过 `ManagementError::Kernel` 保留相同分类，不需要开启 Profiler 或解析英文报错。
+
 ### CLI
 
 独立 `kernel-cli` crate 生成一个名为 `kernel` 的可执行文件：

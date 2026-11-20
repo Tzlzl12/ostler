@@ -450,6 +450,12 @@ fn load_packages_keeps_partial_success_without_a_config_precondition() {
     let missing = root.join("missing");
     write_package(&good, &provider_toml("pkg.good", "1.0.0"), &component(""));
     write_package(&bad, &provider_toml("pkg.bad", "1.0.0"), b"broken");
+    let incompatible = root.join("incompatible");
+    write_package(
+        &incompatible,
+        &provider_toml("pkg.incompatible", "1.0.0"),
+        &wat::parse_str("(component)").unwrap(),
+    );
     let duplicate_roots = RuntimeConfig::parse("roots = [\"solo\", \"solo\"]\n").unwrap_err();
     assert!(matches!(duplicate_roots, ManagementError::InvalidConfig(_)));
     let empty_roots = RuntimeConfig::parse(
@@ -467,11 +473,11 @@ fn load_packages_keeps_partial_success_without_a_config_precondition() {
         "request conversion must not register document paths"
     );
 
-    let report = host.load_packages([&good, &missing, &bad]);
+    let report = host.load_packages([&good, &missing, &bad, &incompatible]);
     assert!(!report.is_success());
     assert_eq!(report.registered.len(), 1);
     assert_eq!(report.registered[0].identity().id, "pkg.good");
-    assert_eq!(report.failures.len(), 2);
+    assert_eq!(report.failures.len(), 3);
     assert_eq!(report.failures[0].directory, missing);
     assert!(matches!(
         report.failures[0].error,
@@ -480,7 +486,12 @@ fn load_packages_keeps_partial_success_without_a_config_precondition() {
     assert_eq!(report.failures[1].directory, bad);
     assert!(matches!(
         report.failures[1].error,
-        ManagementError::Kernel(Error::Abi(_))
+        ManagementError::Kernel(Error::ComponentCompile(_))
+    ));
+    assert_eq!(report.failures[2].directory, incompatible);
+    assert!(matches!(
+        report.failures[2].error,
+        ManagementError::Kernel(Error::ComponentAbiMismatch(_))
     ));
     assert_eq!(host.packages().len(), 1);
 
@@ -636,7 +647,7 @@ fn package_io_rejects_wrong_names_non_files_encoding_size_and_abi() {
     );
     assert!(matches!(
         expect_err(host.register(&garbage)),
-        ManagementError::Kernel(Error::Abi(_))
+        ManagementError::Kernel(Error::ComponentCompile(_))
     ));
 
     let core = root.join("core-module");
@@ -647,7 +658,7 @@ fn package_io_rejects_wrong_names_non_files_encoding_size_and_abi() {
     );
     assert!(matches!(
         expect_err(host.register(&core)),
-        ManagementError::Kernel(Error::Abi(_))
+        ManagementError::Kernel(Error::ComponentCompile(_))
     ));
     assert!(host.packages().is_empty());
     assert!(host.instances().is_empty());
@@ -1206,7 +1217,7 @@ fn package_snapshot_survives_replacement_of_both_files() {
     fs::write(dir.join("plugin.toml"), provider_toml("pkg.snap", "2.0.0")).unwrap();
     fs::write(dir.join("plugin.wasm"), b"replaced-with-garbage").unwrap();
     match expect_err(host.register(&dir)) {
-        ManagementError::Kernel(Error::Abi(_)) => {}
+        ManagementError::Kernel(Error::ComponentCompile(_)) => {}
         other => panic!("replacement should be a new failed registration, got {other:?}"),
     }
     assert_eq!(host.packages().len(), 1);
@@ -1574,7 +1585,7 @@ fn raw_install_does_not_occupy_directory_identity_or_a_failed_register_slot() {
     );
     assert!(matches!(
         expect_err(fresh.register(&broken)),
-        ManagementError::Kernel(Error::Abi(_))
+        ManagementError::Kernel(Error::ComponentCompile(_))
     ));
     assert!(fresh.packages().is_empty());
     assert!(fresh.package(&package_id("pkg.broken", "1.0.0")).is_none());
