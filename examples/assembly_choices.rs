@@ -56,11 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .clone()
             .with_provider_choices(answers.iter().cloned()),
     )?;
-    for instance in plan.starts() {
-        if let Some(target) = instance.bindings.get("uppercase") {
-            println!("    {}.uppercase -> {target:?}", instance.name);
-        }
-    }
+    show_bindings(&plan);
     // The host retains the confirmed answers only after a valid plan.
     let remembered = answers;
 
@@ -84,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     show(&questions);
 
     println!("[5] Add a formatter; both consumers now have a different choice set");
-    let mut expanded = config;
+    let mut expanded = config.clone();
     let mut third = expanded.instances[3].clone();
     third.name = "formatter-c".into();
     expanded.instances.push(third);
@@ -94,7 +90,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("expected two questions with three candidates each".into());
     }
     show(&questions);
+
+    println!("[6] Same formatter, different reasons: explicit vs only eligible");
+    let mut single = config;
+    single.instances.retain(|item| item.name != "formatter-b");
+    single.instances[0].bindings.insert("uppercase".into(), "formatter-a".into());
+    show_bindings(&kernel.assemble(single.assembly_request(&kernel, &collections)?)?);
     Ok(())
+}
+
+fn show_bindings(plan: &AssemblyPlan) {
+    for instance in plan.starts() {
+        for (alias, binding) in &instance.bindings {
+            println!("    {}.{alias} -> {:?} ({:?})", instance.name, binding.target, binding.reason);
+        }
+    }
 }
 
 fn unresolved(

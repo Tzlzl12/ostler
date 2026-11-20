@@ -34,6 +34,7 @@ fn bound<'a>(plan: &'a AssemblyPlan, instance: &str, alias: &str) -> &'a Binding
         .find(|spec| spec.name == instance)
         .unwrap()
         .bindings[alias]
+        .target
 }
 
 fn versioned(name: &str, version: &str) -> Manifest {

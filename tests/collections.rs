@@ -4,7 +4,7 @@ use std::{fs, path::PathBuf};
 
 use futures::executor::block_on;
 use ostler::{
-    AssemblyError, AssemblyPlan, AssemblyRequest, BehaviorPolicy, BindingTarget, CancelResult,
+    AssemblyError, AssemblyPlan, AssemblyRequest, BehaviorPolicy, BindingReason, BindingTarget, CancelResult,
     CollectionError, CollectionLimits, Error, InstanceCandidate, Kernel, Limits, ManagementError,
     Manifest, PackageId, PluginCollection, ProviderChoice, build_collection_index,
 };
@@ -409,22 +409,24 @@ fn saved_choices_reuse_exact_indexed_candidates_without_bypassing_policy() {
         let (key, provider) = answer.persistent_parts().unwrap();
         ProviderChoice::from_persistent(key, provider)
     });
-    let check_binding = |plan: &AssemblyPlan, instance: &str, target: &str| {
+    let check_binding = |plan: &AssemblyPlan, instance: &str, target: &str, reason: BindingReason| {
         let spec = plan.starts().iter().find(|item| item.name == instance).unwrap();
-        assert_eq!(spec.bindings["dep"], BindingTarget::Batch(target.into()));
+        let binding = &spec.bindings["dep"];
+        assert_eq!(binding.target, BindingTarget::Batch(target.into()));
+        assert_eq!(binding.reason, reason);
     };
     let fresh = Kernel::new(Limits::default()).unwrap();
     let plan = fresh
         .assemble(request(&roots, &original, false).with_provider_choices(restored.clone()))
         .unwrap();
-    check_binding(&plan, "consumer-a", "echo-b");
-    check_binding(&plan, "consumer-b", "other-b");
+    check_binding(&plan, "consumer-a", "echo-b", BindingReason::ProviderChoice);
+    check_binding(&plan, "consumer-b", "other-b", BindingReason::ProviderChoice);
 
     let pinned = fresh
         .assemble(request(&roots, &original, true).with_provider_choices(restored.clone()))
         .unwrap();
-    check_binding(&pinned, "consumer-a", "echo-a");
-    check_binding(&pinned, "consumer-b", "other-b");
+    check_binding(&pinned, "consumer-a", "echo-a", BindingReason::ExplicitBinding);
+    check_binding(&pinned, "consumer-b", "other-b", BindingReason::ProviderChoice);
 
     let AssemblyError::AmbiguousProviders(questions) = fresh
         .assemble(request(&roots, &changed, false).with_provider_choices(restored.clone()))
@@ -444,8 +446,8 @@ fn saved_choices_reuse_exact_indexed_candidates_without_bypassing_policy() {
     let plan = restricted
         .assemble(request(&allowed_roots, &original, false).with_provider_choices(restored))
         .unwrap();
-    check_binding(&plan, "consumer-a", "echo-a");
-    check_binding(&plan, "consumer-b", "other-b");
+    check_binding(&plan, "consumer-a", "echo-a", BindingReason::OnlyEligible);
+    check_binding(&plan, "consumer-b", "other-b", BindingReason::ProviderChoice);
     assert!(plan.starts().iter().all(|spec| spec.name != "echo-b"));
 }
 

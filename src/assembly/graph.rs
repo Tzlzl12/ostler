@@ -6,14 +6,15 @@ use crate::{
     BindingTarget, CapabilityDecl, Error, InstanceId, Manifest, Result, manifest::validate_name,
 };
 
-pub(crate) struct ManifestNode<'a> {
+pub(crate) struct ManifestNode<'a, B> {
     pub name: &'a str,
     pub manifest: &'a Manifest,
-    pub bindings: &'a BTreeMap<String, BindingTarget>,
+    pub bindings: &'a BTreeMap<String, B>,
 }
 
-pub(crate) fn validate_manifest_graph(
-    nodes: &[ManifestNode<'_>], active_names: &BTreeSet<&str>, remaining_instances: usize,
+pub(crate) fn validate_manifest_graph<B>(
+    nodes: &[ManifestNode<'_, B>], active_names: &BTreeSet<&str>, remaining_instances: usize,
+    target: impl Fn(&B) -> &BindingTarget,
     mut existing_provides: impl FnMut(InstanceId, &CapabilityDecl) -> Result<bool>,
 ) -> Result<Vec<usize>> {
     if nodes.is_empty() {
@@ -46,7 +47,7 @@ pub(crate) fn validate_manifest_graph(
                     alias: alias.clone(),
                 });
             };
-            let compatible = match binding {
+            let compatible = match target(binding) {
                 BindingTarget::Existing(id) => existing_provides(*id, &dependency.capability())?,
                 BindingTarget::Batch(name) => {
                     let provider =

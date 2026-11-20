@@ -345,6 +345,7 @@ fn validate(state: &State, limits: &Limits, specs: &[InstanceSpec]) -> Result<Ve
         &nodes,
         &active_names,
         remaining_instances,
+        |target| target,
         |id, capability| {
             let entry = state.instances.get(&id).ok_or(Error::Revoked)?;
             if entry.phase != Phase::Running {

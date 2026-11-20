@@ -143,7 +143,9 @@ impl Kernel {
                 .map(|(candidate, artifact)| InstanceSpec {
                     name: candidate.name,
                     artifact: artifact.expect("successful package preparation"),
-                    bindings: candidate.bindings,
+                    bindings: candidate.bindings.into_iter()
+                        .map(|(alias, binding)| (alias, binding.target))
+                        .collect(),
                 })
                 .collect();
             self.validate_activation(&specs)?;

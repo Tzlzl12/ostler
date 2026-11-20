@@ -156,6 +156,8 @@ scripts/cargo-safe run --locked --example assembly_choices
 
 确认计划有效后，宿主把 `ProviderChoice` 保留在内存。相同请求不再询问；只换一个消费者，另一条继续命中；增加共用候选时，两条都失效。示例只读集合索引，不读组件、不编译或执行 guest，也不写配置或选择文件。
 
+成功计划的 `starts()` 返回 `PlannedInstance`。读取 `bindings[alias].target` 得到目标，`.reason` 得到实际选择依据。最后一步让两个消费者选中同一个 `formatter-a`：显式指定的返回 `ExplicitBinding`，自动选中唯一候选的返回 `OnlyEligible`。采用宿主答案时返回 `ProviderChoice`，不区分刚回答还是从缓存恢复。
+
 ## 停止实例与释放编译制品
 
 运行 [`artifact_unload.rs`](artifact_unload.rs)：

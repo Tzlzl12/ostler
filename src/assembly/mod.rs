@@ -118,6 +118,31 @@ impl AssemblyRequest {
     }
 }
 
+/// Why this plan selected a provider for one dependency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingReason {
+    /// The sole eligible provider after applying the request and host policy.
+    OnlyEligible,
+    /// The request explicitly bound this dependency, overriding any supplied choice.
+    ExplicitBinding,
+    /// A host-supplied answer matched this ambiguity, whether fresh or remembered.
+    ProviderChoice,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedBinding {
+    pub target: BindingTarget,
+    pub reason: BindingReason,
+}
+
+/// A selected start with its resolved dependencies; unbound optional aliases are absent.
+#[derive(Debug)]
+pub struct PlannedInstance {
+    pub name: String,
+    pub source: PluginSource,
+    pub bindings: BTreeMap<String, ResolvedBinding>,
+}
+
 /// A frozen selection, not a reservation or a guarantee that activation will succeed.
 ///
 /// Consume with `Kernel::prepare_activation`, which prepares selected packages and
@@ -127,7 +152,7 @@ pub struct AssemblyPlan {
     kernel: u64,
     dependency_starts: BTreeSet<String>,
     roots: Vec<String>,
-    starts: Vec<InstanceCandidate>,
+    starts: Vec<PlannedInstance>,
     reused: Vec<InstanceId>,
     initialization_order: Vec<String>,
 }
@@ -140,7 +165,7 @@ impl AssemblyPlan {
 
     /// Selected new instances, in `allow_start` insertion order.
     /// Activation returns IDs in this same order, not initialization order.
-    pub fn starts(&self) -> &[InstanceCandidate] {
+    pub fn starts(&self) -> &[PlannedInstance] {
         &self.starts
     }
 
@@ -294,7 +319,8 @@ impl Kernel {
             })?;
             let (starts, reused, dependency_starts) =
                 context.measure(ProfilePhase::DependencyExpansion, || {
-                    let mut selected = vec![false; candidates.len()];
+                    // None means not selected; a selected leaf has an empty binding map.
+                    let mut selected = vec![None; candidates.len()];
                     let mut pending = VecDeque::new();
                     let mut seen_roots = BTreeSet::new();
                     for root in &roots {
@@ -305,7 +331,7 @@ impl Kernel {
                         let index = *names
                             .get(root)
                             .ok_or_else(|| AssemblyError::RootNotAllowed(root.clone()))?;
-                        selected[index] = true;
+                        selected[index] = Some(BTreeMap::new());
                         pending.push_back(index);
                     }
                     let mut reused = BTreeSet::new();
@@ -314,12 +340,14 @@ impl Kernel {
                     let may_start_dependencies = self.shared.policy().permits_dependency_start();
                     while let Some(index) = pending.pop_front() {
                         for (alias, dependency) in &providers[index].manifest.dependencies {
-                            let provider =
-                                if let Some(target) = candidates[index].bindings.get(alias) {
-                                    providers
+                            let explicit = candidates[index].bindings.remove_entry(alias);
+                            let (provider, reason) =
+                                if let Some((_, target)) = &explicit {
+                                    let provider = providers
                                         .iter()
                                         .find(|provider| &provider.identity.target == target)
-                                        .expect("validated override")
+                                        .expect("validated override");
+                                    (provider, BindingReason::ExplicitBinding)
                                 } else {
                                     if dependency.optional {
                                         continue;
@@ -372,7 +400,7 @@ impl Kernel {
                                                 .ok()
                                         });
                                         if let Some(chosen) = chosen {
-                                            eligible[chosen]
+                                            (eligible[chosen], BindingReason::ProviderChoice)
                                         } else {
                                             ambiguities.push(ProviderAmbiguity {
                                                 instance: candidates[index].name.clone(),
@@ -387,17 +415,21 @@ impl Kernel {
                                             continue;
                                         }
                                     } else {
-                                        first
+                                        (first, BindingReason::OnlyEligible)
                                     }
                                 };
-                            candidates[index]
-                                .bindings
-                                .insert(alias.clone(), provider.identity.target.clone());
+                            let (alias, target) = explicit.unwrap_or_else(|| {
+                                (alias.clone(), provider.identity.target.clone())
+                            });
+                            selected[index]
+                                .as_mut()
+                                .expect("queued candidate is selected")
+                                .insert(alias, ResolvedBinding { target, reason });
                             if let Some(next) = provider.start {
-                                if !selected[next] {
+                                if selected[next].is_none() {
                                     self.authorize_dependency_start(&candidates[next].name)?;
                                     dependency_starts.insert(candidates[next].name.clone());
-                                    selected[next] = true;
+                                    selected[next] = Some(BTreeMap::new());
                                     pending.push_back(next);
                                 }
                             } else if let BindingTarget::Existing(id) = &provider.identity.target {
@@ -413,8 +445,12 @@ impl Kernel {
                     }
                     let starts: Vec<_> = candidates
                         .into_iter()
-                        .enumerate()
-                        .filter_map(|(index, spec)| selected[index].then_some(spec))
+                        .zip(selected)
+                        .filter_map(|(candidate, bindings)| Some(PlannedInstance {
+                            name: candidate.name,
+                            source: candidate.source,
+                            bindings: bindings?,
+                        }))
                         .collect();
                     Ok::<_, AssemblyError>((starts, reused, dependency_starts))
                 })?;
@@ -427,7 +463,7 @@ impl Kernel {
                     if let PluginSource::Artifact(artifact) = &spec.source {
                         binding.artifact(*artifact);
                     }
-                    binding.binding(&spec.name, alias, provider);
+                    binding.binding(&spec.name, alias, &provider.target);
                     binding.finish(crate::ProfileOutcome::Success);
                 }
             }
@@ -456,7 +492,7 @@ impl Kernel {
         }
     }
 
-    fn validate_candidates(&self, candidates: &[InstanceCandidate]) -> crate::Result<Vec<usize>> {
+    fn validate_candidates(&self, candidates: &[PlannedInstance]) -> crate::Result<Vec<usize>> {
         let instances = self.instances();
         let active_names: BTreeSet<_> = instances
             .iter()
@@ -488,6 +524,7 @@ impl Kernel {
             &nodes,
             &active_names,
             remaining_instances,
+            |binding| &binding.target,
             |id, capability| {
                 self.authorize_existing(id)?;
                 if self.snapshot(id)?.phase != Phase::Running {

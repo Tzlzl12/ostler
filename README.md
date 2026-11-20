@@ -176,6 +176,7 @@ let enabled = activation.wait().await?;
 - `AssemblyError::AmbiguousProviders` 一次返回本轮可确定的歧义，每条包含消费者、依赖别名、所需能力和可选目标。宿主用 `choose` 得到 `ProviderChoice`，通过 `AssemblyRequest::with_provider_choices` 重新规划；未选分支暂不展开。选择只在候选集合与身份完全匹配时适用，不绕过权限或图校验。
 - 记忆由宿主按用户和配置范围保存；库不读写缓存。集合包的选择可用 `persistent_parts` / `from_persistent` 往返，带本地制品或运行实例身份的选择仅在原 Kernel 有效。
 - `InstanceCandidate::bind` 可显式覆盖；目标必须在同一请求授权范围内，配置无效直接报错，不偷偷选另一个。未显式绑定的可选依赖保持缺席，不自动拉起其他插件。低层 `InstanceSpec::bind` 继续服务显式激活。
+- 请求中的 `InstanceCandidate.bindings` 仍只填目标。成功计划的 `starts()` 返回 `&[PlannedInstance]`；以前读取 `bindings[alias]` 的代码改读 `.target`，另可用 `.reason` 区分唯一合格、显式绑定或采用宿主答案。没有绑定的可选依赖不产生条目。
 - `assemble` 不读文件、不编译组件、不执行 guest、不创建实例或预约名字。所有候选身份与覆盖声明需有效；只有被选中的新实例会继续展开依赖、检查环及数量。
 - `starts()` 保持入选候选的 `allow_start` 插入顺序；`initialization_order()` 是依赖先行顺序。准备按来源去重，不把同一制品的多个实例合并；`EnabledPlugins` 保留名称映射、实际复用项和逆序停止依据。
 - 计划已确定的绑定不会因后来安装插件而重选；执行前仍校验实时状态，提供者已停止、名字占用或额度不足会失败。它不是一次保证成功的资源预约。

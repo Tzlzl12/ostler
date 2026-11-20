@@ -25,9 +25,9 @@ mod policy;
 mod profiler;
 
 pub use assembly::{
-    AssemblyError, AssemblyPlan, AssemblyRequest, EnabledPlugins, InstanceCandidate,
-    InstanceStopResult, PluginSource, ProviderAmbiguity, ProviderCandidate, ProviderChoice,
-    StopReport,
+    AssemblyError, AssemblyPlan, AssemblyRequest, BindingReason, EnabledPlugins, InstanceCandidate,
+    InstanceStopResult, PlannedInstance, PluginSource, ProviderAmbiguity, ProviderCandidate,
+    ProviderChoice, ResolvedBinding, StopReport,
 };
 #[cfg(feature = "client-generation")]
 pub use client_generation::{ClientGenerationError, generate_guest_client};
