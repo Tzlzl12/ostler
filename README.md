@@ -131,6 +131,8 @@ scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml w
 # stdout: Hello, ADA!
 ```
 
+查看真实启动失败诊断：`scripts/cargo-safe run --locked --example interaction -- --low-memory`。固定包不变；实例化失败时输出失败实例与回滚情况，预期以状态码 1 退出。
+
 它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory> <new-delivery-root>`，在全新交付根目录生成组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
 
 依赖选择单独见 [`assembly_choices`](examples/README.md#批量装配歧义与复用选择)；输出是宿主演示如何消费库返回的数据，不需要额外配置文件。

@@ -9,21 +9,47 @@ use std::{
 };
 
 use futures::executor::block_on;
-use ostler::{CollectionLimits, Kernel, PluginCollection, RuntimeConfig};
+use ostler::{ActivationSite, CollectionLimits, Error, Kernel, PluginCollection, RuntimeConfig};
 
 const USAGE: &str =
-    "usage: interaction [<runtime.toml> <instance> <capability> <method> [UTF-8 payload]]";
+    "usage: interaction [--low-memory | <runtime.toml> <instance> <capability> <method> [UTF-8 payload]]";
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("{}", error.to_string().escape_debug());
+        report_error(error.as_ref());
         std::process::exit(1);
+    }
+}
+
+fn report_error(error: &(dyn std::error::Error + 'static)) {
+    let Some(Error::ActivationFailed { at, cause, cleanup }) = error.downcast_ref::<Error>() else {
+        eprintln!("{}", error.to_string().escape_debug());
+        return;
+    };
+    match at {
+        ActivationSite::Instantiate(instance) => {
+            eprintln!("Instantiation failed for {:?} ({:?})", instance.name, instance.id);
+        }
+        ActivationSite::Init(instance) => {
+            eprintln!("Initialization failed for {:?} ({:?})", instance.name, instance.id);
+        }
+        ActivationSite::Publish => eprintln!("Publication failed for the batch"),
+    }
+    eprintln!("Cause: {}", cause.to_string().escape_debug());
+    eprintln!("Rollback cleanup failures: {}", cleanup.len());
+    for failure in cleanup {
+        eprintln!(
+            "    {:?} ({:?}): {}",
+            failure.instance.name, failure.instance.id, failure.error.to_string().escape_debug()
+        );
     }
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let (config_path, instance, capability, method, payload) = if let Some(path) = args.next() {
+    let first = args.next();
+    let low_memory = first.as_deref() == Some(std::ffi::OsStr::new("--low-memory")) && args.len() == 0;
+    let (config_path, instance, capability, method, payload) = if let Some(path) = first.filter(|_| !low_memory) {
         let mut text_arg = || -> Result<String, Box<dyn std::error::Error>> {
             args.next()
                 .ok_or(USAGE)?
@@ -59,7 +85,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = RuntimeConfig::read(config_path)?;
 
     eprintln!("[2] Resolve runtime limits and create the Kernel");
-    let limits = config.resolve_limits()?;
+    let mut limits = config.resolve_limits()?;
+    if low_memory {
+        limits.memory_bytes = 1;
+        eprintln!("    demo limit: 1 byte per guest linear memory");
+    }
     // Parsed during compilation; the policy file is not read at runtime.
     let policy = ostler::behavior_policy!("examples/host-policy.toml");
     let mut kernel = Kernel::with_policy(limits, policy)?;

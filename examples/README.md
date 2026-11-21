@@ -83,10 +83,10 @@ scripts/cargo-safe run --locked --example minimal -- examples/packages/uppercase
 
 `Operation` 只是观察者。只等待而不驱动 Kernel 不会执行工作；丢回执或丢 Kernel 不等于显式 guest stop。初始化失败由内核尝试批次回滚，错误包含回滚失败；没有成功的启用回执。启动成功后，即使实例查找、能力/方法准入或 guest 调用失败，宿主仍尝试停止；停止失败绝不返回成功。
 
-无参数只是选中交付的默认案例。原有通用调用格式仍可直接使用，不增加命令行功能：
+无参数运行固定的成功案例；单独传 `--low-memory` 可运行相同包的启动失败案例。通用调用格式不变：
 
 ```text
-interaction [<runtime.toml> <instance> <capability> <method> [UTF-8 payload]]
+interaction [--low-memory | <runtime.toml> <instance> <capability> <method> [UTF-8 payload]]
 ```
 
 ```sh
@@ -96,6 +96,12 @@ scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml w
 scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml formatter example:uppercase convert hello
 # stdout: HELLO
 ```
+
+```sh
+scripts/cargo-safe run --locked --example interaction -- --low-memory
+```
+
+此模式只把每个 guest 线性内存的上限调为 1 字节。两个包通过规划和编译；第 7 步实例化 `formatter` 时失败，不进入业务调用。宿主从 `Error::ActivationFailed` 的 `at`、`cause`、`cleanup` 输出阶段、实例名称和 ID、首因及清理失败数，无需启用 Profiler。该案例清理失败数为 0，stdout 为空，退出码为 1。
 
 显式格式必须完整提供配置、实例、能力、方法；省略 payload 时发送空字节。参数不完整、非 UTF-8 调用参数或多余参数都报错。`instance` 必须在本次新实例回执中。默认案例以外的配置不需要在宿主新增插件分支；这个显式装配示例要求非空 roots，纯 `assembly_request` 对空 roots 报错。
 
