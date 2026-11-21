@@ -164,6 +164,16 @@ scripts/cargo-safe run --locked --example assembly_choices
 
 成功计划的 `starts()` 返回 `PlannedInstance`。读取 `bindings[alias].target` 得到目标，`.reason` 得到实际选择依据。最后一步让两个消费者选中同一个 `formatter-a`：显式指定的返回 `ExplicitBinding`，自动选中唯一候选的返回 `OnlyEligible`。采用宿主答案时返回 `ProviderChoice`，不区分刚回答还是从缓存恢复。
 
+## 复用运行中的提供者
+
+[`existing_provider.rs`](existing_provider.rs) 用同一 Kernel 分两次启动：先启动 `formatter`，再让 `greeter` 使用这个已经运行的实例。
+
+```sh
+scripts/cargo-safe run --locked --example existing_provider
+```
+
+`grant_existing(formatter)` 授权复用这个具体的实例 ID，`allow_existing(formatter)` 把它列入这一次请求。计划只启动 `greeter`，`reused()` 列出原 `formatter` 的 ID。`greet("Ada")` 得到 `Hello, ADA!`；对本批回执调用 `stop_batch` 后，用原 ID 调用 `convert("hello")` 仍得到 `HELLO`。最后由最初启动 `formatter` 的宿主显式停止它。这里复用的是**运行中的实例**，不是缓存的选择答案或编译制品。
+
 ## 停止实例与释放编译制品
 
 运行 [`artifact_unload.rs`](artifact_unload.rs)：

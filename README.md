@@ -117,6 +117,7 @@ scripts/cargo-safe run --locked --example profiler
 | [`minimal`](examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
 | [`interaction`](examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
 | [`assembly_choices`](examples/assembly_choices.rs) | 内嵌 TOML、一次获取多处歧义、复用宿主选择；只规划，不启动插件 |
+| [`existing_provider`](examples/existing_provider.rs) | 用实例 ID 跨批次复用运行中的提供者；停止消费者后再调用原提供者 |
 | [`artifact_unload`](examples/artifact_unload.rs) | 区分停止实例与卸载制品；在同一 Kernel 里释放额度并注册另一份包 |
 | [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
 | [`packaging`](examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
