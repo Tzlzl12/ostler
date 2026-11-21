@@ -32,7 +32,7 @@ pub use assembly::{
 #[cfg(feature = "client-generation")]
 pub use client_generation::{ClientGenerationError, generate_guest_client};
 pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
-pub use error::{Error, FaultKind, ManagementError, Result};
+pub use error::{ActivationInstance, ActivationSite, CleanupFailure, Error, FaultKind, ManagementError, Result};
 pub use kernel::{
     ArtifactId, CapabilityHandle, InstanceId, InstanceSnapshot, Kernel, Phase, Termination,
 };

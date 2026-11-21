@@ -180,6 +180,7 @@ let enabled = activation.wait().await?;
 - `assemble` 不读文件、不编译组件、不执行 guest、不创建实例或预约名字。所有候选身份与覆盖声明需有效；只有被选中的新实例会继续展开依赖、检查环及数量。
 - `starts()` 保持入选候选的 `allow_start` 插入顺序；`initialization_order()` 是依赖先行顺序。准备按来源去重，不把同一制品的多个实例合并；`EnabledPlugins` 保留名称映射、实际复用项和逆序停止依据。
 - 计划已确定的绑定不会因后来安装插件而重选；执行前仍校验实时状态，提供者已停止、名字占用或额度不足会失败。它不是一次保证成功的资源预约。
+- `Error::ActivationFailed { at, cause, cleanup }` 表示已进入启动流程并触发回滚。`at` 为 `ActivationSite::Instantiate(instance)`、`Init(instance)` 或整批的 `Publish`；实例的 `id`、`name` 不依赖历史保留。`cause` 是启动首因，`cleanup` 只列逆序清理中失败的项，每项有自己的 `instance` 和 `error`。清理无报错不代表外部副作用已撤销。启动前校验失败仍直接返回原错误。
 - `artifact_manifest(id)`、`instance_manifest(id)` 返回权威清单的拥有副本；修改副本不修改内核。Ended 实例清单仅在其历史尚保留时可查，查到不表示可用。
 
 内核不负责自动下载、扫描目录或实时改绑。目录登记、装配和启动可分别使用；宿主可以从自己的 UI、数据库或配置系统构造 `AssemblyRequest`，不必采用下面的 TOML 适配。

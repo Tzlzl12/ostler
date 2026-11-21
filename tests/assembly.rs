@@ -10,6 +10,15 @@ fn kernel() -> Kernel {
     Kernel::new(Limits::default()).unwrap()
 }
 
+fn assert_init_failure(error: Error, name: &str) {
+    let Error::ActivationFailed { at: ostler::ActivationSite::Init(instance), cause, cleanup } = error else {
+        panic!("expected init failure of {name}, got {error:?}");
+    };
+    assert_eq!(instance.name, name);
+    assert_eq!(*cause, Error::Application(b"init failed".to_vec()));
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+}
+
 fn activate_plan(k: &mut Kernel, plan: AssemblyPlan) -> ostler::Result<Vec<ostler::InstanceId>> {
     let names: Vec<_> = plan.starts().iter().map(|candidate| candidate.name.clone()).collect();
     let operation = k.prepare_activation(plan).map_err(|error| match error {
@@ -710,13 +719,7 @@ fn optional_without_override_does_not_bind_or_start_provider() {
     assert!(absent(&k, "provider"));
     assert!(absent(&k, "other"));
     let failed = activate(&mut k, vec![spec("provider", provider)]).unwrap_err();
-    assert_eq!(
-        failed,
-        Error::ActivationFailed {
-            cause: Box::new(Error::Application(b"init failed".to_vec())),
-            cleanup: vec![],
-        }
-    );
+    assert_init_failure(failed, "provider");
     assert_eq!(k.snapshot(id).unwrap().phase, Phase::Running);
     assert_eq!(
         k.instances()
@@ -909,13 +912,7 @@ fn unselected_init_fail_missing_dependency_and_cycle_do_not_affect_planning() {
         assert!(absent(&k, name), "{name}");
     }
     let init_error = activate(&mut k, vec![spec("boom", boom)]).unwrap_err();
-    assert_eq!(
-        init_error,
-        Error::ActivationFailed {
-            cause: Box::new(Error::Application(b"init failed".to_vec())),
-            cleanup: vec![],
-        }
-    );
+    assert_init_failure(init_error, "boom");
     let before = k.instances().len();
     let cycle = activate(
         &mut k,
@@ -958,13 +955,7 @@ fn assemble_does_not_run_init_or_reserve_a_name() {
     );
     assert!(absent(&k, "boom"));
     let error = activate_plan(&mut k, plan).unwrap_err();
-    assert_eq!(
-        error,
-        Error::ActivationFailed {
-            cause: Box::new(Error::Application(b"init failed".to_vec())),
-            cleanup: vec![],
-        }
-    );
+    assert_init_failure(error, "boom");
     assert_eq!(k.snapshot(side_id).unwrap().phase, Phase::Running);
     assert_eq!(call(&mut k, side_id, "log", b"").unwrap(), b"alive\n");
     assert_eq!(
@@ -1107,13 +1098,7 @@ fn assembled_batch_rollback_preserves_the_old_provider() {
         ["bridge".to_string(), "failing".to_string()].as_slice()
     );
     let error = activate_plan(&mut k, plan).unwrap_err();
-    assert_eq!(
-        error,
-        Error::ActivationFailed {
-            cause: Box::new(Error::Application(b"init failed".to_vec())),
-            cleanup: vec![],
-        }
-    );
+    assert_init_failure(error, "failing");
     assert_eq!(k.snapshot(shared_id).unwrap().phase, Phase::Running);
     assert_eq!(
         call(&mut k, shared_id, "log", b"").unwrap(),
@@ -1299,13 +1284,7 @@ fn exact_version_does_not_select_a_newer_provider() {
     assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"exact\n");
     assert!(absent(&k, "newer"));
     let failed = activate(&mut k, vec![spec("newer", newer)]).unwrap_err();
-    assert_eq!(
-        failed,
-        Error::ActivationFailed {
-            cause: Box::new(Error::Application(b"init failed".to_vec())),
-            cleanup: vec![],
-        }
-    );
+    assert_init_failure(failed, "newer");
     assert_eq!(call(&mut k, ids[1], "log", b"").unwrap(), b"exact\n");
     assert_eq!(k.snapshot(ids[0]).unwrap().phase, Phase::Running);
 }

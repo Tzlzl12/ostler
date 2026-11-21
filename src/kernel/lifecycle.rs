@@ -15,7 +15,8 @@ use super::{
     state::{Entry, Phase, Shared, State},
 };
 use crate::{
-    BindingTarget, Error, InstanceId, InstanceSpec, Limits, Operation, Result,
+    ActivationInstance, ActivationSite, BindingTarget, CleanupFailure, Error, InstanceId,
+    InstanceSpec, Limits, Operation, Result,
     assembly::{ManifestNode, validate_manifest_graph},
     component::{Guest, Invocation},
     observation::ObservationContext,
@@ -140,7 +141,6 @@ async fn activate(
     waiting.finish(ProfileOutcome::Success);
     let (batch, plans, result_ids) =
         profile.measure(ProfilePhase::ActivationValidate, || plan(&shared, specs))?;
-    let ids: Vec<_> = plans.iter().map(|plan| plan.id).collect();
     for plan in &plans {
         for (alias, target) in &plan.bindings {
             if let Some(target) = target {
@@ -211,6 +211,7 @@ async fn activate(
         // can yield after another batch member has already ended.
         drop(component);
         instantiate.finish_runtime(&instantiated);
+        let instance = || ActivationInstance { id: plan.id, name: plan.name.clone() };
         let result = match instantiated {
             Ok(guest) => {
                 *guard = Some(guest);
@@ -227,17 +228,17 @@ async fn activate(
                     .await
                     .map(|_| ());
                 init.finish_runtime(&result);
-                result
+                result.map_err(|cause| (ActivationSite::Init(instance()), cause))
             }
-            Err(error) => Err(error),
+            Err(cause) => Err((ActivationSite::Instantiate(instance()), cause)),
         };
         drop(guard);
-        if let Err(cause) = result {
+        if let Err((at, cause)) = result {
             if let Some(entry) = shared.state().instances.get_mut(&plan.id) {
                 entry.last_error = Some(cause.clone());
             }
             startup.finish(ProfileOutcome::Failed);
-            return Err(rollback(&shared, &ids, cause, &profile).await);
+            return Err(rollback(&shared, plans, at, cause, &profile).await);
         }
         shared
             .state()
@@ -267,10 +268,10 @@ async fn activate(
                 })
         });
         if !invalid {
-            for id in &ids {
+            for plan in &plans {
                 state
                     .instances
-                    .get_mut(id)
+                    .get_mut(&plan.id)
                     .expect("ready activation entry")
                     .phase = Phase::Running;
             }
@@ -283,24 +284,28 @@ async fn activate(
         ProfileOutcome::Success
     });
     if invalid {
-        return Err(rollback(&shared, &ids, Error::Revoked, &profile).await);
+        return Err(rollback(&shared, plans, ActivationSite::Publish, Error::Revoked, &profile).await);
     }
     Ok(result_ids)
 }
 
 async fn rollback(
-    shared: &Arc<Shared>, ids: &[InstanceId], cause: Error, profile: &ObservationContext,
+    shared: &Arc<Shared>, plans: Vec<Planned>, at: ActivationSite, cause: Error,
+    profile: &ObservationContext,
 ) -> Error {
     let total = profile.begin(ProfilePhase::Rollback);
     let context = total.context();
     let mut cleanup = Vec::new();
-    for id in ids.iter().rev() {
+    for plan in plans.into_iter().rev() {
         let cleanup_record = context.begin(ProfilePhase::Cleanup);
-        cleanup_record.instance(*id, "");
-        let result = cleanup_record.instrument(cleanup_one(shared, *id)).await;
-        cleanup_record.finish_cleanup(*id, &result);
+        cleanup_record.instance(plan.id, "");
+        let result = cleanup_record.instrument(cleanup_one(shared, plan.id)).await;
+        cleanup_record.finish_cleanup(plan.id, &result);
         if let Err(error) = result {
-            cleanup.push(error);
+            cleanup.push(CleanupFailure {
+                instance: ActivationInstance { id: plan.id, name: plan.name },
+                error,
+            });
         }
     }
     total.finish(if cleanup.is_empty() {
@@ -309,6 +314,7 @@ async fn rollback(
         ProfileOutcome::Failed
     });
     Error::ActivationFailed {
+        at,
         cause: Box::new(cause),
         cleanup,
     }

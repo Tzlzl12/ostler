@@ -296,7 +296,7 @@ fn register_and_plan_do_not_start_init_fail_or_trap_guests() {
 
     let failed = expect_err(enable(&mut host, &fail_cfg));
     match failed {
-        ManagementError::Kernel(Error::ActivationFailed { cause, cleanup }) => {
+        ManagementError::Kernel(Error::ActivationFailed { cause, cleanup, .. }) => {
             assert!(cleanup.is_empty(), "{cleanup:?}");
             assert_eq!(*cause, Error::Application(b"init failed".to_vec()));
         }
@@ -317,7 +317,7 @@ fn register_and_plan_do_not_start_init_fail_or_trap_guests() {
     );
     let trapped = expect_err(enable(&mut host, &trap_cfg));
     match trapped {
-        ManagementError::Kernel(Error::ActivationFailed { cause, cleanup }) => {
+        ManagementError::Kernel(Error::ActivationFailed { cause, cleanup, .. }) => {
             assert!(cleanup.is_empty(), "{cleanup:?}");
             assert!(matches!(
                 cause.as_ref(),
@@ -1052,7 +1052,7 @@ fn failed_enable_rolls_back_the_batch_and_leaves_the_shared_provider() {
         ),
     ));
     match failed {
-        ManagementError::Kernel(Error::ActivationFailed { cause, cleanup }) => {
+        ManagementError::Kernel(Error::ActivationFailed { cause, cleanup, .. }) => {
             assert!(cleanup.is_empty(), "{cleanup:?}");
             assert_eq!(*cause, Error::Application(b"init failed".to_vec()));
         }

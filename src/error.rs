@@ -12,6 +12,27 @@ pub enum FaultKind {
     ExecutionBudget,
 }
 
+/// Identifies this incarnation even after its runtime snapshot is evicted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivationInstance {
+    pub id: InstanceId,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActivationSite {
+    Instantiate(ActivationInstance),
+    Init(ActivationInstance),
+    /// The batch could not be published; no single instance is blamed.
+    Publish,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CleanupFailure {
+    pub instance: ActivationInstance,
+    pub error: Error,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
     #[error("invalid limits: {0}")]
@@ -86,10 +107,13 @@ pub enum Error {
         kind: FaultKind,
         message: String,
     },
-    #[error("activation failed: {cause}; cleanup failures: {cleanup:?}")]
+    #[error("activation failed at {at:?}: {cause}; cleanup failures: {cleanup:?}")]
     ActivationFailed {
+        at: ActivationSite,
+        #[source]
         cause: Box<Error>,
-        cleanup: Vec<Error>,
+        /// Failed cleanups only, in rollback attempt order.
+        cleanup: Vec<CleanupFailure>,
     },
 }
 

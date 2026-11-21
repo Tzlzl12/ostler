@@ -1,6 +1,6 @@
 mod support;
 
-use ostler::{BindingTarget, Error, FaultKind, InstanceSpec, Kernel, Limits, Phase, Termination};
+use ostler::{ActivationSite, BindingTarget, Error, FaultKind, InstanceSpec, Kernel, Limits, Phase, Termination};
 use support::*;
 
 fn slow() -> Limits {
@@ -37,9 +37,10 @@ fn rollback_cleans_ready_batch_dependency_once_in_reverse_and_keeps_old_provider
             InstanceSpec::new("bridge", bridge).bind("dep", BindingTarget::Existing(sid)),
         ],
     );
-    let Err(Error::ActivationFailed { cause, cleanup }) = result else {
+    let Err(Error::ActivationFailed { at: ActivationSite::Init(instance), cause, cleanup }) = result else {
         panic!("expected activation failure, got {result:?}");
     };
+    assert_eq!(instance.name, "failing");
     assert!(cleanup.is_empty(), "{cleanup:?}");
     assert_eq!(*cause, Error::Application(b"init failed".to_vec()));
     assert_eq!(k.snapshot(sid).unwrap().phase, Phase::Running);
@@ -187,6 +188,42 @@ fn stop_refuses_live_consumers_then_allows_the_provider() {
 }
 
 #[test]
+fn rollback_attributes_primary_and_cleanup_errors_without_history() {
+    let mut k = Kernel::new(Limits { max_history: 0, ..Limits::default() }).unwrap();
+    let provider = k.install(provider_manifest("p"), &component("stop-error")).unwrap();
+    let consumer = k.install(consumer_manifest("c", false), &component("init-fail")).unwrap();
+    for (bad, ready) in [("left", "right"), ("right", "left")] {
+        let error = activate(&mut k, vec![
+            spec(bad, consumer).bind("dep", BindingTarget::Batch(ready.into())),
+            spec(ready, provider),
+        ]).unwrap_err();
+        let Error::ActivationFailed { at: ActivationSite::Init(instance), cause, cleanup } = error else {
+            panic!("expected initialization failure: {error:?}");
+        };
+        assert_eq!(instance.name, bad);
+        assert_eq!(*cause, Error::Application(b"init failed".to_vec()));
+        let [failure] = cleanup.as_slice() else { panic!("expected one cleanup error: {cleanup:?}") };
+        assert_eq!(failure.instance.name, ready);
+        assert_ne!(failure.instance.id, instance.id);
+        assert_eq!(failure.error, Error::Application(b"stop failed".to_vec()));
+        assert!(k.instances().is_empty());
+    }
+}
+
+#[test]
+fn insufficient_initial_guest_memory_is_an_instantiation_failure() {
+    let mut k = Kernel::new(Limits { memory_bytes: 1, ..Limits::default() }).unwrap();
+    let artifact = k.install(provider_manifest("p"), &component("")).unwrap();
+    let error = activate(&mut k, vec![spec("small-store", artifact)]).unwrap_err();
+    let Error::ActivationFailed { at: ActivationSite::Instantiate(instance), cleanup, .. } = error else {
+        panic!("expected instantiation failure: {error:?}");
+    };
+    assert_eq!(instance.name, "small-store");
+    assert_eq!(k.snapshot(instance.id).unwrap().name, "small-store");
+    assert!(cleanup.is_empty());
+}
+
+#[test]
 fn stop_application_error_releases_store_and_is_faulted() {
     let mut k = Kernel::new(Limits::default()).unwrap();
     let artifact = k
@@ -289,9 +326,11 @@ fn init_trap_faults_activation_without_calling_stop_on_a_broken_guest() {
         })
     );
     let result = block_on_wait(&mut k, activation);
-    let Err(Error::ActivationFailed { cause, cleanup }) = result else {
+    let Err(Error::ActivationFailed { at: ActivationSite::Init(instance), cause, cleanup }) = result else {
         panic!("expected activation failure, got {result:?}");
     };
+    assert_eq!(instance.id, id);
+    assert_eq!(instance.name, "init");
     assert!(cleanup.is_empty(), "{cleanup:?}");
     assert!(matches!(
         *cause,

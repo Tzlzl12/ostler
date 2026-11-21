@@ -377,7 +377,7 @@ fn builder_prepare_does_not_run_init_until_the_kernel_is_driven() {
 
     let failed = block_on(wait(&mut kernel, operation)).unwrap_err();
     match failed {
-        Error::ActivationFailed { cause, cleanup } => {
+        Error::ActivationFailed { cause, cleanup, .. } => {
             assert!(cleanup.is_empty(), "{cleanup:?}");
             assert_eq!(*cause, Error::Application(b"init failed".to_vec()));
         }
