@@ -156,7 +156,7 @@ lto = "fat"
             .expect("run isolated guest compiler")
     }
 
-    fn package(&self, directory: &Path, name: &str) -> PathBuf {
+    fn package(&self, directory: &Path, name: &str, output_name: &str) -> PathBuf {
         let output = self.cargo(directory, "build");
         assert!(
             output.status.success(),
@@ -167,7 +167,7 @@ lto = "fat"
             .build
             .join("wasm32-unknown-unknown/release")
             .join(format!("{}.wasm", name.replace('-', "_")));
-        let package = self.directory.join(format!("{name}-package"));
+        let package = self.directory.join(output_name);
         PluginPackager::default().package(core, &package).unwrap();
         package
     }
@@ -191,7 +191,7 @@ fn invoke(
 fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
     let project = Project::new();
     let provider = project.guest("generated-provider", PROVIDER);
-    let provider_package = project.package(&provider, "generated-provider");
+    let provider_package = project.package(&provider, "generated-provider", "provider-v1-package");
     let provider_manifest = read_package_manifest(&provider_package).unwrap();
     assert_eq!(provider_manifest.version.to_string(), "1.2.3");
     assert_eq!(
@@ -225,7 +225,7 @@ fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
         )
         .unwrap();
     }
-    let consumer_package = project.package(&consumer, "generated-consumer");
+    let consumer_package = project.package(&consumer, "generated-consumer", "consumer-package");
     let mut consumer_manifest = read_package_manifest(&consumer_package).unwrap();
     let consumer_component = fs::read(consumer_package.join("plugin.wasm")).unwrap();
     // A cached generated client must still obey the current command's permissions.
@@ -287,7 +287,8 @@ fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
     // Change only the implementation version, rebuilding in the same cached guest project.
     let upgraded_source = PROVIDER.replace("version = \"1.2.3\"", "version = \"1.2.4\"");
     fs::write(provider.join("src/lib.rs"), &upgraded_source).unwrap();
-    let upgraded_package = project.package(&provider, "generated-provider");
+    let upgraded_package =
+        project.package(&provider, "generated-provider", "provider-v1-2-4-package");
     let upgraded_manifest = read_package_manifest(&upgraded_package).unwrap();
     assert_eq!(upgraded_manifest.version.to_string(), "1.2.4");
     assert_eq!(upgraded_manifest.provides[COUNTER].version.to_string(), "4.5.6");
@@ -328,7 +329,11 @@ fn generated_clients_bind_independent_guests_and_preserve_runtime_boundaries() {
         upgraded_source.replace("api_version = \"4.5.6\"", "api_version = \"4.5.7\""),
     )
     .unwrap();
-    let incompatible_package = project.package(&provider, "generated-provider");
+    let incompatible_package = project.package(
+        &provider,
+        "generated-provider",
+        "provider-api-4-5-7-package",
+    );
     let incompatible_manifest = read_package_manifest(&incompatible_package).unwrap();
     assert_eq!(incompatible_manifest.version.to_string(), "1.2.4");
     assert_eq!(
