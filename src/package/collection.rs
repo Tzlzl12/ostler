@@ -4,7 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -125,7 +128,13 @@ struct Entry {
 struct PackageSnapshot {
     directory: PathBuf,
     manifest: Manifest,
-    digest: [u8; 32],
+    origin: SnapshotOrigin,
+}
+
+#[derive(Debug)]
+enum SnapshotOrigin {
+    Indexed([u8; 32]),
+    Directory(u64),
 }
 
 /// An immutable declaration snapshot, not a compiled artifact or a live file binding.
@@ -133,6 +142,24 @@ struct PackageSnapshot {
 pub struct PackageRef(Arc<PackageSnapshot>);
 
 impl PackageRef {
+    /// Read the package declaration without accessing its component.
+    /// The component is read and verified when a Kernel prepares this source.
+    pub fn read(directory: impl AsRef<Path>) -> Result<Self, ManagementError> {
+        static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+
+        let requested = directory.as_ref();
+        let directory = std::path::absolute(requested).map_err(|source| ManagementError::Io {
+            path: requested.to_owned(),
+            source,
+        })?;
+        let manifest = super::read_package_manifest(&directory)?;
+        Ok(Self(Arc::new(PackageSnapshot {
+            directory,
+            manifest,
+            origin: SnapshotOrigin::Directory(NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed)),
+        })))
+    }
+
     pub fn identity(&self) -> PackageId {
         identity(&self.0.manifest)
     }
@@ -145,8 +172,18 @@ impl PackageRef {
         &self.0.directory
     }
 
-    pub(crate) fn digest(&self) -> &[u8; 32] {
-        &self.0.digest
+    pub(crate) fn digest(&self) -> Option<&[u8; 32]> {
+        match &self.0.origin {
+            SnapshotOrigin::Indexed(digest) => Some(digest),
+            SnapshotOrigin::Directory(_) => None,
+        }
+    }
+
+    pub(crate) fn local_identity(&self) -> Option<u64> {
+        match self.0.origin {
+            SnapshotOrigin::Indexed(_) => None,
+            SnapshotOrigin::Directory(id) => Some(id),
+        }
     }
 }
 
@@ -212,7 +249,7 @@ impl PluginCollection {
             let package = PackageRef(Arc::new(PackageSnapshot {
                 directory: package_directory,
                 manifest: entry.manifest,
-                digest,
+                origin: SnapshotOrigin::Indexed(digest),
             }));
             if packages.insert(identity.clone(), package).is_some() {
                 return Err(CollectionError::DuplicatePackage(identity));
@@ -479,7 +516,7 @@ mod tests {
         };
         let package = collection.package(&identity).unwrap();
         assert_eq!(package.directory(), directory.0.join("a"));
-        assert_eq!(package.digest(), &digest(&bytes));
+        assert_eq!(package.digest(), Some(&digest(&bytes)));
         let cloned = package.clone();
         drop(collection);
         assert_eq!(cloned.identity(), identity);

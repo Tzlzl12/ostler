@@ -76,6 +76,7 @@ pub(super) struct ChoiceKey {
 enum LocalIdentity {
     Artifact(ArtifactId),
     Running(InstanceId),
+    Package(u64),
 }
 
 impl ChoiceKey {
@@ -119,11 +120,16 @@ impl ChoiceKey {
 fn source(hash: &mut Sha256, local: &mut Vec<LocalIdentity>, source: &PluginSource) {
     match source {
         PluginSource::Package(package) => {
+            if let Some(id) = package.local_identity() {
+                hash.update([3]);
+                local.push(LocalIdentity::Package(id));
+                return;
+            }
             hash.update([0]);
             let manifest = package.manifest();
             text(hash, &manifest.id);
             version(hash, &manifest.version);
-            hash.update(package.digest());
+            hash.update(package.digest().expect("indexed package digest"));
         }
         PluginSource::Artifact(id) => {
             hash.update([1]);

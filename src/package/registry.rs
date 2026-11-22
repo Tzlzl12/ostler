@@ -167,7 +167,7 @@ impl Kernel {
         })
     }
 
-    /// Authorize this source, verify indexed content and compile only if necessary.
+    /// Authorize this source, verify its content and compile only if necessary.
     /// Returns true only when a new compiled artifact was registered.
     pub(crate) fn prepare_package(
         &mut self, package: &PackageRef, profile: &ObservationContext,
@@ -180,43 +180,49 @@ impl Kernel {
             // already supplied exactly the same verified compiled content.
             let directory = self.authorize_package_directory(package.directory())?;
             let identity = package.identity();
+            let indexed_digest = package.digest();
             let existing = {
                 let state = self.shared.state();
                 match state.packages.get(&identity) {
                     Some(entry) => {
-                        if entry.digest != *package.digest()
-                            || entry.info.manifest != *package.manifest()
-                        {
+                        let manifest_matches = entry.info.manifest == *package.manifest();
+                        if indexed_digest.is_some_and(|digest| {
+                            entry.digest != *digest || !manifest_matches
+                        }) {
                             return Err(ManagementError::PackageContentConflict {
                                 package: identity,
                             });
                         }
                         let known_source = entry.info.directories.contains(&directory);
-                        if entry.verified && known_source {
+                        if indexed_digest.is_some() && entry.verified && known_source {
                             return Ok((entry.info_for_source(directory), false));
                         }
-                        Some((entry.verified, known_source))
+                        Some((entry.digest, manifest_matches, entry.verified, known_source))
                     }
                     None => None,
                 }
             };
-            // A new directory must supply the indexed bytes before it becomes
-            // a registered source, even if the compiled artifact is reusable.
+            // A directory snapshot without an indexed digest must always read
+            // and verify the component before it can reuse a registration.
             let path = directory.join(package::COMPONENT_FILE);
             let bytes = context.measure(ProfilePhase::ComponentRead, || {
                 package::read_bytes(&path, self.shared.limits.max_component_bytes)
             })?;
-            if collection::digest(&bytes) != *package.digest() {
+            let digest = collection::digest(&bytes);
+            if indexed_digest.is_some_and(|expected| *expected != digest) {
                 return Err(CollectionError::DigestMismatch(path).into());
             }
             // Matching bytes and declarations inherit the artifact's previous
             // embedded-manifest check, but an explicit registration has none.
-            if !matches!(existing, Some((true, _))) {
+            if indexed_digest.is_none() || !matches!(existing, Some((_, _, true, _))) {
                 context.measure(ProfilePhase::ManifestValidate, || {
                     collection::validate_embedded(package.manifest(), &bytes, &path)
                 })?;
             }
-            if let Some((_, known_source)) = existing {
+            if let Some((registered_digest, manifest_matches, _, known_source)) = existing {
+                if registered_digest != digest || !manifest_matches {
+                    return Err(ManagementError::PackageContentConflict { package: identity });
+                }
                 let mut state = self.shared.state();
                 let entry = state
                     .packages
@@ -239,7 +245,7 @@ impl Kernel {
                 identity,
                 PackageRegistration {
                     info: info.clone(),
-                    digest: *package.digest(),
+                    digest,
                     verified: true,
                 },
             );

@@ -18,7 +18,7 @@ pub use activation::{EnabledPlugins, InstanceStopResult, StopReport};
 pub use choice::{ProviderAmbiguity, ProviderChoice};
 use choice::ChoiceKey;
 
-/// A fixed artifact or an indexed package snapshot, before package IO or compilation.
+/// An installed artifact or a package declaration snapshot awaiting preparation.
 #[derive(Clone, Debug)]
 pub enum PluginSource {
     Artifact(ArtifactId),

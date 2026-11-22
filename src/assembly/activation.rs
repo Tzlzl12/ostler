@@ -97,7 +97,7 @@ impl Kernel {
                 artifacts.push(Some(*artifact));
                 continue;
             };
-            let key = (package.directory(), package.digest());
+            let key = (package.directory(), package.digest(), package.local_identity());
             let bucket = prepared.entry(key).or_default();
             if let Some((_, artifact)) = bucket
                 .iter()

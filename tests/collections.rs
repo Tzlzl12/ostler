@@ -6,7 +6,7 @@ use futures::executor::block_on;
 use ostler::{
     AssemblyError, AssemblyPlan, AssemblyRequest, BehaviorPolicy, BindingReason, BindingTarget, CancelResult,
     CollectionError, CollectionLimits, Error, InstanceCandidate, Kernel, Limits, ManagementError,
-    Manifest, PackageId, PluginCollection, ProviderChoice, build_collection_index,
+    Manifest, PackageId, PackageRef, PluginCollection, ProviderChoice, build_collection_index,
 };
 
 struct Deployment(PathBuf);
@@ -625,4 +625,256 @@ fn raw_install_does_not_occupy_the_indexed_package_identity() {
         b"provider:1:indexed"
     );
     assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+}
+
+#[test]
+fn directory_package_ref_defers_wasm_io_and_executes_without_collection_index() {
+    let deployment = Deployment::new("dir-ref-lazy");
+    deployment.package(
+        "counter",
+        &support::provider_manifest("counter"),
+        &support::component(""),
+    );
+    deployment.package(
+        "report",
+        &support::consumer_manifest("report", false),
+        &support::component("forward"),
+    );
+    let mut unused = support::provider_manifest("unused");
+    unused.provides.clear();
+    let unused_dir = deployment.0.join("unused");
+    fs::create_dir_all(&unused_dir).unwrap();
+    fs::write(
+        unused_dir.join("plugin.toml"),
+        toml::to_string(&unused).unwrap(),
+    )
+    .unwrap();
+
+    let counter = PackageRef::read(deployment.0.join("counter")).unwrap();
+    let report = PackageRef::read(deployment.0.join("report")).unwrap();
+    let unused_ref = PackageRef::read(&unused_dir).unwrap();
+
+    let mut kernel = Kernel::new(Limits::default()).unwrap();
+    let request = AssemblyRequest::new(["report"])
+        .allow_start(InstanceCandidate::new("report", report))
+        .allow_start(InstanceCandidate::new("counter", counter))
+        .allow_start(InstanceCandidate::new("unused", unused_ref));
+    let plan = kernel.assemble(request).unwrap();
+    assert!(kernel.packages().is_empty());
+    assert!(kernel.instances().is_empty());
+    assert_eq!(plan.initialization_order(), ["counter", "report"]);
+
+    let operation = kernel.prepare_activation(plan).unwrap();
+    assert_eq!(kernel.packages().len(), 2);
+    let enabled = block_on(support::wait(&mut kernel, operation)).unwrap();
+    assert!(enabled.instance("unused").is_none());
+    assert_eq!(
+        support::call(
+            &mut kernel,
+            enabled.instance("report").unwrap(),
+            "record",
+            b"direct"
+        )
+        .unwrap(),
+        b"provider:1:direct"
+    );
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+}
+
+#[test]
+fn directory_package_ref_reports_missing_wasm_and_manifest_mismatch_on_prepare() {
+    let deployment = Deployment::new("dir-ref-errors");
+    let missing_manifest = support::provider_manifest("missing");
+    let missing_dir = deployment.0.join("missing");
+    fs::create_dir_all(&missing_dir).unwrap();
+    fs::write(
+        missing_dir.join("plugin.toml"),
+        toml::to_string(&missing_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mismatched_manifest = support::provider_manifest("mismatched");
+    let mut embedded_manifest = mismatched_manifest.clone();
+    embedded_manifest.version = "2.0.0".parse().unwrap();
+    let mismatched_dir = deployment.0.join("mismatched");
+    fs::create_dir_all(&mismatched_dir).unwrap();
+    fs::write(
+        mismatched_dir.join("plugin.toml"),
+        toml::to_string(&mismatched_manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        mismatched_dir.join("plugin.wasm"),
+        support::component_with_manifest(
+            &support::component(""),
+            &toml::to_string(&embedded_manifest).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let missing_ref = PackageRef::read(&missing_dir).unwrap();
+    let mismatched_ref = PackageRef::read(&mismatched_dir).unwrap();
+    let mut kernel = Kernel::new(Limits::default()).unwrap();
+    let plan = kernel
+        .assemble(
+            AssemblyRequest::new(["missing", "mismatched"])
+                .allow_start(InstanceCandidate::new("missing", missing_ref))
+                .allow_start(InstanceCandidate::new("mismatched", mismatched_ref)),
+        )
+        .unwrap();
+    let report = loading_failure(kernel.prepare_activation(plan).unwrap_err());
+    assert!(report.registered.is_empty());
+    assert_eq!(report.failures.len(), 2);
+    assert!(matches!(
+        &report.failures[0].error,
+        ManagementError::Io { path, .. } if path == &missing_dir.join("plugin.wasm")
+    ));
+    assert!(matches!(
+        &report.failures[1].error,
+        ManagementError::Collection(CollectionError::ManifestMismatch(path))
+            if path == &mismatched_dir.join("plugin.wasm")
+    ));
+    assert!(kernel.packages().is_empty());
+    assert!(kernel.instances().is_empty());
+}
+
+#[test]
+fn directory_package_ref_rehashes_on_prepare_for_reuse_and_conflict() {
+    let deployment = Deployment::new("dir-ref-rehash");
+    let manifest = support::provider_manifest("counter");
+    let manifest_text = toml::to_string(&manifest).unwrap();
+    let base_component = support::component("");
+    for directory in ["first", "second"] {
+        deployment.package(directory, &manifest, &base_component);
+    }
+    let first_dir = deployment.0.join("first");
+    let second_dir = deployment.0.join("second");
+    let first_ref = PackageRef::read(&first_dir).unwrap();
+    let second_ref = PackageRef::read(&second_dir).unwrap();
+
+    let mut kernel = Kernel::new(Limits {
+        max_artifacts: 1,
+        ..Limits::default()
+    })
+    .unwrap();
+    let id = identity("counter");
+    let enabled = execute(
+        &mut kernel,
+        AssemblyRequest::new(["first"])
+            .allow_start(InstanceCandidate::new("first", first_ref.clone())),
+    );
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+    let artifact = kernel.package(&id).unwrap().artifact();
+
+    // Same bytes in another directory reuse the compiled artifact within max_artifacts = 1.
+    let enabled = execute(
+        &mut kernel,
+        AssemblyRequest::new(["second"]).allow_start(InstanceCandidate::new("second", second_ref)),
+    );
+    assert!(block_on(kernel.stop_batch(&enabled)).is_success());
+    let registered = kernel.package(&id).unwrap();
+    assert_eq!(registered.artifact(), artifact);
+    assert_eq!(registered.directories(), [first_dir.clone(), second_dir]);
+
+    // Replacing first/plugin.wasm with a different valid component carrying the exact
+    // same embedded manifest must still be detected as PackageContentConflict.
+    let different_component =
+        support::component_with_manifest(&support::component("forward"), &manifest_text);
+    fs::write(first_dir.join("plugin.wasm"), different_component).unwrap();
+    let plan = kernel
+        .assemble(
+            AssemblyRequest::new(["changed"])
+                .allow_start(InstanceCandidate::new("changed", first_ref)),
+        )
+        .unwrap();
+    let report = loading_failure(kernel.prepare_activation(plan).unwrap_err());
+    assert_eq!(report.failures.len(), 1);
+    assert!(matches!(
+        &report.failures[0].error,
+        ManagementError::PackageContentConflict { package } if package == &id
+    ));
+    assert_eq!(kernel.package(&id).unwrap().artifact(), artifact);
+}
+
+#[test]
+fn directory_package_ref_choices_are_local_non_persistent_and_require_directory_grant() {
+    let deployment = Deployment::new("dir-ref-choice");
+    let consumer_manifest = support::consumer_manifest("echo-consumer", false);
+    let echo_manifest = support::provider_manifest("echo");
+    let bytes = support::component("");
+    deployment.package("consumer", &consumer_manifest, &bytes);
+    deployment.package("echo-a", &echo_manifest, &bytes);
+    deployment.package("echo-b", &echo_manifest, &bytes);
+
+    let consumer_dir = deployment.0.join("consumer");
+    let echo_a_dir = deployment.0.join("echo-a");
+    let echo_b_dir = deployment.0.join("echo-b");
+    let consumer = PackageRef::read(&consumer_dir).unwrap();
+    let echo_a = PackageRef::read(&echo_a_dir).unwrap();
+    let echo_b = PackageRef::read(&echo_b_dir).unwrap();
+
+    // Unauthorized directory is rejected during assemble.
+    let restricted = Kernel::with_policy(
+        Limits::default(),
+        BehaviorPolicy::default()
+            .allow_package_directory(&consumer_dir)
+            .allow_dependency_start(),
+    )
+    .unwrap();
+    assert!(matches!(
+        restricted.assemble(
+            AssemblyRequest::new(["consumer"])
+                .allow_start(InstanceCandidate::new("consumer", consumer.clone()))
+                .allow_start(InstanceCandidate::new("echo-a", echo_a.clone())),
+        ),
+        Err(AssemblyError::Kernel(Error::BehaviorDenied { .. }))
+    ));
+
+    let kernel = Kernel::with_policy(
+        Limits::default(),
+        BehaviorPolicy::default()
+            .allow_package_directory(&consumer_dir)
+            .allow_package_directory(&echo_a_dir)
+            .allow_package_directory(&echo_b_dir)
+            .allow_dependency_start(),
+    )
+    .unwrap();
+    let request = |b: PackageRef| {
+        AssemblyRequest::new(["consumer"])
+            .allow_start(InstanceCandidate::new("consumer", consumer.clone()))
+            .allow_start(InstanceCandidate::new("echo-a", echo_a.clone()))
+            .allow_start(InstanceCandidate::new("echo-b", b))
+    };
+    let AssemblyError::AmbiguousProviders(questions) =
+        kernel.assemble(request(echo_b.clone())).unwrap_err()
+    else {
+        panic!("expected ambiguity between echo-a and echo-b");
+    };
+    let [question] = questions.as_slice() else {
+        panic!("expected one ambiguity");
+    };
+    let choice = question.choose("echo-b").unwrap();
+    assert!(choice.persistent_parts().is_none());
+
+    // Re-planning with the same snapshot matches the local choice.
+    let plan = kernel
+        .assemble(request(echo_b).with_provider_choices([choice.clone()]))
+        .unwrap();
+    let spec = plan
+        .starts()
+        .iter()
+        .find(|item| item.name == "consumer")
+        .unwrap();
+    assert_eq!(
+        spec.bindings["dep"].target,
+        BindingTarget::Batch("echo-b".into())
+    );
+    assert_eq!(spec.bindings["dep"].reason, BindingReason::ProviderChoice);
+
+    // Re-reading a fresh snapshot invalidates the previous local choice.
+    let fresh_echo_b = PackageRef::read(&echo_b_dir).unwrap();
+    assert!(matches!(
+        kernel.assemble(request(fresh_echo_b).with_provider_choices([choice])),
+        Err(AssemblyError::AmbiguousProviders(_))
+    ));
 }
