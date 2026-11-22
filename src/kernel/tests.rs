@@ -467,10 +467,10 @@ fn diagnostic_callbacks_observe_unlocked_state_during_queue_cleanup() {
     impl Probe {
         fn check(&self) {
             self.callbacks.fetch_add(1, Ordering::Relaxed);
-            if let Some(shared) = self.shared.upgrade() {
-                if shared.state.try_lock().is_err() {
-                    self.blocked.fetch_add(1, Ordering::Relaxed);
-                }
+            if let Some(shared) = self.shared.upgrade()
+                && shared.state.try_lock().is_err()
+            {
+                self.blocked.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

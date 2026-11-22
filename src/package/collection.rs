@@ -358,16 +358,16 @@ fn parse_digest(text: &str, path: &Path) -> Result<[u8; 32], CollectionError> {
         return Err(CollectionError::InvalidDigest(path.to_owned()));
     }
     let mut result = [0; 32];
-    for (output, pair) in result.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (output, &[high, low]) in result.iter_mut().zip(pairs) {
         let nibble = |byte: u8| match byte {
             b'0'..=b'9' => Some(byte - b'0'),
             b'a'..=b'f' => Some(byte - b'a' + 10),
             b'A'..=b'F' => Some(byte - b'A' + 10),
             _ => None,
         };
-        let high =
-            nibble(pair[0]).ok_or_else(|| CollectionError::InvalidDigest(path.to_owned()))?;
-        let low = nibble(pair[1]).ok_or_else(|| CollectionError::InvalidDigest(path.to_owned()))?;
+        let high = nibble(high).ok_or_else(|| CollectionError::InvalidDigest(path.to_owned()))?;
+        let low = nibble(low).ok_or_else(|| CollectionError::InvalidDigest(path.to_owned()))?;
         *output = (high << 4) | low;
     }
     Ok(result)

@@ -375,23 +375,23 @@ impl Kernel {
                                         continue;
                                     }
                                     let mut denied = None;
-                                    let mut matching = providers.iter().filter_map(|provider| {
+                                    let mut matching = providers.iter().filter(|provider| {
                                         if provider.start == Some(index)
                                             || !provider.manifest.provides_version(
                                                 &dependency.id,
                                                 &dependency.version,
                                             )
                                         {
-                                            return None;
+                                            return false;
                                         }
                                         if provider.start.is_some()
                                             && !may_start_dependencies
                                             && !seen_roots.contains(&provider.identity.name)
                                         {
                                             denied.get_or_insert(provider.identity.name.as_str());
-                                            return None;
+                                            return false;
                                         }
-                                        Some(provider)
+                                        true
                                     });
                                     let Some(first) = matching.next() else {
                                         if let Some(name) = denied {

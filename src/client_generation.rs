@@ -111,7 +111,7 @@ fn rust_identifier(name: &str) -> Option<Ident> {
     // syn's identifier keyword table predates the Rust 2024 `gen` keyword.
     if name != "gen"
         && let Ok(ident) = syn::parse_str::<Ident>(name)
-        && ident.to_string() == name
+        && ident == name
     {
         return Some(ident);
     }
@@ -120,7 +120,7 @@ fn rust_identifier(name: &str) -> Option<Ident> {
     let raw = format!("r#{name}");
     syn::parse_str::<Ident>(&raw)
         .ok()
-        .filter(|ident| ident.to_string() == raw)
+        .filter(|ident| *ident == raw)
 }
 
 #[cfg(test)]
