@@ -120,6 +120,7 @@ scripts/cargo-safe run --locked --example profiler
 | [`existing_provider`](examples/existing_provider.rs) | 用实例 ID 跨批次复用运行中的提供者；停止消费者后再调用原提供者 |
 | [`artifact_unload`](examples/artifact_unload.rs) | 区分停止实例与卸载制品；在同一 Kernel 里释放额度并注册另一份包 |
 | [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
+| [`build_plugin`](examples/build_plugin.rs) | 从 Cargo 插件项目构建 `wasm32-unknown-unknown` 产物并发布为目录包 |
 | [`packaging`](examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
 | [`plugins/`](examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
 | [`packages/`](examples/packages/) | 两个固定目录包及共同 `plugins.toml` 索引，正常运行的实际输入 |
@@ -549,7 +550,7 @@ kernel call --config runtime.toml --instance welcome \
 
 - `#[kernel_sdk::plugin] mod plugin` 的插件 id 和发布版本默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。普通 impl 导出的能力使用插件 id 和显式的 `api_version`；trait 导出的能力 id/协议版本仍由 interface 独立定义，`api_version` 不覆盖它们。
 - 存在实际启用的普通公开导出时，必须声明 `#[kernel_sdk::plugin(api_version = "1.0.0")]`，不回退到插件版本。多个普通导出 impl 共用这一版本；仅有 trait 导出或普通方法全部被 cfg 禁用时不要求填写，也允许为其他构建配置预置该参数。缺参、重复参数及非字符串参数在编译期报错，版本格式沿用清单解析时的 SemVer 校验。
-- `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段，例如 `uppercase: UppercaseClient`。字段名就是绑定名，字段同时作为依赖来源与实际可调用对象。普通字段以各自 `Default` 初始化，不要求 provider 或客户端实现 `Default`。
+- `#[provider]` 标记唯一的真实结构体；`#[require]` 标记客户端字段，例如 `uppercase: UppercaseClient`（必需依赖）或 `uppercase: Option<UppercaseClient>`（生成 `optional = true` 的可选依赖，未绑定时注入 `None`）。字段名就是绑定名，字段同时作为依赖来源与实际可调用对象。普通字段以各自 `Default` 初始化，不要求 provider 或客户端实现 `Default`。
 - `#[export] impl Provider` 仅导出其中的 `pub` 方法；私有方法、`pub(crate)` 方法、关联常量及未标记 impl 中的公开方法都不导出。多个导出普通 impl 合并到插件身份对应的同一能力下，所有公开方法都被 cfg 禁用时不声明该能力。同一能力内的方法不能重复，普通导出身份不能与 trait 导出身份重合；重复身份会导致生成清单被拒绝。
 - `#[export] impl Uppercase for UppercaseProvider` 直接导出真实 Rust trait 实现，不再嵌套命令模块、重复 provide 别名或 state 参数。签名和缺失/多余方法由 Rust 编译器约束；不同 trait 的同名方法以 UFCS 分发，不生成私有命令 trait。
 - 采用 provider 统一权限：所有导出命令都引用其全部依赖字段。客户端在 init 注入并持有到实例停止，缓存调用仍受核的当前命令授权与撤销检查；不推导任意方法体调用图。
@@ -626,7 +627,7 @@ mod plugin {
 **生成源码与 SDK**
 
 - 当前验证使用本仓库生成器与 `kernel-sdk 0.1.0`。首次 `cargo publish` 前，设计仍可调整，应以同一仓库修订确定源码组合；单独固定 `0.1.0` 不能区分未发布的修订，也不是运行时版本检查。
-- 生成源码直接依赖 `kernel_sdk::__private::Contract`、`ContractClient`。这些接口承担跨 crate 的源码协作，但首次发布前不因此冻结；有明确收益时可以重构，不为旧设计增加兼容层。
+- 生成源码直接依赖 `kernel_sdk::__private::Contract`、`ContractClient`（`#[plugin]` 的 `#[require]` 字段再通过 `__private::Dependency` 统一解析必填客户端与 `Option` 可选客户端）。这些接口承担跨 crate 的源码协作，但首次发布前不因此冻结；有明确收益时可以重构，不为旧设计增加兼容层。
 - 修改该边界时，须同步迁移 SDK、生成器、消费者、文档及真实客户端编译/调用验证。发布后的兼容策略另行明确，不承诺旧生成源码可直接用于任意新 SDK，也不新增运行时协商。
 
 **能力协议版本**
