@@ -30,7 +30,8 @@ pub(crate) fn validate_manifest_graph<B>(
             return Err(Error::DuplicateInstance(node.name.into()));
         }
     }
-    let mut dependencies = vec![BTreeSet::new(); nodes.len()];
+    let mut pending = vec![0usize; nodes.len()];
+    let mut consumers = vec![Vec::new(); nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         for alias in node.bindings.keys() {
             if !node.manifest.dependencies.contains_key(alias) {
@@ -57,7 +58,9 @@ pub(crate) fn validate_manifest_graph<B>(
                                 instance: node.name.into(),
                                 alias: alias.clone(),
                             })?;
-                    dependencies[index].insert(provider);
+                    // Count each alias once, including aliases bound to the same provider.
+                    pending[index] += 1;
+                    consumers[provider].push(index);
                     nodes[provider]
                         .manifest
                         .provides_capability(&dependency.capability())
@@ -69,20 +72,24 @@ pub(crate) fn validate_manifest_graph<B>(
         }
     }
     let mut order = Vec::with_capacity(nodes.len());
-    let mut remaining: BTreeSet<_> = (0..nodes.len()).collect();
-    while let Some(index) = remaining.iter().copied().find(|index| {
-        dependencies[*index]
-            .iter()
-            .all(|provider| !remaining.contains(provider))
-    }) {
-        remaining.remove(&index);
+    // Break ties by input index, including consumers that have just become ready.
+    let mut ready: BTreeSet<_> = (0..nodes.len()).filter(|&i| pending[i] == 0).collect();
+    while let Some(index) = ready.pop_first() {
         order.push(index);
+        for &consumer in &consumers[index] {
+            pending[consumer] -= 1;
+            if pending[consumer] == 0 {
+                ready.insert(consumer);
+            }
+        }
     }
-    if !remaining.is_empty() {
+    if order.len() != nodes.len() {
         return Err(Error::Cycle(
-            remaining
+            nodes
                 .iter()
-                .map(|index| nodes[*index].name.into())
+                .enumerate()
+                .filter(|(i, _)| pending[*i] != 0)
+                .map(|(_, node)| node.name.into())
                 .collect(),
         ));
     }

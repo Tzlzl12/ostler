@@ -214,6 +214,30 @@ fn multihop_stamp_reaches_middle_and_leaf_with_dependency_first_plan() {
 }
 
 #[test]
+fn newly_ready_consumer_precedes_later_independent_candidate() {
+    let mut k = kernel();
+    let bytes = component("");
+    let consumer = k.install(caller("consumer", "echo"), &bytes).unwrap();
+    let provider = k.install(provider_manifest("provider"), &bytes).unwrap();
+
+    let plan = k
+        .assemble(
+            AssemblyRequest::new(["consumer", "independent"])
+                .allow_start(
+                    spec("consumer", consumer).bind("dep", BindingTarget::Batch("provider".into())),
+                )
+                .allow_start(spec("provider", provider))
+                .allow_start(spec("independent", provider)),
+        )
+        .unwrap();
+
+    assert_eq!(
+        plan.initialization_order(),
+        ["provider", "consumer", "independent"]
+    );
+}
+
+#[test]
 fn shared_provider_starts_once_and_ids_follow_allow_start_not_topology() {
     let mut k = kernel();
     let shared = k
@@ -889,6 +913,33 @@ fn automatic_selection_excludes_self_and_explicit_self_bind_is_a_cycle() {
     );
     assert!(absent(&k, "loop"));
     assert!(absent(&k, "selfish"));
+}
+
+#[test]
+fn cycle_reports_blocked_nodes_in_candidate_order() {
+    let mut k = kernel();
+    let bytes = component("");
+    let dependent = k
+        .install(consumer_manifest("dependent", false), &bytes)
+        .unwrap();
+    let independent = k.install(provider_manifest("independent"), &bytes).unwrap();
+
+    let error = k
+        .assemble(
+            AssemblyRequest::new(["blocked", "independent"])
+                .allow_start(
+                    spec("blocked", dependent).bind("dep", BindingTarget::Batch("a".into())),
+                )
+                .allow_start(spec("a", dependent).bind("dep", BindingTarget::Batch("b".into())))
+                .allow_start(spec("independent", independent))
+                .allow_start(spec("b", dependent).bind("dep", BindingTarget::Batch("a".into()))),
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        AssemblyError::Kernel(Error::Cycle(vec!["blocked".into(), "a".into(), "b".into()]))
+    );
 }
 
 #[test]
