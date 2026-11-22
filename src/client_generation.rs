@@ -53,6 +53,8 @@ pub fn generate_guest_client(
         rust_identifier(client_name).ok_or_else(|| ClientGenerationError::InvalidClientName {
             name: client_name.to_owned(),
         })?;
+    // The generated tuple constructor and parameter share the value namespace.
+    let handle = if client == "__client" { quote!(__handle) } else { quote!(__client) };
     let mut methods = Vec::with_capacity(provided.commands.len());
     for method in provided.commands.keys() {
         let name =
@@ -88,14 +90,8 @@ pub fn generate_guest_client(
         }
 
         impl ::kernel_sdk::__private::ContractClient for #client {
-            fn __resolve(
-                alias: &::core::primitive::str,
-            ) -> ::core::result::Result<Self, ::kernel_sdk::CallError> {
-                ::kernel_sdk::Client::resolve(alias)?
-                    .map(Self)
-                    .ok_or_else(|| ::kernel_sdk::CallError::NotBound(
-                        ::std::string::String::from(alias),
-                    ))
+            fn __from_client(#handle: ::kernel_sdk::Client) -> Self {
+                Self(#handle)
             }
         }
     };

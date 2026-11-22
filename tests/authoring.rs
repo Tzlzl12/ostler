@@ -303,15 +303,27 @@ lto = "fat"
         assert_eq!(kernel.snapshot(id).unwrap().resource_handles, 0);
     }
 
-    // Incremental Rust changes update every command's shared dependency set.
-    let changed = SOURCE.replace(
-        "#[require] shared: crate::RawClient,",
-        "#[require] shared: crate::RawClient, #[require] extra: example_contracts::UppercaseClient,",
-    );
+    // Incremental Rust changes update every command's shared dependency set,
+    // including optional interface clients resolved through std::option::Option.
+    let changed = SOURCE
+        .replace(
+            "#[require] shared: crate::RawClient,",
+            "#[require] shared: crate::RawClient, #[require] extra: std::option::Option<example_contracts::UppercaseClient>,",
+        )
+        .replace(
+            "let mut result = self.first.convert(payload)?;",
+            "let mut result = self.first.convert(payload)?; if let Some(extra) = self.extra.as_mut() { result.push(b'+'); result.extend(extra.convert(payload)?); }",
+        );
     fs::write(&source, changed).unwrap();
     success(cargo(&project, &build, &["build", "--locked", "--release"]));
-    let updated = Manifest::from_wasm(&fs::read(&wasm).unwrap()).unwrap();
+    let updated_core = fs::read(&wasm).unwrap();
+    let updated = Manifest::from_wasm(&updated_core).unwrap();
     assert_eq!(updated.dependencies.len(), 4);
+    assert!(!updated.dependencies["first"].optional);
+    assert!(!updated.dependencies["second"].optional);
+    assert!(!updated.dependencies["shared"].optional);
+    assert!(updated.dependencies["extra"].optional);
+    assert_eq!(updated.dependencies["extra"].id, "example:uppercase");
     for capability in ["test:left", "test:right", "author-contract-test"] {
         assert_eq!(
             updated.provides[capability].commands["run"].dependencies,
@@ -319,6 +331,64 @@ lto = "fat"
         );
     }
     assert!(!project.join("plugin.toml").exists());
+    let updated_artifact = kernel
+        .install(updated, &component(&updated_core))
+        .unwrap();
+    let provider_id = block_on(async {
+        let op = kernel
+            .activate(vec![InstanceSpec::new("opt-provider", provider)])
+            .unwrap();
+        futures::join!(kernel.drive(), op.wait()).1
+    })
+    .unwrap()[0];
+    let unbound_id = block_on(async {
+        let op = kernel
+            .activate(vec![
+                InstanceSpec::new("opt-unbound", updated_artifact)
+                    .bind("first", BindingTarget::Existing(provider_id))
+                    .bind("second", BindingTarget::Existing(provider_id))
+                    .bind("shared", BindingTarget::Existing(provider_id)),
+            ])
+            .unwrap();
+        futures::join!(kernel.drive(), op.wait()).1
+    })
+    .unwrap()[0];
+    assert_eq!(kernel.snapshot(unbound_id).unwrap().resource_handles, 3);
+    let handle = kernel.capability(unbound_id, "author-contract-test").unwrap();
+    let response = block_on(async {
+        let op = kernel.submit(&handle, "run", b"Ada".to_vec()).unwrap();
+        futures::join!(kernel.drive(), op.wait()).1
+    })
+    .unwrap();
+    assert_eq!(response, b"ADA:1:1");
+    let stop = kernel.stop(unbound_id).unwrap();
+    block_on(async { futures::join!(kernel.drive(), stop.wait()).1 }).unwrap();
+
+    let bound_id = block_on(async {
+        let op = kernel
+            .activate(vec![
+                InstanceSpec::new("opt-bound", updated_artifact)
+                    .bind("first", BindingTarget::Existing(provider_id))
+                    .bind("second", BindingTarget::Existing(provider_id))
+                    .bind("shared", BindingTarget::Existing(provider_id))
+                    .bind("extra", BindingTarget::Existing(provider_id)),
+            ])
+            .unwrap();
+        futures::join!(kernel.drive(), op.wait()).1
+    })
+    .unwrap()[0];
+    assert_eq!(kernel.snapshot(bound_id).unwrap().resource_handles, 4);
+    let handle = kernel.capability(bound_id, "author-contract-test").unwrap();
+    let response = block_on(async {
+        let op = kernel.submit(&handle, "run", b"Ada".to_vec()).unwrap();
+        futures::join!(kernel.drive(), op.wait()).1
+    })
+    .unwrap();
+    assert_eq!(response, b"ADA:2+ADA:3:1");
+    for id in [bound_id, provider_id] {
+        let stop = kernel.stop(id).unwrap();
+        block_on(async { futures::join!(kernel.drive(), stop.wait()).1 }).unwrap();
+    }
 
     // Plugin identity and release overrides do not change either API version.
     for (attribute, id, version) in [
@@ -404,6 +474,13 @@ lto = "fat"
         (SOURCE.replace("api_version=\"4.5.6\"", "api_version=123"), "expected string literal"),
         (disabled_source.replace("#[cfg(any())]", "#[cfg(all())]"), "api_version is required"),
         (SOURCE.replace("#[require] first:", "first:"), "Default"),
+        (
+            SOURCE.replace(
+                "#[require] first: example_contracts::UppercaseClient,",
+                "#[require] first: Option<Option<example_contracts::UppercaseClient>>,",
+            ),
+            "not satisfied",
+        ),
         (SOURCE.replacen("fn run(&mut self", "fn missing(&mut self", 1), "not all trait items implemented"),
         ("#[kernel_sdk::plugin] mod missing { struct State; }".to_owned(), "exactly one #[provider]"),
         (SOURCE.replace("#[provider]", ""), "#[require] belongs on a field"),

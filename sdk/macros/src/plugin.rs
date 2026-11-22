@@ -330,11 +330,15 @@ fn generate(
         let header = format!("\n[dependencies.{}]\nid = ", quoted(&field.alias));
         let ty = &field.ty;
         parts.push(quote!(#(#conditions)* #header));
-        parts.push(quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Contract>::ID_TOML));
+        parts.push(quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Dependency>::ID_TOML));
         parts.push(quote!(#(#conditions)* "\nversion = "));
-        parts
-            .push(quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Contract>::VERSION_TOML));
+        parts.push(
+            quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Dependency>::VERSION_TOML),
+        );
         parts.push(quote!(#(#conditions)* "\n"));
+        parts.push(
+            quote!(#(#conditions)* <#ty as ::kernel_sdk::__private::Dependency>::OPTIONAL_TOML),
+        );
     }
     let mut dispatch = Vec::new();
     let mut provider_checks = Vec::new();
@@ -452,7 +456,7 @@ fn generate(
             let alias = &field.alias;
             let span = name.span();
             let init = quote_spanned! {span=>
-                #name: <#ty as ::kernel_sdk::__private::ContractClient>::__resolve(#alias)?
+                #name: <#ty as ::kernel_sdk::__private::Dependency>::__resolve(#alias)?
             };
             inits.push(quote!(#(#conditions)* #init));
         }

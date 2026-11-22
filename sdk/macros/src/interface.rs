@@ -96,9 +96,8 @@ pub(super) fn expand(args: TokenStream, input: TokenStream) -> syn::Result<Token
         }
         #(#outer_cfg)*
         impl ::kernel_sdk::__private::ContractClient for #client {
-            fn __resolve(alias: &str) -> ::core::result::Result<Self, ::kernel_sdk::CallError> {
-                ::kernel_sdk::Client::resolve(alias)?
-                    .map(Self).ok_or_else(|| ::kernel_sdk::CallError::NotBound(alias.into()))
+            fn __from_client(client: ::kernel_sdk::Client) -> Self {
+                Self(client)
             }
         }
     })
