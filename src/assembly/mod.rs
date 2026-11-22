@@ -197,11 +197,24 @@ pub enum AssemblyError {
     DuplicateRoot(String),
     #[error("root is not allowed to start: {0}")]
     RootNotAllowed(String),
+    #[error("{instance} does not declare dependency {alias} bound to {target:?}")]
+    UndeclaredBinding {
+        instance: String,
+        alias: String,
+        target: BindingTarget,
+    },
     #[error("target {target:?} is not allowed for {instance}.{alias}")]
     TargetNotAllowed {
         instance: String,
         alias: String,
         target: BindingTarget,
+    },
+    #[error("target {target:?} does not provide {capability:?} required by {instance}.{alias}")]
+    IncompatibleBinding {
+        instance: String,
+        alias: String,
+        target: BindingTarget,
+        capability: Box<CapabilityDecl>,
     },
     #[error("no eligible provider for {instance}.{alias}: {capability:?}")]
     MissingProvider {
@@ -298,7 +311,11 @@ impl Kernel {
                             .manifest
                             .dependencies
                             .get(alias)
-                            .ok_or_else(|| Error::NotBound(alias.clone()))?;
+                            .ok_or_else(|| AssemblyError::UndeclaredBinding {
+                                instance: spec.name.clone(),
+                                alias: alias.clone(),
+                                target: target.clone(),
+                            })?;
                         let provider = providers
                             .iter()
                             .find(|provider| &provider.identity.target == target)
@@ -309,9 +326,14 @@ impl Kernel {
                             })?;
                         if !provider
                             .manifest
-                            .provides_capability(&dependency.capability())
+                            .provides_version(&dependency.id, &dependency.version)
                         {
-                            return Err(Error::Incompatible(dependency.id.clone()).into());
+                            return Err(AssemblyError::IncompatibleBinding {
+                                instance: spec.name.clone(),
+                                alias: alias.clone(),
+                                target: target.clone(),
+                                capability: Box::new(dependency.capability()),
+                            });
                         }
                     }
                 }

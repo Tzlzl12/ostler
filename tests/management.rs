@@ -858,8 +858,9 @@ fn only_allowlisted_candidates_run_and_bad_targets_do_not_fall_back() {
 
     let no_fallback = config(
         &[],
-        &["caller"],
+        &["first", "caller"],
         vec![
+            candidate("first", "pkg.caller", "1.0.0", &[("dep", "good")]),
             candidate("caller", "pkg.caller", "1.0.0", &[("dep", "odd")]),
             candidate("odd", "pkg.odd", "1.0.0", &[]),
             candidate("good", "pkg.good", "1.0.0", &[]),
@@ -867,9 +868,15 @@ fn only_allowlisted_candidates_run_and_bad_targets_do_not_fall_back() {
         &[],
     );
     match expect_err(plan_from_config(&host, &no_fallback)) {
-        ManagementError::Assembly(AssemblyError::Kernel(Error::Incompatible(name))) => {
-            assert_eq!(name, "echo");
-        }
+        ManagementError::Assembly(error) => assert_eq!(
+            error,
+            AssemblyError::IncompatibleBinding {
+                instance: "caller".into(),
+                alias: "dep".into(),
+                target: BindingTarget::Batch("odd".into()),
+                capability: Box::new(support::cap("echo", "1.0.0")),
+            }
+        ),
         other => panic!("expected incompatible override, got {other:?}"),
     }
 

@@ -660,7 +660,12 @@ fn invalid_explicit_target_does_not_fall_back_to_the_eligible_candidate() {
         .unwrap_err();
     assert_eq!(
         incompatible,
-        AssemblyError::Kernel(Error::Incompatible("echo".into()))
+        AssemblyError::IncompatibleBinding {
+            instance: "consumer".into(),
+            alias: "dep".into(),
+            target: BindingTarget::Batch("newer".into()),
+            capability: Box::new(cap("echo", "1.0.0")),
+        }
     );
     assert!(absent(&k, "consumer"));
     assert!(absent(&k, "real"));
@@ -689,7 +694,11 @@ fn undeclared_override_on_an_unselected_candidate_rejects_the_request() {
         .unwrap_err();
     assert_eq!(
         error,
-        AssemblyError::Kernel(Error::NotBound("ghost".into()))
+        AssemblyError::UndeclaredBinding {
+            instance: "spare".into(),
+            alias: "ghost".into(),
+            target: BindingTarget::Batch("root".into()),
+        }
     );
     assert!(k.instances().is_empty());
 }
@@ -812,7 +821,12 @@ fn explicit_optional_is_included_and_bad_override_does_not_fall_back() {
         .unwrap_err();
     assert_eq!(
         mismatch,
-        AssemblyError::Kernel(Error::Incompatible("echo".into()))
+        AssemblyError::IncompatibleBinding {
+            instance: "mismatch".into(),
+            alias: "dep".into(),
+            target: BindingTarget::Batch("wrong".into()),
+            capability: Box::new(cap("echo", "1.0.0")),
+        }
     );
     assert!(absent(&k, "mismatch"));
     assert!(absent(&k, "wrong"));
