@@ -2,11 +2,11 @@
 
 2026-11-21，Astra 提请共同评审。范围是宿主从发现包、选择依赖到停止实例的这条调用链。本文不是实施清单：**一个场景值得注意，不等于库缺了功能。** 关联：[十五项原始方向](../records/omp/discussions/2026-11-17-library-improvement-list.md)、[上一轮架构评审 §5](2026-11-21-architecture-review.md#五release-实测对照与场景回应2026-11-21)。
 
-## A. 已确认的缺口：请优先裁决
+## A. B01 显式绑定诊断（已交付）
 
-**B01 · 指定了错误的绑定，宿主能否指出该改哪条配置？** 同样是 `consumer.bindings.dep = "newer"`，如果 `newer` 不在允许列表，库已经返回消费者、别名和目标；如果 `newer` 在列表里但只提供 `echo@2`，消费者要求 `echo@1`，错误却只剩 `Incompatible("echo")`。若写的是消费者从未声明的别名，则只剩 `NotBound(alias)`。配置里有多个消费者时，前端不能仅凭错误定位绑定。[两个现有用例](../tests/assembly.rs#L604)在前序核对中已实跑。
+`AssemblyError::UndeclaredBinding` 和 `AssemblyError::IncompatibleBinding` 都提供消费者实例、依赖别名和指定目标。目标不兼容时，错误还提供所需能力的 ID 和精确版本。[实现](../src/assembly/mod.rs#L201)、[交付报告](../records/omp/reports/2026-11-21-explicit-binding-errors-report.md)
 
-建议讨论**是否补齐这两种装配错误的上下文**，不动选择算法。验收问题：前端只匹配结构化数据，能否指出消费者、别名、指定目标，区分“别名未声明”和“目标不提供所需能力/版本”？前一种没有所需能力，不应编造。继续严格拒绝，不默默换目标；低层运行时的 `NotBound` 不必跟着改。
+2026-11-22 补齐 TOML 入口验证。两个消费者指向同一提供者，`c1.bindings.dep` 正确，`c2.bindings.typo` 拼错。宿主可以从结构化错误直接读到 `c2`、`typo` 和 `provider`。提交 `7071f2d5` 的管理层测试共 22 项通过。[TOML 回归用例](../tests/management.rs#L805)
 
 ## B. 已有保护：保留这些行为，除非有反例
 
