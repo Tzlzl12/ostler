@@ -23,6 +23,10 @@ required-features = ["packaging"]
 name = "packaging"
 required-features = ["packaging"]
 
+[[example]]
+name = "build_plugin"
+required-features = ["packaging"]
+
 [dependencies]
 async-lock = "3.4.2"
 event-listener = "5.4.2"
@@ -50,6 +54,7 @@ rustix = { version = "1.1.6", optional = true, features = ["fs"] }
 windows-sys = { version = "0.61.2", optional = true, features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [dev-dependencies]
+serde_json = "1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry"] }
 wasm-encoder = "=0.263.0"
 wit-component = "=0.263.0"

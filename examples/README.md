@@ -199,6 +199,21 @@ scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
 
 默认最多 64 条活动记录、最近 256 条完成记录，解释前检查 dropped/evicted。历时包括宿主暂停推进和嵌套等待，不是 CPU 时间；父子阶段不能相加。parent 是包含关系，cause（submitted_by）是提交来源。完整边界见[主 README](../README.md#可选的生命周期观测原型)。
 
+## 从 Cargo 项目构建并发布一个插件
+
+[`build_plugin.rs`](build_plugin.rs) 接收 Cargo 清单路径、工作区内的包名和一个新交付目录。选中的 Rust 插件需要依赖 `kernel-sdk`，并在 `[lib]` 中声明 `crate-type = ["cdylib"]`。
+
+```sh
+rustup target add wasm32-unknown-unknown
+scripts/cargo-safe run --locked --features packaging --example build_plugin -- examples/plugins/Cargo.toml example-uppercase target/uppercase-package
+scripts/cargo-safe run --locked --example minimal -- target/uppercase-package
+# stdout: HELLO
+```
+
+工具从传入清单所在目录用 Cargo 构建 `wasm32-unknown-unknown` 的 release 库，从 Cargo 的构建消息选取该包的 Wasm 产物，再用 `PluginPackager` 发布 `plugin.toml` 和 `plugin.wasm`。插件项目的 Cargo 配置和锁文件按通常规则生效，外层命令的 `--locked` 只约束作者工具自身的构建。
+
+Cargo 的诊断写到 stderr，发布成功后 stdout 输出带引号的包目录。编译失败时不会发布包，交付目录已存在时返回错误并保留原内容。Cargo 的编译中间产物仍由项目自己的构建目录管理。
+
 ## 单包发布：配置、结果与拒绝覆盖
 
 阅读 [`packaging.rs`](packaging.rs)，只看一个真实 core 如何成为目录包，不创建 Kernel、不生成集合索引，也不启动插件：
