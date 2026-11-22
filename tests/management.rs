@@ -802,6 +802,59 @@ fn runtime_config_is_strict_and_collection_paths_follow_the_file() {
 }
 
 #[test]
+fn toml_binding_typo_identifies_the_consumer_alias_and_target() {
+    let root = scratch("toml-binding-typo");
+    let provider = root.join("provider");
+    let consumer = root.join("consumer");
+    write_package(
+        &provider,
+        &provider_toml("pkg.provider", "1.0.0"),
+        &component(""),
+    );
+    write_package(
+        &consumer,
+        &consumer_toml("pkg.consumer", "1.0.0"),
+        &component("forward"),
+    );
+    let mut host = new_kernel();
+    host.register(&provider).unwrap();
+    host.register(&consumer).unwrap();
+
+    let config = RuntimeConfig::parse(
+        r#"
+roots = ["c1", "c2"]
+
+[[instances]]
+name = "c1"
+package = { id = "pkg.consumer", version = "1.0.0" }
+bindings = { dep = "provider" }
+
+[[instances]]
+name = "c2"
+package = { id = "pkg.consumer", version = "1.0.0" }
+bindings = { typo = "provider" }
+
+[[instances]]
+name = "provider"
+package = { id = "pkg.provider", version = "1.0.0" }
+"#,
+    )
+    .unwrap();
+
+    match expect_err(plan_from_config(&host, &config)) {
+        ManagementError::Assembly(error) => assert_eq!(
+            error,
+            AssemblyError::UndeclaredBinding {
+                instance: "c2".into(),
+                alias: "typo".into(),
+                target: BindingTarget::Batch("provider".into()),
+            }
+        ),
+        other => panic!("expected undeclared binding, got {other:?}"),
+    }
+}
+
+#[test]
 fn only_allowlisted_candidates_run_and_bad_targets_do_not_fall_back() {
     let root = scratch("allowlist");
     let good = root.join("good");
