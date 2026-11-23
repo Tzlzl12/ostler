@@ -197,7 +197,7 @@ impl Kernel {
 }
 
 impl Shared {
-    pub(crate) fn check_size(&self, actual: usize, limit: usize) -> Result<()> {
+    pub(crate) fn check_size(actual: usize, limit: usize) -> Result<()> {
         if actual > limit {
             Err(Error::PayloadTooLarge { limit, actual })
         } else {
@@ -206,8 +206,8 @@ impl Shared {
     }
 
     fn check_request(&self, method: &str, payload: &[u8]) -> Result<()> {
-        self.check_size(method.len(), self.limits.max_method_bytes)?;
-        self.check_size(payload.len(), self.limits.max_payload_bytes)
+        Self::check_size(method.len(), self.limits.max_method_bytes)?;
+        Self::check_size(payload.len(), self.limits.max_payload_bytes)
     }
 
     /// Call may use only aliases listed by that command. Init and Stop keep the
@@ -316,9 +316,9 @@ impl Shared {
             Backend::Host(provider) => self.invoke_host(id, provider.as_mut(), context, invocation),
         };
         let result = match &result {
-            Ok(bytes) | Err(Error::Application(bytes)) => self
-                .check_size(bytes.len(), self.limits.max_payload_bytes)
-                .and(result),
+            Ok(bytes) | Err(Error::Application(bytes)) => {
+                Self::check_size(bytes.len(), self.limits.max_payload_bytes).and(result)
+            }
             _ => result,
         };
         if let Some(entry) = self.state().instances.get_mut(&id) {

@@ -150,7 +150,7 @@ impl Guest {
         let result = result.map_err(|e| runtime_fault(owner, e))?;
         self.store.data().context.check_deadline()?;
         if let Err(CallError::Fault(message) | CallError::NotBound(message)) = &result {
-            shared.check_size(message.len(), shared.limits.max_payload_bytes)?;
+            Shared::check_size(message.len(), shared.limits.max_payload_bytes)?;
         }
         result.map_err(from_wire)
     }
@@ -162,7 +162,7 @@ impl Host for HostState {
     ) -> wasmtime::Result<std::result::Result<Option<Resource<CapabilityLease>>, CallError>> {
         let result = (|| {
             let shared = self.shared.upgrade().ok_or(Error::Revoked)?;
-            shared.check_size(alias.len(), MAX_NAME_BYTES)?;
+            Shared::check_size(alias.len(), MAX_NAME_BYTES)?;
             self.context.check_deadline()?;
             let Some(target) = shared.resolve(self.owner, &self.scope, &alias)? else {
                 return Ok(None);

@@ -29,7 +29,7 @@ mod lifecycle;
 mod slot;
 mod state;
 
-pub use artifact::ArtifactId;
+pub use artifact::{ArtifactCompiler, ArtifactId, CompiledArtifact};
 pub use calls::CapabilityHandle;
 pub use host::HostProvider;
 pub(crate) use calls::{CallContext, InvocationScope, Target};
