@@ -77,9 +77,15 @@ pub(crate) struct State {
     pub(super) history: VecDeque<InstanceId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InstanceOrigin {
+    Wasm(ArtifactId),
+    Host,
+}
+
 pub(super) struct Entry {
     pub(super) name: String,
-    pub(super) artifact: ArtifactId,
+    pub(super) origin: InstanceOrigin,
     pub(super) manifest: Manifest,
     pub(super) slot: Slot,
     pub(super) bindings: BTreeMap<String, Option<Target>>,

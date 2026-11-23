@@ -1,4 +1,4 @@
-//! Exclusive guest ownership and notification-based idle draining.
+//! Exclusive instance ownership and notification-based idle draining.
 
 use std::{
     ops::{Deref, DerefMut},
@@ -8,40 +8,45 @@ use std::{
 use async_lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use event_listener::Event;
 
-use super::state::Shared;
+use super::{HostProvider, state::Shared};
 use crate::component::Guest;
 
-pub(super) type Slot = Arc<GuestSlot>;
+pub(super) enum Backend {
+    Wasm(Guest),
+    Host(Box<dyn HostProvider>),
+}
 
-/// Couples exclusive guest ownership to progress notification, not admission.
+pub(super) type Slot = Arc<ExecutionSlot>;
+
+/// Couples exclusive instance ownership to progress notification, not admission.
 /// Notify only after unlocking: an awakened waiter must be able to retry.
-pub(super) struct GuestSlot {
-    guest: AsyncMutex<Option<Guest>>,
+pub(super) struct ExecutionSlot {
+    backend: AsyncMutex<Option<Backend>>,
     changed: Arc<Event>,
 }
 
-pub(super) struct GuestGuard<'a> {
-    guard: Option<AsyncMutexGuard<'a, Option<Guest>>>,
+pub(super) struct ExecutionGuard<'a> {
+    guard: Option<AsyncMutexGuard<'a, Option<Backend>>>,
     changed: &'a Event,
 }
 
-impl GuestSlot {
-    pub(super) fn new(changed: Arc<Event>) -> Self {
+impl ExecutionSlot {
+    pub(super) fn new(changed: Arc<Event>, backend: Option<Backend>) -> Self {
         Self {
-            guest: AsyncMutex::new(None),
+            backend: AsyncMutex::new(backend),
             changed,
         }
     }
 
-    pub(super) async fn lock(&self) -> GuestGuard<'_> {
-        GuestGuard {
-            guard: Some(self.guest.lock().await),
+    pub(super) async fn lock(&self) -> ExecutionGuard<'_> {
+        ExecutionGuard {
+            guard: Some(self.backend.lock().await),
             changed: &self.changed,
         }
     }
 
-    pub(super) fn try_lock(&self) -> Option<GuestGuard<'_>> {
-        self.guest.try_lock().map(|guard| GuestGuard {
+    pub(super) fn try_lock(&self) -> Option<ExecutionGuard<'_>> {
+        self.backend.try_lock().map(|guard| ExecutionGuard {
             guard: Some(guard),
             changed: &self.changed,
         })
@@ -49,25 +54,25 @@ impl GuestSlot {
 
     pub(super) fn is_idle(&self) -> bool {
         // A read-only drain probe must not notify its own progress listener.
-        self.guest.try_lock().is_some()
+        self.backend.try_lock().is_some()
     }
 }
 
-impl Deref for GuestGuard<'_> {
-    type Target = Option<Guest>;
+impl Deref for ExecutionGuard<'_> {
+    type Target = Option<Backend>;
 
     fn deref(&self) -> &Self::Target {
-        self.guard.as_deref().expect("live guest guard")
+        self.guard.as_deref().expect("live execution guard")
     }
 }
 
-impl DerefMut for GuestGuard<'_> {
+impl DerefMut for ExecutionGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard.as_deref_mut().expect("live guest guard")
+        self.guard.as_deref_mut().expect("live execution guard")
     }
 }
 
-impl Drop for GuestGuard<'_> {
+impl Drop for ExecutionGuard<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
         self.changed.notify(usize::MAX);

@@ -34,7 +34,8 @@ pub use client_generation::{ClientGenerationError, generate_guest_client};
 pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
 pub use error::{ActivationInstance, ActivationSite, CleanupFailure, Error, FaultKind, ManagementError, Result};
 pub use kernel::{
-    ArtifactId, CapabilityHandle, InstanceId, InstanceSnapshot, Kernel, Phase, Termination,
+    ArtifactId, CapabilityHandle, HostProvider, InstanceId, InstanceSnapshot, Kernel, Phase,
+    Termination,
 };
 pub use limits::{LimitAllowance, LimitOverrides, Limits};
 pub use manifest::{

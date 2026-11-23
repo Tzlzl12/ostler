@@ -20,8 +20,8 @@ use super::{
     artifact::ArtifactId,
     calls::{InvocationScope, Request, Target},
     lifecycle::Reservation,
-    slot::GuestSlot,
-    state::{Entry, InstanceId, Phase},
+    slot::ExecutionSlot,
+    state::{Entry, InstanceId, InstanceOrigin, Phase},
 };
 use crate::{
     CancelResult, Error, Limits, Manifest, Result,
@@ -79,14 +79,14 @@ fn running(kernel: &Kernel, name: &str) -> InstanceId {
         id,
         Entry {
             name: name.into(),
-            artifact,
+            origin: InstanceOrigin::Wasm(artifact),
             manifest: Manifest {
                 id: name.into(),
                 version: Version::new(0, 1, 0),
                 provides: BTreeMap::new(),
                 dependencies: BTreeMap::new(),
             },
-            slot: Arc::new(GuestSlot::new(changed)),
+            slot: Arc::new(ExecutionSlot::new(changed, None)),
             bindings: BTreeMap::new(),
             phase: Phase::Running,
             batch: 0,
@@ -102,7 +102,7 @@ fn running(kernel: &Kernel, name: &str) -> InstanceId {
     id
 }
 
-fn slot(kernel: &Kernel, id: InstanceId) -> Arc<GuestSlot> {
+fn slot(kernel: &Kernel, id: InstanceId) -> Arc<ExecutionSlot> {
     kernel.shared.state().instances[&id].slot.clone()
 }
 

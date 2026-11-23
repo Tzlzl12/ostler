@@ -24,12 +24,14 @@ use crate::{
 
 mod artifact;
 mod calls;
+mod host;
 mod lifecycle;
 mod slot;
 mod state;
 
 pub use artifact::ArtifactId;
 pub use calls::CapabilityHandle;
+pub use host::HostProvider;
 pub(crate) use calls::{CallContext, InvocationScope, Target};
 pub(crate) use state::Shared;
 use state::State;

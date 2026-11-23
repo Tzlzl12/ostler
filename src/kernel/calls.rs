@@ -14,12 +14,12 @@ use futures_lite::future::yield_now;
 
 use super::{
     Kernel,
-    slot::Slot,
+    slot::{Backend, Slot},
     state::{InstanceId, Phase, Shared},
 };
 use crate::{
     Error, Limits, Operation, Result,
-    component::{Guest, Invocation},
+    component::Invocation,
     observation::StageGuard,
     operation::Completion,
 };
@@ -280,7 +280,7 @@ impl Shared {
             let slot = self.admission(&target, &context)?;
             let mut guard = slot.try_lock().ok_or(Error::Busy)?;
             context.chain.push(target.instance);
-            self.run_guest(
+            self.run_instance(
                 target.instance,
                 &mut guard,
                 context,
@@ -295,11 +295,11 @@ impl Shared {
         .boxed()
     }
 
-    pub(super) async fn run_guest(
-        self: &Arc<Self>, id: InstanceId, slot: &mut Option<Guest>, context: CallContext,
+    pub(super) async fn run_instance(
+        self: &Arc<Self>, id: InstanceId, slot: &mut Option<Backend>, context: CallContext,
         invocation: Invocation,
     ) -> Result<Vec<u8>> {
-        let guest = slot.as_mut().ok_or(Error::Revoked)?;
+        let backend = slot.as_mut().ok_or(Error::Revoked)?;
         {
             let mut state = self.state();
             let entry = state.instances.get_mut(&id).ok_or(Error::Revoked)?;
@@ -311,7 +311,16 @@ impl Shared {
             }
             entry.in_flight = true;
         }
-        let result = guest.invoke(context, invocation).await;
+        let result = match backend {
+            Backend::Wasm(guest) => guest.invoke(context, invocation).await,
+            Backend::Host(provider) => self.invoke_host(id, provider.as_mut(), context, invocation),
+        };
+        let result = match &result {
+            Ok(bytes) | Err(Error::Application(bytes)) => self
+                .check_size(bytes.len(), self.limits.max_payload_bytes)
+                .and(result),
+            _ => result,
+        };
         if let Some(entry) = self.state().instances.get_mut(&id) {
             entry.in_flight = false;
         }
@@ -395,7 +404,7 @@ impl Shared {
             };
             let result = request
                 .call
-                .instrument(self.run_guest(
+                .instrument(self.run_instance(
                     id,
                     &mut guard,
                     context,

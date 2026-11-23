@@ -11,8 +11,8 @@ use super::{
     Kernel,
     artifact::ArtifactId,
     calls::{CallContext, Target},
-    slot::GuestSlot,
-    state::{Entry, Phase, Shared, State},
+    slot::{Backend, ExecutionSlot},
+    state::{Entry, InstanceOrigin, Phase, Shared, State},
 };
 use crate::{
     ActivationInstance, ActivationSite, BindingTarget, CleanupFailure, Error, InstanceId,
@@ -160,9 +160,9 @@ async fn activate(
                 plan.id,
                 Entry {
                     name: plan.name.clone(),
-                    artifact: plan.artifact_id,
+                    origin: InstanceOrigin::Wasm(plan.artifact_id),
                     manifest,
-                    slot: Arc::new(GuestSlot::new(shared.changed.clone())),
+                    slot: Arc::new(ExecutionSlot::new(shared.changed.clone(), None)),
                     bindings: plan.bindings.clone(),
                     phase: Phase::Initializing,
                     batch,
@@ -214,12 +214,12 @@ async fn activate(
         let instance = || ActivationInstance { id: plan.id, name: plan.name.clone() };
         let result = match instantiated {
             Ok(guest) => {
-                *guard = Some(guest);
+                *guard = Some(Backend::Wasm(guest));
                 let init = instance_profile.begin(ProfilePhase::Init);
                 init.instance(plan.id, &plan.name);
                 init.artifact(plan.artifact_id);
                 let result = init
-                    .instrument(shared.run_guest(
+                    .instrument(shared.run_instance(
                         plan.id,
                         &mut guard,
                         init_context,
@@ -463,7 +463,7 @@ async fn cleanup_one(shared: &Arc<Shared>, id: InstanceId) -> Result<()> {
             ..CallContext::new(&shared.limits)
         };
         shared
-            .run_guest(id, &mut guard, context, Invocation::Stop)
+            .run_instance(id, &mut guard, context, Invocation::Stop)
             .await
             .map(|_| ())
     } else {

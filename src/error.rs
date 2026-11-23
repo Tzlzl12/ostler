@@ -117,6 +117,14 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub(crate) fn execution_fault(instance: InstanceId, kind: FaultKind, mut message: String) -> Self {
+        // Bound diagnostics retained in instance history without splitting UTF-8.
+        message.truncate(message.floor_char_boundary(1024));
+        Self::Fault { instance, kind, message }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ManagementError {
     #[error("cannot read {path}: {source}")]

@@ -149,14 +149,8 @@ impl Guest {
         };
         let result = result.map_err(|e| runtime_fault(owner, e))?;
         self.store.data().context.check_deadline()?;
-        match &result {
-            Ok(bytes) | Err(CallError::Application(bytes)) => {
-                shared.check_size(bytes.len(), shared.limits.max_payload_bytes)?;
-            }
-            Err(CallError::Fault(message) | CallError::NotBound(message)) => {
-                shared.check_size(message.len(), shared.limits.max_payload_bytes)?;
-            }
-            Err(_) => {}
+        if let Err(CallError::Fault(message) | CallError::NotBound(message)) = &result {
+            shared.check_size(message.len(), shared.limits.max_payload_bytes)?;
         }
         result.map_err(from_wire)
     }
@@ -235,18 +229,7 @@ fn runtime_fault(instance: InstanceId, error: wasmtime::Error) -> Error {
     } else {
         FaultKind::Trap
     };
-    let mut message = error.to_string();
-    // Never retain arbitrarily large runtime/guest diagnostics in instance history.
-    let mut boundary = message.len().min(1024);
-    while !message.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    message.truncate(boundary);
-    Error::Fault {
-        instance,
-        kind,
-        message,
-    }
+    Error::execution_fault(instance, kind, error.to_string())
 }
 
 fn from_wire(error: CallError) -> Error {

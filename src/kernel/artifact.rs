@@ -2,7 +2,7 @@
 
 use wasmtime::component::Component;
 
-use super::{Kernel, state::Phase};
+use super::{Kernel, state::{InstanceOrigin, Phase}};
 use crate::{
     Error, Manifest, Result, component::Guest, observation::ObservationContext,
     profiler::ProfilePhase,
@@ -82,7 +82,8 @@ impl Kernel {
                 .instances
                 .iter()
                 .filter_map(|(&id, entry)| {
-                    (entry.artifact == artifact && entry.phase != Phase::Ended).then_some(id)
+                    (entry.origin == InstanceOrigin::Wasm(artifact) && entry.phase != Phase::Ended)
+                        .then_some(id)
                 })
                 .collect();
             if !instances.is_empty() {
