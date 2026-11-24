@@ -30,7 +30,7 @@ mod slot;
 mod state;
 
 pub use artifact::{ArtifactCompiler, ArtifactId, CompiledArtifact};
-pub use calls::CapabilityHandle;
+pub use calls::{CapabilityHandle, HostClient};
 pub use host::HostProvider;
 pub(crate) use calls::{CallContext, InvocationScope, Target};
 pub(crate) use state::Shared;

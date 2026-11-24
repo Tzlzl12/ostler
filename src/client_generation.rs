@@ -1,14 +1,14 @@
-//! Pure source generation for named guest clients declared by a manifest.
+//! Pure source generation for named byte clients declared by a manifest.
 
 use quote::quote;
 use syn::Ident;
 
 use crate::Manifest;
 
-/// A manifest or Rust name cannot describe a generated guest client.
+/// A manifest or Rust name cannot describe a generated client.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientGenerationError {
-    #[error("cannot generate a guest client from an invalid manifest: {0}")]
+    #[error("cannot generate a client from an invalid manifest: {0}")]
     InvalidManifest(#[source] crate::Error),
     #[error(
         "manifest does not provide capability {capability:?}; select a name from manifest.provides"
@@ -41,28 +41,19 @@ pub enum ClientGenerationError {
 pub fn generate_guest_client(
     manifest: &Manifest, capability: &str, client_name: &str,
 ) -> Result<String, ClientGenerationError> {
-    manifest
-        .validate()
-        .map_err(ClientGenerationError::InvalidManifest)?;
-    let provided = manifest.provides.get(capability).ok_or_else(|| {
-        ClientGenerationError::UnknownCapability {
-            capability: capability.to_owned(),
-        }
-    })?;
-    let client =
-        rust_identifier(client_name).ok_or_else(|| ClientGenerationError::InvalidClientName {
-            name: client_name.to_owned(),
-        })?;
+    let ClientDeclaration {
+        client,
+        version,
+        methods,
+    } = validate_client(manifest, capability, client_name)?;
     // The generated tuple constructor and parameter share the value namespace.
-    let handle = if client == "__client" { quote!(__handle) } else { quote!(__client) };
-    let mut methods = Vec::with_capacity(provided.commands.len());
-    for method in provided.commands.keys() {
-        let name =
-            rust_identifier(method).ok_or_else(|| ClientGenerationError::InvalidMethodName {
-                capability: capability.to_owned(),
-                method: method.clone(),
-            })?;
-        methods.push(quote! {
+    let handle = if client == "__client" {
+        quote!(__handle)
+    } else {
+        quote!(__client)
+    };
+    let methods = methods.into_iter().map(|(method, name)| {
+        quote! {
             pub fn #name(
                 &self, payload: &[::core::primitive::u8],
             ) -> ::core::result::Result<
@@ -70,9 +61,8 @@ pub fn generate_guest_client(
             > {
                 self.0.call(#method, payload)
             }
-        });
-    }
-    let version = provided.version.to_string();
+        }
+    });
     let id_toml = toml::Value::String(capability.to_owned()).to_string();
     let version_toml = toml::Value::String(version.clone()).to_string();
     let source = quote! {
@@ -96,6 +86,95 @@ pub fn generate_guest_client(
         }
     };
     Ok(format!("{source}\n"))
+}
+
+/// Generate a named host client for one exact capability version.
+///
+/// Each method submits the request and returns an operation. Drive the Kernel
+/// to complete the operation. The generated code uses the core `ostler` API.
+pub fn generate_host_client(
+    manifest: &Manifest, capability: &str, client_name: &str,
+) -> Result<String, ClientGenerationError> {
+    let ClientDeclaration {
+        client,
+        version,
+        methods,
+    } = validate_client(manifest, capability, client_name)?;
+    let methods = methods.into_iter().map(|(method, name)| {
+        quote! {
+            pub fn #name(
+                &self, kernel: &mut ::ostler::Kernel, payload: ::std::vec::Vec<::core::primitive::u8>,
+            ) -> ::ostler::Result<::ostler::Operation<::std::vec::Vec<::core::primitive::u8>>> {
+                kernel.submit(&self.handle, #method, payload)
+            }
+        }
+    });
+    let source = quote! {
+        #[derive(::core::clone::Clone, ::core::fmt::Debug)]
+        pub struct #client {
+            handle: ::ostler::CapabilityHandle,
+        }
+
+        impl #client {
+            #(#methods)*
+        }
+
+        impl ::ostler::HostClient for #client {
+            const CAPABILITY: &'static ::core::primitive::str = #capability;
+            const VERSION: &'static ::core::primitive::str = #version;
+
+            fn bind(kernel: &::ostler::Kernel, instance: ::ostler::InstanceId) -> ::ostler::Result<Self> {
+                let handle = kernel.capability_exact(
+                    instance,
+                    <Self as ::ostler::HostClient>::CAPABILITY,
+                    <Self as ::ostler::HostClient>::VERSION,
+                )?;
+                Ok(Self { handle })
+            }
+
+            fn handle(&self) -> &::ostler::CapabilityHandle {
+                &self.handle
+            }
+        }
+    };
+    Ok(format!("{source}\n"))
+}
+
+struct ClientDeclaration<'a> {
+    client: Ident,
+    version: String,
+    methods: Vec<(&'a str, Ident)>,
+}
+
+fn validate_client<'a>(
+    manifest: &'a Manifest, capability: &str, client_name: &str,
+) -> Result<ClientDeclaration<'a>, ClientGenerationError> {
+    manifest
+        .validate()
+        .map_err(ClientGenerationError::InvalidManifest)?;
+    let provided = manifest.provides.get(capability).ok_or_else(|| {
+        ClientGenerationError::UnknownCapability {
+            capability: capability.to_owned(),
+        }
+    })?;
+    let client =
+        rust_identifier(client_name).ok_or_else(|| ClientGenerationError::InvalidClientName {
+            name: client_name.to_owned(),
+        })?;
+    let mut methods = Vec::with_capacity(provided.commands.len());
+    for method in provided.commands.keys() {
+        let name =
+            rust_identifier(method).ok_or_else(|| ClientGenerationError::InvalidMethodName {
+                capability: capability.to_owned(),
+                method: method.clone(),
+            })?;
+        methods.push((method.as_str(), name));
+    }
+    Ok(ClientDeclaration {
+        client,
+        version: provided.version.to_string(),
+        methods,
+    })
 }
 
 fn rust_identifier(name: &str) -> Option<Ident> {

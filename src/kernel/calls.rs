@@ -30,6 +30,15 @@ pub struct CapabilityHandle {
     target: Target,
 }
 
+/// A host client bound to one instance and an exact capability version.
+pub trait HostClient: Sized {
+    const CAPABILITY: &'static str;
+    const VERSION: &'static str;
+
+    fn bind(kernel: &Kernel, instance: InstanceId) -> Result<Self>;
+    fn handle(&self) -> &CapabilityHandle;
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Target {
     pub(crate) instance: InstanceId,
@@ -106,13 +115,28 @@ impl Request {
 
 impl Kernel {
     pub fn capability(&self, instance: InstanceId, name: &str) -> Result<CapabilityHandle> {
+        self.bind_capability(instance, name, None)
+    }
+
+    /// Bind a running instance's capability to its exact canonical SemVer string.
+    /// Version matching includes prerelease and build metadata.
+    pub fn capability_exact(
+        &self, instance: InstanceId, name: &str, version: &str,
+    ) -> Result<CapabilityHandle> {
+        self.bind_capability(instance, name, Some(version))
+    }
+
+    fn bind_capability(
+        &self, instance: InstanceId, name: &str, version: Option<&str>,
+    ) -> Result<CapabilityHandle> {
         let state = self.shared.state();
         let entry = state.instances.get(&instance).ok_or(Error::Revoked)?;
         if entry.phase != Phase::Running {
             return Err(Error::NotReady);
         }
-        if !entry.manifest.provides.contains_key(name) {
-            return Err(Error::NotBound(name.into()));
+        let provided = entry.manifest.provides.get(name).ok_or_else(|| Error::NotBound(name.into()))?;
+        if version.is_some_and(|expected| provided.version.to_string() != expected) {
+            return Err(Error::Incompatible(name.into()));
         }
         Ok(CapabilityHandle {
             kernel: state.kernel,

@@ -30,12 +30,12 @@ pub use assembly::{
     ProviderChoice, ResolvedBinding, StopReport,
 };
 #[cfg(feature = "client-generation")]
-pub use client_generation::{ClientGenerationError, generate_guest_client};
+pub use client_generation::{ClientGenerationError, generate_guest_client, generate_host_client};
 pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
 pub use error::{ActivationInstance, ActivationSite, CleanupFailure, Error, FaultKind, ManagementError, Result};
 pub use kernel::{
-    ArtifactCompiler, ArtifactId, CapabilityHandle, CompiledArtifact, HostProvider, InstanceId,
-    InstanceSnapshot, Kernel, Phase, Termination,
+    ArtifactCompiler, ArtifactId, CapabilityHandle, CompiledArtifact, HostClient, HostProvider,
+    InstanceId, InstanceSnapshot, Kernel, Phase, Termination,
 };
 pub use limits::{LimitAllowance, LimitOverrides, Limits};
 pub use manifest::{
