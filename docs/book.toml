@@ -11,6 +11,6 @@ create-missing = false
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "navy"
-additional-css = ["theme/reading.css"]
-additional-js = ["theme/theme-names.js", "theme/opening.js"]
+additional-css = ["theme/reading.css", "theme/diagrams.css"]
+additional-js = ["theme/theme-names.js", "theme/svg-figures.js", "theme/navigation.js", "theme/content-enhance.js"]
 no-section-label = true

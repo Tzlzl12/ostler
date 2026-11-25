@@ -1,0 +1,244 @@
+/* Styles for SVG schematics, chapter header banners, and restrained 80/20 content emphasis */
+
+.chapter-hero {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    margin: 0 0 2.1em;
+    padding: 22px 26px;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background-color: color-mix(in srgb, var(--sidebar-bg) 52%, var(--bg));
+    background-image:
+        radial-gradient(circle at 100% 0%, color-mix(in srgb, var(--links) 10%, transparent) 0%, transparent 58%),
+        linear-gradient(to right, color-mix(in srgb, var(--rule) 50%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--rule) 50%, transparent) 1px, transparent 1px);
+    background-size: 100% 100%, 24px 24px, 24px 24px;
+}
+
+.chapter-hero::before {
+    content: "";
+    position: absolute;
+    inset-block: 14px;
+    inset-inline-start: 0;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--links);
+}
+
+.chapter-hero-copy {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+}
+
+.chapter-eyebrow {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-family: var(--mono-font);
+    font-size: 1.15rem;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+}
+
+.eyebrow-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--links) 13%, transparent);
+    color: var(--links);
+    font-weight: 600;
+}
+
+.eyebrow-sep {
+    opacity: 0.5;
+}
+
+.eyebrow-section {
+    font-weight: 600;
+    color: var(--fg);
+}
+
+.eyebrow-count {
+    opacity: 0.7;
+    margin-inline-start: 2px;
+}
+
+.chapter-hero h1 {
+    margin: 0;
+    font-size: 3.4rem;
+    max-width: none;
+}
+
+.chapter-caption {
+    font-family: var(--mono-font);
+    font-size: 1.06rem;
+    letter-spacing: 0.09em;
+    color: var(--muted);
+    opacity: 0.85;
+}
+
+.chapter-hero-art {
+    position: relative;
+    z-index: 1;
+    flex: none;
+    width: 224px;
+    height: 82px;
+    color: var(--links);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.chapter-hero-art svg {
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+}
+
+/* SVG Flowchart Container (Auto-compiled from `A -> B` text blocks) */
+.arch-diagram {
+    margin: 1.5em 0 1.85em;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background-color: color-mix(in srgb, var(--sidebar-bg) 50%, var(--bg));
+    background-image:
+        linear-gradient(to right, color-mix(in srgb, var(--rule) 45%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--rule) 45%, transparent) 1px, transparent 1px);
+    background-size: 20px 20px;
+    overflow: hidden;
+}
+
+.arch-diagram-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 9px 16px;
+    border-bottom: 1px solid var(--rule);
+    background: color-mix(in srgb, var(--sidebar-bg) 85%, var(--bg));
+    font-family: var(--mono-font);
+    font-size: 1.1rem;
+}
+
+.arch-diagram-tag {
+    color: var(--links);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+}
+
+.arch-diagram-note {
+    color: var(--muted);
+    font-size: 1.08rem;
+}
+
+.arch-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    padding: 10px 12px 14px;
+    box-sizing: border-box;
+    color: var(--links);
+}
+
+/* Instance Phase Lifecycle SVG Strip */
+.phase-flow-strip {
+    padding: 10px 12px 6px;
+    border-bottom: 1px solid var(--rule);
+    background: color-mix(in srgb, var(--sidebar-bg) 60%, var(--bg));
+    color: var(--links);
+}
+
+.phase-flow-strip svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+/* Restrained Typography Accents (No noisy boxes) */
+code.term-lead {
+    font-weight: 650;
+    color: var(--links) !important;
+    background: color-mix(in srgb, var(--links) 11%, var(--inline-code-bg)) !important;
+    border-color: color-mix(in srgb, var(--links) 30%, var(--rule)) !important;
+}
+
+ol.clean-stepper {
+    list-style: none;
+    counter-reset: clean-step;
+    padding-inline-start: 0;
+    margin: 1.25em 0 1.6em;
+}
+
+ol.clean-stepper > li {
+    counter-increment: clean-step;
+    position: relative;
+    padding-inline-start: 34px;
+    margin-block: 0.55em;
+}
+
+ol.clean-stepper > li::before {
+    content: counter(clean-step, decimal-leading-zero);
+    position: absolute;
+    inset-inline-start: 0;
+    top: 0.18em;
+    font-family: var(--mono-font);
+    font-size: 0.82em;
+    font-weight: 700;
+    color: var(--links);
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--links) 11%, transparent);
+    line-height: 1.35;
+}
+
+p.key-note {
+    margin: 1.35em 0;
+    padding: 0.55em 1em;
+    border-inline-start: 3px solid var(--links);
+    background: color-mix(in srgb, var(--sidebar-bg) 55%, transparent);
+    border-radius: 0 6px 6px 0;
+}
+
+@media (max-width: 720px) {
+    .chapter-hero {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 16px;
+        padding: 18px 18px 16px;
+    }
+
+    .chapter-hero-art {
+        width: 100%;
+        max-width: 240px;
+        height: 76px;
+        align-self: flex-end;
+    }
+
+    .chapter-hero h1 {
+        font-size: 2.55rem;
+    }
+}
+
+@media print {
+    .chapter-hero-art {
+        display: none;
+    }
+
+    .chapter-hero {
+        border: none;
+        padding: 0;
+        background: none;
+    }
+}
