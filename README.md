@@ -11,9 +11,9 @@
 已实现的代码路径包括目录插件包登记、运行时配置驱动管理、声明驱动装配、显式绑定、依赖检查、批次初始化、调用队列、嵌套准入、停止和基本限额；验证结果见 `records/pi/reports/` 与 `records/omp/reports/` 中对应报告。
 
 - 每实例一个 Store；普通调用只能使用当前能力与方法声明允许的依赖，缓存的 WIT capability resource 也逐次复核。
-- 不提供 WASI、文件、网络、进程或任意宿主回调。
+- 不提供 WASI、文件、网络、进程或任意非受控宿主回调；宿主原生能力需通过 `HostProvider` + `Manifest` 显式登记，与 Wasm 实例共用同一准入、依赖授权、独占执行槽、字节限长、停止保护和 `catch_unwind` 故障隔离边界。
 - 不实现插件市场、签名归档、事件、hook、通用后台任务、在线撤权、状态迁移或无停顿升级。
-- 同一个 Kernel 接收清单和 **Wasm component 字节**，也提供可选目录包登记入口；不接受不可信的原生编译缓存。
+- 同一个 Kernel 接收清单和 **Wasm component 字节**（支持通过 `Kernel::compiler()` 脱离 `&mut Kernel` 在工作线程无锁编译后再 `install_compiled` 登记），也提供可选单包与集合目录包按需登记入口；不接受不可信的原生编译缓存。
 - 这是内存内原型，不是完整的不可信插件分发或操作系统资源隔离方案。
 
 ## 代码归属
@@ -22,10 +22,11 @@
 src/
   lib.rs                   统一公共导出；内部目录不构成新的公开 API
   kernel/mod.rs            唯一运行时所有者、构造、授权入口及宿主驱动
-  kernel/artifact.rs       制品身份、组件编译登记和制品声明查询
-  kernel/state.rs          实例身份、权威状态、快照、实例声明及结束历史
-  kernel/calls.rs          能力句柄、命令准入、FIFO 队列及嵌套调用
-  kernel/slot.rs           Store 独占执行槽、解锁通知及排空等待
+  kernel/artifact.rs       制品身份、无状态编译（ArtifactCompiler）、登记和制品声明查询
+  kernel/host.rs           受控宿主能力提供者（HostProvider）登记与 panic 隔离执行
+  kernel/state.rs          实例身份、来源（Wasm/Host）、权威状态、快照、实例声明及结束历史
+  kernel/calls.rs          能力句柄、精确版本绑定、HostClient、命令准入、FIFO 队列及嵌套调用
+  kernel/slot.rs           Wasm/Host 统一独占执行槽、解锁通知及排空等待
   kernel/lifecycle.rs      激活/停止入口、依赖预检、批次提交及失败收尾
   component.rs             Wasmtime Component Model、生成绑定及宿主 imports
   assembly/mod.rs          授权候选选择、依赖展开及无副作用装配计划
@@ -40,7 +41,7 @@ src/
   package/registry.rs      目录授权、制品登记、包查询及批量加载回执
   package/build.rs         可选打包 API，不创建 Kernel 或执行插件
   package/publish.rs       私有 no-replace 平台适配，不复制、不替换已有目标
-  client_generation.rs     可选具名 guest 客户端生成，纯清单到源码转换
+  client_generation.rs     可选具名 guest/host 字节客户端生成，纯清单到源码转换
   manifest/mod.rs          业务声明及精确契约
   manifest/artifact.rs     Wasm 产物中的声明元数据提取
   profiler.rs              可选生命周期记录、有界存储和宿主快照
@@ -146,10 +147,10 @@ scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml w
 使用顺序是：
 
 1. `Kernel::new(Limits)` 创建宿主。
-2. `install(manifest, component_bytes)` 校验声明、ABI 和 imports，并编译组件；不执行插件。
-3. `assemble(AssemblyRequest)` 按授权候选生成完整绑定计划，再 `prepare_activation(plan)` 只准备选中组件并提交激活；也可直接 `activate(Vec<InstanceSpec>)` 显式指定已安装制品及全部绑定。
+2. `install(manifest, component_bytes)` 校验声明、ABI 和 imports，并编译组件；不执行插件。若不想在编译期间独占 `&mut Kernel`，可先通过 `kernel.compiler()` 获取可跨线程的 `ArtifactCompiler` 在工作线程调用 `compile(manifest, bytes)`，再回到主循环调用 `kernel.install_compiled(compiled)`。若需由宿主直接向插件提供受控原生能力，可通过 `kernel.register_host(name, manifest, provider)` 登记 `HostProvider`。
+3. `assemble(AssemblyRequest)` 按授权候选（`ArtifactId`、集合 `PackageRef` 或通过 `PackageRef::read(dir)` 延迟读取的单包目录）生成完整绑定计划，再 `prepare_activation(plan)` 只准备选中组件并提交激活；也可直接 `activate(Vec<InstanceSpec>)` 显式指定已安装制品及全部绑定。
 4. 应用驱动 `kernel.drive().await` 或在自己的主循环中调用 `kernel.poll(cx)`，再读取操作的 `wait().await` 结果。
-5. `capability(id, name)` 获取宿主调用句柄，`submit(handle, method, bytes)` 入队普通请求，同样由宿主驱动执行。
+5. `capability(id, name)` 或精确版本绑定 `capability_exact(id, name, version)`（以及生成的 `HostClient`）获取宿主调用句柄，`submit(handle, method, bytes)` 入队普通请求，同样由宿主驱动执行。
 6. 显式停止消费者，再停止提供者。`stop` 不隐式级联。
 
 `Operation` 是观察者，不是工作本身。丢弃观察者或暂停 `drive` 不会丢弃已经入队的工作；之后可以继续驱动。不能在唯一推进线程上只阻塞等待 `Operation` 而不驱动 Kernel。Kernel 本身被丢弃则是非优雅终止，不会代替显式调用 guest stop。
@@ -586,11 +587,13 @@ mod plugin {
 
 宿主仍通过 `kernel.capability(instance_id, "example:counter")` 取得句柄，再提交 `add` 方法；普通 impl 与 trait impl 复用清单、依赖授权、调用队列和实例状态，不引入第二套 WIT 协议。跨 Wasm 边界仍调用代理，而非引用提供者结构体；消费端代理由显式客户端生成步骤交付。
 
-### 生成消费端客户端
+### 生成消费端与宿主客户端
 
-启用宿主库的 `client-generation` feature 可调用 `generate_guest_client(&manifest, capability, client_name)`，返回完整的 Rust 源码或 `ClientGenerationError`。该函数是纯转换，不读取目录、创建 Kernel 或写文件；CLI 负责 IO。生成器复用已有的 quote/syn 语法能力，依赖仅在启用该 feature 时加入，不另写 Rust 标识符解析器。
+启用宿主库的 `client-generation` feature 可调用 `generate_guest_client(&manifest, capability, client_name)` 或 `generate_host_client(&manifest, capability, client_name)`，返回完整的 Rust 源码或 `ClientGenerationError`。两者都是纯转换，不读取目录、创建 Kernel 或写文件；CLI 负责 IO。生成器复用已有的 quote/syn 语法能力，依赖仅在启用该 feature 时加入，不另写 Rust 标识符解析器。
 
-生成源依据所选 capability 的身份、版本和按名称排序的方法，不取包版本代替接口版本。它定义一个包装 `kernel_sdk::Client` 的具名结构体、具名的字节方法及 SDK 元数据/注入实现，不生成业务 trait。关键字方法自动使用 raw identifier；非法名称、不能转义的保留字、预加 `r#` 的名称和无效清单均被拒绝，不静默改名或默认选取接口。
+- **Guest 客户端（`generate_guest_client`）**：依据所选 capability 的身份、版本和按名称排序的方法，定义一个包装 `kernel_sdk::Client` 的具名结构体、具名的字节方法及 SDK 元数据/注入实现，不生成业务 trait。
+- **宿主客户端（`generate_host_client`）**：生成一个包装私有 `ostler::CapabilityHandle` 的具名结构体，固有方法直接对应声明命令并调用 `Kernel::submit(&self.handle, method, payload)` 返回 `Operation<Vec<u8>>`，同时实现常开的 `ostler::HostClient` trait（`bind` 通过 `Kernel::capability_exact` 校验精确 SemVer 版本；生成的宿主客户端可在未启用 `client-generation` 的宿主 crate 中直接编译使用）。
+- 关键字方法自动使用 raw identifier；非法名称、不能转义的保留字、预加 `r#` 的名称和无效清单均被拒绝，不静默改名或默认选取接口。
 
 以上命令生成 `counter_api.rs` 后，消费端只需依赖 `kernel-sdk` 并将该文件作为普通模块编译：
 
