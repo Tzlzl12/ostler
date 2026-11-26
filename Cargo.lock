@@ -700,6 +700,7 @@ dependencies = [
  "clap",
  "futures",
  "ostler",
+ "serde",
  "serde_json",
  "toml",
  "tracing-subscriber",

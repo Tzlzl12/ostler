@@ -13,10 +13,11 @@ path = "src/main.rs"
 clap = { version = "4.6.7", features = ["derive"] }
 futures.workspace = true
 ostler = { workspace = true, features = ["packaging", "client-generation"] }
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-toml.workspace = true
 wit-component.workspace = true
 wasm-encoder.workspace = true

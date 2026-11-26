@@ -1,3 +1,5 @@
+mod tools;
+
 use std::{
     error::Error,
     fs::File,
@@ -56,6 +58,7 @@ pub(crate) fn run(command: Command) -> CommandResult<()> {
             Ok(())
         }
         Command::Call(args) => call(args),
+        Command::Tools { tool_config, json } => tools::list(&tool_config, json),
     }
 }
 

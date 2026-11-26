@@ -41,6 +41,14 @@ pub(crate) enum Command {
     },
     /// Start configured instances, call once, and explicitly stop them.
     Call(CallArgs),
+    /// List commands declared by discovered plugin packages.
+    Tools {
+        #[arg(long, value_name = "path")]
+        tool_config: PathBuf,
+        /// Emit command declarations and available input schemas as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]

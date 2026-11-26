@@ -1,5 +1,6 @@
 mod args;
 mod commands;
+mod host;
 mod logging;
 
 use clap::Parser;
