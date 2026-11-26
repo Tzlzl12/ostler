@@ -12,7 +12,7 @@
 
 ## 直接运行
 
-在仓库根目录执行，需要 Rust 1.97 或更新版本。下面构建的是**宿主**，不编译插件；首次运行仍需下载宿主依赖。`scripts/cargo-safe` 是仓库的受限内存入口，环境要求见[根 README](../README.md#wsl受限内存环境)。
+在仓库根目录执行，需要 Rust 1.97 或更新版本。下面构建的是**宿主**，不编译插件；首次运行仍需下载宿主依赖。`scripts/cargo-safe` 是仓库的受限内存入口，环境要求见[根 README](../../../README.md#wsl受限内存环境)。
 
 ```sh
 scripts/cargo-safe run --locked --example minimal
@@ -64,7 +64,7 @@ subscriber 是受信任宿主代码，不是故障隔离：回调可同步阻塞
 这个低层入口直接读取组件内嵌清单，不读外部 `plugin.toml`，也不演示集合摘要校验。它保留原有的可选包目录参数：
 
 ```sh
-scripts/cargo-safe run --locked --example minimal -- examples/packages/uppercase
+scripts/cargo-safe run --locked --example minimal -- crates/ostler/examples/packages/uppercase
 ```
 
 ### 分阶段链路：配置、集合、装配、执行
@@ -90,10 +90,10 @@ interaction [--low-memory | <runtime.toml> <instance> <capability> <method> [UTF
 ```
 
 ```sh
-scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
+scripts/cargo-safe run --locked --example interaction -- crates/ostler/examples/runtime.toml welcome example:greeter greet Ada
 # stdout: Hello, ADA!
 
-scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml formatter example:uppercase convert hello
+scripts/cargo-safe run --locked --example interaction -- crates/ostler/examples/runtime.toml formatter example:uppercase convert hello
 # stdout: HELLO
 ```
 
@@ -146,7 +146,7 @@ package = { id = "example-uppercase", version = "0.1.0" }
 - 运行配置填写选择和参数，不能授予行为。省略参数使用库默认；普通宿主不需要另一张参数许可表。需要额外约束时才用 `resolve_limits_with` / Builder 的 `limit_allowance`。
 - max_instances、queue_capacity、max_payload_bytes、memory_bytes 必须为正；max_history=0 禁用结束历史，call_timeout_ms=0 立即过期，不是无限。memory_bytes 按每个线性内存计，不是进程内存上限；超时是软期限。
 - 索引目录与选中包目录分别授权，不递归继承父目录许可。示例策略允许所有明确指定的包路径，不扫描、不下载。
-- `stop_batch` 只停止本批新实例，不隐式级联，也不停止复用的外部提供者。完整配置/授权边界见[主 README](../README.md#程序与文件的配置职责)。
+- `stop_batch` 只停止本批新实例，不隐式级联，也不停止复用的外部提供者。完整配置/授权边界见[主 README](../../../README.md#程序与文件的配置职责)。
 
 本地示例原样输出业务字节，不要把不可信插件响应直接显示到交互终端。IO 和编译同步，guest fuel 不限制编译开销；固定包布局和摘要校验也不是签名或文件系统沙箱。
 
@@ -192,12 +192,12 @@ scripts/cargo-safe run --locked --example artifact_unload
 
 ```sh
 scripts/cargo-safe run --locked --example profiler
-scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
+scripts/cargo-safe run --locked --example profiler -- crates/ostler/examples/runtime.toml
 ```
 
 它驱动初始化并显式停止，然后把 `profiler.snapshot()` 的阶段、父子/提交关联、历时和结果展示到 stderr；stdout 为空。即使准备或初始化失败，也先展示已获得的记录再返回错误。应用 UI 可以直接消费结构化快照，无需解析这些文本。
 
-默认最多 64 条活动记录、最近 256 条完成记录，解释前检查 dropped/evicted。历时包括宿主暂停推进和嵌套等待，不是 CPU 时间；父子阶段不能相加。parent 是包含关系，cause（submitted_by）是提交来源。完整边界见[主 README](../README.md#可选的生命周期观测原型)。
+默认最多 64 条活动记录、最近 256 条完成记录，解释前检查 dropped/evicted。历时包括宿主暂停推进和嵌套等待，不是 CPU 时间；父子阶段不能相加。parent 是包含关系，cause（submitted_by）是提交来源。完整边界见[主 README](../../../README.md#可选的生命周期观测原型)。
 
 ## 从 Cargo 项目构建并发布一个插件
 
@@ -205,7 +205,7 @@ scripts/cargo-safe run --locked --example profiler -- examples/runtime.toml
 
 ```sh
 rustup target add wasm32-unknown-unknown
-scripts/cargo-safe run --locked --features packaging --example build_plugin -- examples/plugins/Cargo.toml example-uppercase target/uppercase-package
+scripts/cargo-safe run --locked --features packaging --example build_plugin -- crates/ostler/examples/plugins/Cargo.toml example-uppercase target/uppercase-package
 scripts/cargo-safe run --locked --example minimal -- target/uppercase-package
 # stdout: HELLO
 ```
@@ -227,32 +227,32 @@ Cargo 的诊断写到 stderr，发布成功后 stdout 输出带引号的包目�
 
 ```sh
 rustup target add wasm32-unknown-unknown
-scripts/cargo-safe build --locked --release --manifest-path examples/plugins/Cargo.toml -p example-uppercase --target wasm32-unknown-unknown --target-dir target/packaging-example-guests
+scripts/cargo-safe build --locked --release --manifest-path crates/ostler/examples/plugins/Cargo.toml -p example-uppercase --target wasm32-unknown-unknown --target-dir target/packaging-example-guests
 scripts/cargo-safe run --locked --features packaging --example packaging -- target/packaging-example-guests/wasm32-unknown-unknown/release/example_uppercase.wasm target/packaging-demo-v1
 # 示例完成后，独立 guest 编译中间产物可清理；生成的目录包仍保留。
-scripts/cargo-safe clean --manifest-path examples/plugins/Cargo.toml --target-dir target/packaging-example-guests
+scripts/cargo-safe clean --manifest-path crates/ostler/examples/plugins/Cargo.toml --target-dir target/packaging-example-guests
 ```
 
 阶段与包身份写 stderr，最后会显示 `TargetExists` 已处理；stdout 输出转义后、带引号的包目录。示例内部第二次发布的拒绝是预期演示，因此首次运行成功退出；外部重新运行并指定已有目录时，第一次发布就失败，stdout 为空，不删除或续写交付物。重跑需保留/重新提供 core 并选择另一个新目录；示例不自动重建 guest。
 
-输出包归调用者管理，不自动清理、不修改固定 `examples/packages`；`Cleanup` 等非预期错误向外返回，原始错误与残留位置遵守库契约。成功打包不证明运行时 ABI 正确，也不切换集合或实例。平台及发布限制同下方维护入口；Linux 已验证，不据此声称 macOS／Windows 已实测。
+输出包归调用者管理，不自动清理、不修改固定 `crates/ostler/examples/packages`；`Cleanup` 等非预期错误向外返回，原始错误与残留位置遵守库契约。成功打包不证明运行时 ABI 正确，也不切换集合或实例。平台及发布限制同下方维护入口；Linux 已验证，不据此声称 macOS／Windows 已实测。
 
 ## 仅修改插件时：重新生成交付包
 
-日常运行上面的宿主不需要这些步骤。只有修改 `examples/plugins` 的 Rust 声明或实现后，维护者才显式编译并打包：
+日常运行上面的宿主不需要这些步骤。只有修改 `crates/ostler/examples/plugins` 的 Rust 声明或实现后，维护者才显式编译并打包：
 
 ```sh
 rustup target add wasm32-unknown-unknown
-scripts/cargo-safe build --release --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir examples/plugins/target --locked
-scripts/cargo-safe run --features packaging --locked --example prepare_plugins -- examples/plugins/target/wasm32-unknown-unknown/release dist/example-delivery-v2
+scripts/cargo-safe build --release --manifest-path crates/ostler/examples/plugins/Cargo.toml --target wasm32-unknown-unknown --target-dir crates/ostler/examples/plugins/target --locked
+scripts/cargo-safe run --features packaging --locked --example prepare_plugins -- crates/ostler/examples/plugins/target/wasm32-unknown-unknown/release dist/example-delivery-v2
 # 打包完成后清理本次独立 guest workspace 的编译中间产物。
-scripts/cargo-safe clean --manifest-path examples/plugins/Cargo.toml --target-dir examples/plugins/target
+scripts/cargo-safe clean --manifest-path crates/ostler/examples/plugins/Cargo.toml --target-dir crates/ostler/examples/plugins/target
 ```
 
-[`prepare_plugins.rs`](prepare_plugins.rs) 必须接收 **core 输出目录** 和 **尚不存在的新交付根目录**。它先创建缺失父目录，再用 `create_dir` 原子占用交付根目录；已有目录（包括空目录和 `.`）、文件及有效／悬空符号链接均拒绝，不采用先检查再创建。随后读取 `example_uppercase.wasm`、`example_greeter.wasm`，调用 `PluginPackager` 将最终组件及清单发布到新根下的 `{uppercase,greeter}`，再用 `build_collection_index` 生成共同索引，以 `create_new` 创建 `plugins.toml` 并完整写入，绝不覆盖。它不调用 Cargo、不执行插件，也不自动删除构建目录；不会被正常宿主隐式调用，不改写仓库固定的 `examples/packages`。
+[`prepare_plugins.rs`](prepare_plugins.rs) 必须接收 **core 输出目录** 和 **尚不存在的新交付根目录**。它先创建缺失父目录，再用 `create_dir` 原子占用交付根目录；已有目录（包括空目录和 `.`）、文件及有效／悬空符号链接均拒绝，不采用先检查再创建。随后读取 `example_uppercase.wasm`、`example_greeter.wasm`，调用 `PluginPackager` 将最终组件及清单发布到新根下的 `{uppercase,greeter}`，再用 `build_collection_index` 生成共同索引，以 `create_new` 创建 `plugins.toml` 并完整写入，绝不覆盖。它不调用 Cargo、不执行插件，也不自动删除构建目录；不会被正常宿主隐式调用，不改写仓库固定的 `crates/ostler/examples/packages`。
 
 SDK 将清单嵌入 core module；打包后才是可安装的 component。维护者不手写第二份 plugin.toml。单包先验证元数据和输出大小，以 `tempfile` 在同父目录暂存完整两文件，关闭句柄后严格 no-replace 发布；已有目标或竞争者创建的目标不会被覆盖。Unix 权限遵守普通新建目录／文件与 umask，Windows 遵守父目录 ACL 继承。生成索引核对外部与内嵌声明并计算最终组件 SHA-256。交付根不是集合事务：失败可能留下已完成的包或部分索引，下次须选择另一个新根，不自动续写、回滚或切换集合／运行实例。必须完成全部打包和索引生成后再运行、分发或提交最终包；固定交付物的替换及配置切换由维护者明确安排。交付目录不保存 core module 或 guest 编译缓存。
 
 `packaging` 才启用可选的 `tempfile` 及系统绑定：Linux／macOS 使用 `rustix`，Windows 使用 `windows-sys`。严格发布分别使用 Linux `renameat2(RENAME_NOREPLACE)`、macOS 排他 rename、Windows `MoveFileExW`（不设置替换或复制标志）。其他平台或内核／文件系统缺少能力时明确失败，不降级为普通 rename、覆盖、跨盘复制或备份回滚。保证限于稳定、可信父路径下的本地文件系统，不承诺 fsync／断电持久性、远程文件系统语义、恶意父路径替换防护或沙箱；异常退出可能留下暂存包，提交后返回前退出也可能已发布完整包。正常失败尽力清理本次暂存内容，清理失败保留主错误及残留位置，不清理调用者的目录树。
 
-正式 CLI 在独立的 `kernel-cli` crate，见[主 README](../README.md#cli)。这里的维护入口只演示库打包 API，不是额外的运行时 CLI。
+正式 CLI 在独立的 `kernel-cli` crate，见[主 README](../../../README.md#cli)。这里的维护入口只演示库打包 API，不是额外的运行时 CLI。

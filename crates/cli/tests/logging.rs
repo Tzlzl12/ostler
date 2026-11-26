@@ -5,7 +5,7 @@ use std::{
 
 fn cli(filter: Option<&std::ffi::OsStr>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kernel"));
-    command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap());
+    command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("ostler"));
     command.env_remove("RUST_LOG");
     if let Some(filter) = filter {
         command.env("RUST_LOG", filter);

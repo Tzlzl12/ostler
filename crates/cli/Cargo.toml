@@ -1,8 +1,8 @@
 [package]
 name = "kernel-cli"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.97"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Host-owned command-line tooling for ostler plugin packages"
 
 [[bin]]
@@ -11,12 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
-futures = "0.3"
-ostler = { path = "..", features = ["packaging", "client-generation"] }
-serde_json = "1"
+futures.workspace = true
+ostler = { workspace = true, features = ["packaging", "client-generation"] }
+serde_json.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-toml = "1"
-wit-component = "=0.263.0"
-wasm-encoder = "=0.263.0"
+toml.workspace = true
+wit-component.workspace = true
+wasm-encoder.workspace = true

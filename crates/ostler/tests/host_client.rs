@@ -156,10 +156,17 @@ mod generation {
     impl TempHostCrate {
         fn new() -> Self {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let workspace = root.parent().unwrap().parent().unwrap();
             let target = std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
-                .map(|path| if path.is_absolute() { path } else { root.join(path) })
-                .unwrap_or_else(|| root.join("target"));
+                .map(|path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        workspace.join(path)
+                    }
+                })
+                .unwrap_or_else(|| workspace.join("target"));
             let directory = target.join(format!("host-client-source-{}", std::process::id()));
             let _ = fs::remove_dir_all(&directory);
             fs::create_dir_all(directory.join("src")).expect("create temp host crate");

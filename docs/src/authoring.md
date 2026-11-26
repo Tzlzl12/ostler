@@ -18,6 +18,6 @@
 
 写插件的人不必依赖宿主库，也不必依赖命令行工具。打包是使用这些插件的程序，或者构建这边的事。
 
-仓库的两个作者入口可以对照阅读：[uppercase](../../examples/plugins/uppercase/src/lib.rs) 实现共享的 `Uppercase` trait，[greeter](../../examples/plugins/greeter/src/lib.rs) 导出专有普通 impl 的 `pub fn greet`，同时通过 `#[require] UppercaseClient` 使用前者。只有共享的 uppercase 契约，不为专有问候入口再造业务 trait。
+仓库的两个作者入口可以对照阅读：[uppercase](../../crates/ostler/examples/plugins/uppercase/src/lib.rs) 实现共享的 `Uppercase` trait，[greeter](../../crates/ostler/examples/plugins/greeter/src/lib.rs) 导出专有普通 impl 的 `pub fn greet`，同时通过 `#[require] UppercaseClient` 使用前者。只有共享的 uppercase 契约，不为专有问候入口再造业务 trait。
 
-源码在 `examples/plugins`；预构建组件、生成清单和共同索引交付在 `examples/packages`。普通示例直接读取这些包，不先构建插件。只有修改插件时才重新编译并运行 `prepare_plugins`，然后清理编译中间产物；命令见[示例说明](../../examples/README.md#仅修改插件时重新生成交付包)。
+源码在 `crates/ostler/examples/plugins`；预构建组件、生成清单和共同索引交付在 `crates/ostler/examples/packages`。普通示例直接读取这些包，不先构建插件。只有修改插件时才重新编译并运行 `prepare_plugins`，然后清理编译中间产物；命令见[示例说明](../../crates/ostler/examples/README.md#仅修改插件时重新生成交付包)。

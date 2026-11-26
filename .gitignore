@@ -1,4 +1,5 @@
 /target
-/tests/fixture/target/
-/examples/plugins/target/
+/crates/ostler/target/
+/crates/ostler/tests/fixture/target/
+/crates/ostler/examples/plugins/target/
 /docs/book/

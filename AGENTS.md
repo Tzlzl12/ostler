@@ -4,11 +4,11 @@
 
 - **总指挥（主控 Agent / 裁判）**：
   - 负责架构评估、需求与边界裁决、方案设计、代码审查与验收把关。不把未经筛选的待办清单直接抛给用户，先对“为什么要这样做、有没有必要做”给出实质性的代码级判断。
-  - **独占验收测试（[`tests/`](tests/)）的编写与修改权**：由总指挥直接给出或修正 `tests/` 下的验收测试与回归断言，用可执行的测试锁定契约边界。
+  - **独占验收测试的编写与修改权**：由总指挥直接给出或修正 [核心库测试](crates/ostler/tests/)和 [CLI 测试](crates/cli/tests/)中的验收用例与回归断言，用可执行的测试锁定契约边界。
 - **实现侧（Codex / Astra / 选手）**：
   - 参与方案讨论与反例推敲（提出边界疑问、指出已有测试的缺陷或修正总指挥方案中的偏差）。
-  - **只修改实现代码（[`src/`](src/)、[`sdk/`](sdk/)、[`policy-macros/`](policy-macros/) 等），不直接修改 [`tests/`](tests/) 下的验收测试**，彻底避免“既当选手又当裁判”。若实现侧在验证中发现 `tests/` 存在既有缺陷或需补充场景，应在 [`discuss/`](discuss/) 中提出，由总指挥复核后修改 `tests/`。
-- **范围约束**：**当前阶段只处理核心库代码相关内容**（[`src/`](src/)、[`sdk/`](sdk/)、[`policy-macros/`](policy-macros/)、[`wit/`](wit/)、[`tests/`](tests/)）。文档界面修饰（`docs/theme/`）、CLI 外壳扩展等外围事项暂不纳入考虑。
+  - **负责实现代码与已授权的工作区迁移，不直接修改验收测试**，彻底避免“既当选手又当裁判”。若实现侧在验证中发现验收测试存在既有缺陷或需补充场景，应在 [`discuss/`](discuss/) 中提出，由总指挥复核后修改 `tests/`。
+- **范围约束**：当前阶段迁移 [`crates/`](crates/) 虚拟工作区。后续 CLI 功能按 [`discuss/`](discuss/) 中定稿的步骤实施。
 
 ## 2. 跨 Agent 协作与沟通机制（`discuss/`）
 
@@ -25,9 +25,9 @@
 
 ## 3. 库代码核心不变量（实现与评审必须遵守）
 
-- **唯一运行时所有者**：[`Kernel`](src/kernel/mod.rs) 是唯一的公共运行时所有者，不引入平行的 Manager、后台隐藏线程或特定异步执行器绑定。
-- **驱动与观察分离**：`activate` / `submit` / `stop` 将任务排入 `Kernel` 内部工作集，只返回 [`Operation<T>`](src/operation.rs) 观察者；丢弃 `Operation` 绝不能在半途撕裂正在执行的 Wasm `Store`，`Operation::cancel` 仅取消尚未开始执行的排队项（`QUEUED`）。
-- **单实例独占槽与防死锁准入**：外部根请求在未持槽时按实例 FIFO 排队；进入 Wasm 后的跨插件嵌套调用通过 [`GuestSlot::try_lock`](src/kernel/slot.rs) 非阻塞准入（遇忙返回 `Error::Busy`，同链回环返回 `Error::Reentrant`）。批次激活维持 `Initializing -> Ready -> Running` 同批隔离，停止维持 [`Reservation`](src/kernel/lifecycle.rs) 依赖闭包排空预约。
+- **唯一运行时所有者**：[`Kernel`](crates/ostler/src/kernel/mod.rs) 是唯一的公共运行时所有者，不引入平行的 Manager、后台隐藏线程或特定异步执行器绑定。
+- **驱动与观察分离**：`activate` / `submit` / `stop` 将任务排入 `Kernel` 内部工作集，只返回 [`Operation<T>`](crates/ostler/src/operation.rs) 观察者；丢弃 `Operation` 绝不能在半途撕裂正在执行的 Wasm `Store`，`Operation::cancel` 仅取消尚未开始执行的排队项（`QUEUED`）。
+- **单实例独占槽与防死锁准入**：外部根请求在未持槽时按实例 FIFO 排队；进入 Wasm 后的跨插件嵌套调用通过 [`GuestSlot::try_lock`](crates/ostler/src/kernel/slot.rs) 非阻塞准入（遇忙返回 `Error::Busy`，同链回环返回 `Error::Reentrant`）。批次激活维持 `Initializing -> Ready -> Running` 同批隔离，停止维持 [`Reservation`](crates/ostler/src/kernel/lifecycle.rs) 依赖闭包排空预约。
 - **固定传输 ABI 与逐次复核**：[`wit/plugin.wit`](wit/plugin.wit) 保持固定的字节传输协议，业务能力与版本由清单和 SDK 承载；缓存的 WIT capability 资源在每次调用时都必须按当前 `InvocationScope` 复核权限与目标存活状态。
 - **克制演进**：对已经偏重的外围模块（`policy-macros`、`choice.rs` 持久化指纹、`LimitAllowance`、`profiler.rs`、`package/publish.rs`）不继续叠加新特性。
 

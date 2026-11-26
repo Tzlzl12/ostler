@@ -1,8 +1,8 @@
 [package]
 name = "kernel-sdk-macros"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.97"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Author-side procedural macros for kernel plugin contracts"
 
 [lib]
@@ -10,6 +10,6 @@ proc-macro = true
 
 [dependencies]
 proc-macro2 = "1"
-quote = "1"
+quote.workspace = true
 syn = { version = "3", features = ["full"] }
-toml = "1"
+toml.workspace = true

@@ -104,16 +104,17 @@ struct Project {
 impl Project {
     fn new() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = root.parent().unwrap().parent().unwrap();
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .map(|path| {
                 if path.is_absolute() {
                     path
                 } else {
-                    root.join(path)
+                    workspace.join(path)
                 }
             })
-            .unwrap_or_else(|| root.join("target"));
+            .unwrap_or_else(|| workspace.join("target"));
         let directory = target.join(format!("client-generation-source-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         Self {
@@ -141,7 +142,7 @@ kernel-sdk = {{ path = {:?} }}
 [profile.release]
 lto = "fat"
 "#,
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("sdk")
+                Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("sdk")
             ),
         )
         .unwrap();

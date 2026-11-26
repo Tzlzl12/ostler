@@ -18,7 +18,7 @@ cleanup-b = []
 stop-error = []
 
 [dependencies]
-kernel-sdk = { package = "kernel-sdk", path = "../../sdk" }
+kernel-sdk = { package = "kernel-sdk", path = "../../../sdk" }
 
 [lib]
 crate-type = ["cdylib"]

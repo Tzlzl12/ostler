@@ -15,7 +15,7 @@ use crate::{
 };
 
 wasmtime::component::bindgen!({
-    path: "wit",
+    path: "../../wit",
     world: "plugin",
     imports: { default: async | trappable },
     exports: { default: async },

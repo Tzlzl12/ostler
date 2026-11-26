@@ -23,4 +23,4 @@
 
 现在已经可以从部署索引取得未编译候选，先规划，再通过 `prepare_activation` 只准备选中的组件。索引由部署者明确生成和发布，不按修改时间自动刷新，也不自动下载、扫描或升级正在运行的实例。
 
-接口细节以源码和 `cargo doc` 为准。能跑的例子在 `examples/README.md`。
+接口细节以源码和 `cargo doc` 为准。能跑的例子在 `crates/ostler/examples/README.md`。

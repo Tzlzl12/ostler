@@ -165,16 +165,17 @@ fn component(core: &[u8]) -> Vec<u8> {
 #[test]
 fn rust_contracts_survive_lto_inject_multiple_clients_and_reject_missing_declarations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = root.parent().unwrap().parent().unwrap();
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
         .map(|path| {
             if path.is_absolute() {
                 path
             } else {
-                root.join(path)
+                workspace.join(path)
             }
         })
-        .unwrap_or_else(|| root.join("target"));
+        .unwrap_or_else(|| workspace.join("target"));
     let project = target.join(format!("authoring-source-{}", std::process::id()));
     let build = target.join("authoring-build");
     fs::create_dir_all(project.join("src")).unwrap();
@@ -195,7 +196,7 @@ example-contracts = {{ path = {:?} }}
 [profile.release]
 lto = "fat"
 "#,
-        root.join("sdk"),
+        root.with_file_name("sdk"),
         root.join("examples/plugins/contracts")
     );
     fs::write(project.join("Cargo.toml"), &cargo_manifest).unwrap();

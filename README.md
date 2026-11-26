@@ -19,52 +19,55 @@
 ## 代码归属
 
 ```text
-src/
-  lib.rs                   统一公共导出；内部目录不构成新的公开 API
-  kernel/mod.rs            唯一运行时所有者、构造、授权入口及宿主驱动
-  kernel/artifact.rs       制品身份、无状态编译（ArtifactCompiler）、登记和制品声明查询
-  kernel/host.rs           受控宿主能力提供者（HostProvider）登记与 panic 隔离执行
-  kernel/state.rs          实例身份、来源（Wasm/Host）、权威状态、快照、实例声明及结束历史
-  kernel/calls.rs          能力句柄、精确版本绑定、HostClient、命令准入、FIFO 队列及嵌套调用
-  kernel/slot.rs           Wasm/Host 统一独占执行槽、解锁通知及排空等待
-  kernel/lifecycle.rs      激活/停止入口、依赖预检、批次提交及失败收尾
-  component.rs             Wasmtime Component Model、生成绑定及宿主 imports
-  assembly/mod.rs          授权候选选择、依赖展开及无副作用装配计划
-  assembly/activation.rs   装配执行、批次回执及按依赖逆序停止
-  config/mod.rs            源中立运行配置、文档解析及装配请求转换
-  config/builder.rs        一次性准备并交回 Kernel 和启动操作
-  config/application.rs    向已有 Kernel 应用配置，不拥有运行时
-  limits/mod.rs            实际执行限额及校验
-  limits/overrides.rs      参数请求及可选的宿主覆盖约束
-  policy.rs                程序侧行为授权，不从运行文档反序列化
-  package/mod.rs           目录包协议、限长读取及不可变描述
-  package/registry.rs      目录授权、制品登记、包查询及批量加载回执
-  package/build.rs         可选打包 API，不创建 Kernel 或执行插件
-  package/publish.rs       私有 no-replace 平台适配，不复制、不替换已有目标
-  client_generation.rs     可选具名 guest/host 字节客户端生成，纯清单到源码转换
-  manifest/mod.rs          业务声明及精确契约
-  manifest/artifact.rs     Wasm 产物中的声明元数据提取
-  profiler.rs              可选生命周期记录、有界存储和宿主快照
-  observation.rs           私有 tracing 阶段与异步上下文；与 Profiler 独立
-  operation.rs             操作观察者、结果及排队取消
-  error.rs                 运行及配置/包管理的结构化错误
+crates/
+  ostler/
+    src/
+      lib.rs                   统一公共导出；内部目录不构成新的公开 API
+      kernel/mod.rs            唯一运行时所有者、构造、授权入口及宿主驱动
+      kernel/artifact.rs       制品身份、无状态编译（ArtifactCompiler）、登记和制品声明查询
+      kernel/host.rs           受控宿主能力提供者（HostProvider）登记与 panic 隔离执行
+      kernel/state.rs          实例身份、来源（Wasm/Host）、权威状态、快照、实例声明及结束历史
+      kernel/calls.rs          能力句柄、精确版本绑定、HostClient、命令准入、FIFO 队列及嵌套调用
+      kernel/slot.rs           Wasm/Host 统一独占执行槽、解锁通知及排空等待
+      kernel/lifecycle.rs      激活/停止入口、依赖预检、批次提交及失败收尾
+      component.rs             Wasmtime Component Model、生成绑定及宿主 imports
+      assembly/mod.rs          授权候选选择、依赖展开及无副作用装配计划
+      assembly/activation.rs   装配执行、批次回执及按依赖逆序停止
+      config/mod.rs            源中立运行配置、文档解析及装配请求转换
+      config/builder.rs        一次性准备并交回 Kernel 和启动操作
+      config/application.rs    向已有 Kernel 应用配置，不拥有运行时
+      limits/mod.rs            实际执行限额及校验
+      limits/overrides.rs      参数请求及可选的宿主覆盖约束
+      policy.rs                程序侧行为授权，不从运行文档反序列化
+      package/mod.rs           目录包协议、限长读取及不可变描述
+      package/registry.rs      目录授权、制品登记、包查询及批量加载回执
+      package/build.rs         可选打包 API，不创建 Kernel 或执行插件
+      package/publish.rs       私有 no-replace 平台适配，不复制、不替换已有目标
+      client_generation.rs     可选具名 guest/host 字节客户端生成，纯清单到源码转换
+      manifest/mod.rs          业务声明及精确契约
+      manifest/artifact.rs     Wasm 产物中的声明元数据提取
+      profiler.rs              可选生命周期记录、有界存储和宿主快照
+      observation.rs           私有 tracing 阶段与异步上下文；与 Profiler 独立
+      operation.rs             操作观察者、结果及排队取消
+      error.rs                 运行及配置/包管理的结构化错误
+    examples/            宿主示例、作者源码、预构建插件包及维护打包入口
+    tests/               库集成测试与真实 guest 夹具
+  sdk/                   guest 作者接口
+  sdk-macros/            生成客户端、注入、分发及产物元数据
+  policy-macros/         编译期解析宿主策略并生成授权调用
+  cli/                   kernel-cli crate，生成 kernel bin
+    src/main.rs          入口、参数错误与进程退出
+    src/args.rs          clap 类型化命令及互斥输入
+    src/commands.rs      package / inspect / call 的宿主编排
+    tests/               真实 guest 的命令行行为验证
 wit/plugin.wit           唯一的固定动态交换协议
-sdk/                     guest 作者接口；macros/ 生成客户端、注入、分发及产物元数据
-policy-macros/           仅在编译期解析宿主策略、生成现有授权调用
-cli/                     独立 kernel-cli crate，生成 kernel bin，仅向下依赖库
-  src/main.rs              薄入口、参数错误与进程退出
-  src/args.rs              clap 类型化命令及互斥输入
-  src/commands.rs          package / inspect / call 的宿主编排
-  tests/                   真实 guest 的命令行行为验证
-examples/                分阶段宿主、plugins/ 作者源码、packages/ 预构建交付包及维护打包入口
-tests/                   子代理编写的集成测试与真实 guest 夹具
 ```
 
-核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`sdk/macros` 属于作者接口，`policy-macros` 只适配宿主策略；单独成包是 Rust 过程宏的编译要求，两者都不依赖 Wasmtime 或增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
+核心仍是一个宿主 crate；SDK 面向独立 guest 编译。`crates/sdk-macros` 属于作者接口，`policy-macros` 只适配宿主策略；单独成包是 Rust 过程宏的编译要求，两者都不依赖 Wasmtime 或增加运行时所有者。模块边界不自动成为公共 API，Wasmtime 生成类型也不从宿主包入口发布。
 
 已有子模块的模块入口统一放在 `src/<模块>/mod.rs`，相关实现留在同一目录，减少 `src/` 顶层文件；简单模块不因此强拆子文件。目录迁移不改变模块名称、可见性或公共 API。
 
-CLI 的 clap、JSON 展示和命令行生命周期编排只存在于 `kernel-cli`，不进入核心库依赖。workspace 默认成员为根 `ostler` 包；普通根目录 `cargo build` 只构建库，CLI 使用 `-p kernel-cli` 显式构建。`--workspace` 才覆盖全部成员；原根包二进制入口已移除，不保留旧位置参数协议。
+CLI 的 clap、JSON 展示和命令行生命周期编排只存在于 `kernel-cli`，不进入核心库依赖。虚拟工作区的默认成员为 `crates/ostler`；普通根目录 `cargo build` 只构建库，CLI 使用 `-p kernel-cli` 显式构建。`--workspace` 才覆盖全部成员；原根包二进制入口已移除，不保留旧位置参数协议。
 
 Kernel 是唯一公共运行时所有者，不另套 Manager。`kernel/` 只承载运行机制；配置、目录包、装配、限额、策略和观测各有独立归属，通过同一个 Kernel 应用操作，不维护平行的运行状态。`impl Kernel` 随职责放在对应模块，而不是全部堆在 `kernel/mod.rs`。目录来源元数据随制品保存；包查询派生自同一份状态。RuntimeConfig 是原生值或文档提供的运行选择，BehaviorPolicy 是程序行为授权，Limits 是实际执行值；可选 LimitAllowance 只约束显式参数请求。Builder 是一次性构造输入，AssemblyRequest／EnabledPlugins 是请求与回执，都不另建运行时。
 
@@ -83,7 +86,7 @@ cargo clippy --workspace --all-targets --all-features --locked -j2 -- -D warning
 cargo doc --workspace --all-features --no-deps --locked -j2
 ```
 
-示例消费者测试直接读取仓库交付的 `examples/packages`；需要原始 core 的 SDK／打包测试仍显式构建独立 Rust guest，再使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。嵌套构建继承 `CARGO_BUILD_JOBS`，未设置时默认一个编译任务；外层 `-j` 不等于测试线程数，也不能约束其他进程。
+示例消费者测试直接读取仓库交付的 `crates/ostler/examples/packages`；需要原始 core 的 SDK／打包测试仍显式构建独立 Rust guest，再使用 `wit-component` 包装为真实组件。无需安装 `cargo-component` 或 `wasm-tools`；第一次需要下载依赖。嵌套构建继承 `CARGO_BUILD_JOBS`，未设置时默认一个编译任务；外层 `-j` 不等于测试线程数，也不能约束其他进程。
 
 ### WSL／受限内存环境
 
@@ -100,7 +103,7 @@ scripts/cargo-safe test --workspace --locked
 
 ## 可运行示例
 
-库的正式示例放在 [`examples/`](examples/README.md)。插件源在 `examples/plugins`，预构建产物随仓库交付在 `examples/packages`；正常宿主只加载交付包，不隐式编译或打包。先直接运行，无需 Wasm target 或 `packaging` feature：
+库的正式示例放在 [`crates/ostler/examples/`](crates/ostler/examples/README.md)。插件源在 `crates/ostler/examples/plugins`，预构建产物随仓库交付在 `crates/ostler/examples/packages`；正常宿主只加载交付包，不隐式编译或打包。先直接运行，无需 Wasm target 或 `packaging` feature：
 
 ```sh
 scripts/cargo-safe run --locked --example minimal
@@ -115,32 +118,32 @@ scripts/cargo-safe run --locked --example profiler
 
 | 示例 | 学习内容 |
 | --- | --- |
-| [`minimal`](examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
-| [`interaction`](examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
-| [`assembly_choices`](examples/assembly_choices.rs) | 内嵌 TOML、一次获取多处歧义、复用宿主选择；只规划，不启动插件 |
-| [`existing_provider`](examples/existing_provider.rs) | 用实例 ID 跨批次复用运行中的提供者；停止消费者后再调用原提供者 |
-| [`artifact_unload`](examples/artifact_unload.rs) | 区分停止实例与卸载制品；在同一 Kernel 里释放额度并注册另一份包 |
-| [`profiler`](examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
-| [`build_plugin`](examples/build_plugin.rs) | 从 Cargo 插件项目构建 `wasm32-unknown-unknown` 产物并发布为目录包 |
-| [`packaging`](examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
-| [`plugins/`](examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
-| [`packages/`](examples/packages/) | 两个固定目录包及共同 `plugins.toml` 索引，正常运行的实际输入 |
-| [`prepare_plugins`](examples/prepare_plugins.rs) | 仅维护时调用打包和索引 API；不执行 Cargo 或插件 |
+| [`minimal`](crates/ostler/examples/minimal.rs) | 单个组件的读取、声明提取、安装、激活、驱动、调用、停止 |
+| [`interaction`](crates/ostler/examples/interaction.rs) | 显式读取配置与集合、纯转换请求、装配并查看计划、准备、驱动、调用、逆序停止 |
+| [`assembly_choices`](crates/ostler/examples/assembly_choices.rs) | 内嵌 TOML、一次获取多处歧义、复用宿主选择；只规划，不启动插件 |
+| [`existing_provider`](crates/ostler/examples/existing_provider.rs) | 用实例 ID 跨批次复用运行中的提供者；停止消费者后再调用原提供者 |
+| [`artifact_unload`](crates/ostler/examples/artifact_unload.rs) | 区分停止实例与卸载制品；在同一 Kernel 里释放额度并注册另一份包 |
+| [`profiler`](crates/ostler/examples/profiler.rs) | 保留 Builder 便利入口，展示宿主持有的结构化观测，失败后仍可查询 |
+| [`build_plugin`](crates/ostler/examples/build_plugin.rs) | 从 Cargo 插件项目构建 `wasm32-unknown-unknown` 产物并发布为目录包 |
+| [`packaging`](crates/ostler/examples/packaging.rs) | 配置单包输出预算、发布到新目录、查看结果并处理 `TargetExists`；需要真实 core 与 packaging feature |
+| [`plugins/`](crates/ostler/examples/plugins/) | uppercase 用共享 Uppercase trait；greeter 用专有普通 impl，并通过 UppercaseClient 调用依赖 |
+| [`packages/`](crates/ostler/examples/packages/) | 两个固定目录包及共同 `plugins.toml` 索引，正常运行的实际输入 |
+| [`prepare_plugins`](crates/ostler/examples/prepare_plugins.rs) | 仅维护时调用打包和索引 API；不执行 Cargo 或插件 |
 
 interaction 无参数选择默认案例，也保留通用显式格式：
 
 ```sh
-scripts/cargo-safe run --locked --example interaction -- examples/runtime.toml welcome example:greeter greet Ada
+scripts/cargo-safe run --locked --example interaction -- crates/ostler/examples/runtime.toml welcome example:greeter greet Ada
 # stdout: Hello, ADA!
 ```
 
 查看真实启动失败诊断：`scripts/cargo-safe run --locked --example interaction -- --low-memory`。固定包不变；实例化失败时输出失败实例与回滚情况，预期以状态码 1 退出。
 
-它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory> <new-delivery-root>`，在全新交付根目录生成组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`examples/README.md`](examples/README.md)。
+它的源码逐阶段展示库设计，不将加载和装配藏进 Builder。只有修改插件时才显式 build 并运行 `prepare_plugins <core-output-directory> <new-delivery-root>`，在全新交付根目录生成组件、清单和索引后清理 guest 编译中间产物；完整维护命令、两个作者入口的区别和失败语义见 [`crates/ostler/examples/README.md`](crates/ostler/examples/README.md)。
 
-依赖选择单独见 [`assembly_choices`](examples/README.md#批量装配歧义与复用选择)；输出是宿主演示如何消费库返回的数据，不需要额外配置文件。
+依赖选择单独见 [`assembly_choices`](crates/ostler/examples/README.md#批量装配歧义与复用选择)；输出是宿主演示如何消费库返回的数据，不需要额外配置文件。
 
-单包 API 教学另见 [`packaging`](examples/README.md#单包发布配置结果与拒绝覆盖)：显式构建已有 core，再按源码四步阅读，不与固定集合维护入口混用。
+单包 API 教学另见 [`packaging`](crates/ostler/examples/README.md#单包发布配置结果与拒绝覆盖)：显式构建已有 core，再按源码四步阅读，不与固定集合维护入口混用。
 
 ## 嵌入宿主
 
@@ -300,7 +303,7 @@ let (mut kernel, startup) = Kernel::builder()
 kernel.drive().await;
 let enabled = startup.wait().await?;
 // 用 enabled.instance(name) 找到本批 ID，再 capability / submit / drive。
-// 调用失败时也应显式尝试停止，展开的阶段写法见 examples/interaction.rs。
+// 调用失败时也应显式尝试停止，展开的阶段写法见 crates/ostler/examples/interaction.rs。
 let stopped = kernel.stop_batch(&enabled).await;
 if !stopped.is_success() {
     return Err(format!("partial stop failures: {:?}", stopped.results).into());
@@ -386,7 +389,7 @@ existing_instances = false
 - 宏返回普通 `BehaviorPolicy`，不是可用于 `const POLICY` 的常量值。可追加 `allow_*`，不能靠追加收紧权限；精确代际 ID 仍须在实例 Running 后由宿主调用 `grant_existing`。
 - 宏不接受运行参数、包名单或实例 ID，也不让运行用户文件获得授权能力。构建输入应可信且稳定，不承诺并发替换文件的原子快照。
 
-实际源文件和宿主见 [`examples/host-policy.toml`](examples/host-policy.toml)、[`examples/interaction.rs`](examples/interaction.rs)。
+实际源文件和宿主见 [`crates/ostler/examples/host-policy.toml`](crates/ostler/examples/host-policy.toml)、[`crates/ostler/examples/interaction.rs`](crates/ostler/examples/interaction.rs)。
 
 
 ### 可选的生命周期观测原型
@@ -419,7 +422,7 @@ for record in &snapshot.completed {
 - 丢弃 Operation 不取消工作。仅在驱动处理显式排队取消时记录 Cancelled；Kernel 在工作得到结果前被丢弃则为 Interrupted，不会代替 guest stop。没有捕获到的进程崩溃/OOM 不保证生成终态。
 - Profiler 不新增高频普通调用记录，也不提供 CPU/fuel 采样、内存统计、在线切换或增量游标；公共观测 API 仍是原型。普通调用诊断使用下面独立的 tracing 通道。
 
-完整可运行消费者见 [examples/profiler.rs](examples/profiler.rs)。采集开销实验（不作为性能阈值）：
+完整可运行消费者见 [crates/ostler/examples/profiler.rs](crates/ostler/examples/profiler.rs)。采集开销实验（不作为性能阈值）：
 
 ```sh
 cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- --ignored --nocapture
@@ -434,7 +437,7 @@ cargo test --locked -j2 --test profiler measure_assembly_collection_overhead -- 
 库不读取 `RUST_LOG`、不安装 subscriber、不创建隐藏线程。嵌入应用自行选择 subscriber；CLI、`interaction` 和 `profiler` 在参数解析成功后初始化一次 stderr、无 ANSI 的 subscriber。`RUST_LOG` 未设置或设置为空都明确为 `off`，例如：
 
 ```sh
-RUST_LOG=ostler=debug scripts/cargo-safe run --locked -p kernel-cli -- call --config examples/runtime.toml --instance welcome --capability example:greeter --method greet --data Ada
+RUST_LOG=ostler=debug scripts/cargo-safe run --locked -p kernel-cli -- call --config crates/ostler/examples/runtime.toml --instance welcome --capability example:greeter --method greet --data Ada
 RUST_LOG=ostler=debug scripts/cargo-safe run --locked --example interaction
 RUST_LOG=off scripts/cargo-safe run --locked --example profiler
 ```
@@ -507,7 +510,7 @@ dependencies = ["convert"]
 
 普通调用的依赖列表是允许使用的上界，不是静态分析得到的实际调用图。核在 resolve 与每次资源调用时都检查当前能力与方法，不能把其他命令或初始化时取得的句柄用来绕过限制。生命周期 init/stop 保留使用实例已声明、合法绑定依赖的规则；普通方法恰好叫 init 或 stop 不会变成生命周期入口。
 
-上面展示的是生成物格式，不是要求插件作者维护的源文件。`examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。维护示例 `prepare_plugins` 调用该 API，将交付物写入显式指定的全新交付根目录，不改写固定的 `examples/packages`。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
+上面展示的是生成物格式，不是要求插件作者维护的源文件。`crates/ostler/examples/plugins` 只维护 Rust 声明；`PluginPackager` 从 Wasm 的 `kernel.plugin.manifest.v1` custom section 提取，缺失、重复或无效元数据均报错，不回退到手写文件。维护示例 `prepare_plugins` 调用该 API，将交付物写入显式指定的全新交付根目录，不改写固定的 `crates/ostler/examples/packages`。`Manifest::from_wasm` 也可供自有构建系统使用；它只解析、不实例化，不能替代安装 ABI 校验或证明业务兼容。
 
 `Kernel::install` 用 `Error::ComponentCompile(_)` 表示引擎无法编译输入，用 `Error::ComponentAbiMismatch(_)` 表示组件已编译、但导入或导出与宿主接口不匹配。原先匹配 `Error::Abi(_)` 的宿主应改为匹配这两个变体；`register` 和批量加载报告通过 `ManagementError::Kernel` 保留相同分类，不需要开启 Profiler 或解析英文报错。
 
@@ -547,7 +550,7 @@ kernel call --config runtime.toml --instance welcome \
 
 ## 编写插件
 
-独立 guest crate 依赖 `kernel-sdk`。专有功能可以直接导出结构体的普通 impl，无需业务 trait 或共享接口 crate。需要共享契约、多方实现时，用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。对照 [greeter 的专有普通 impl](examples/plugins/greeter/src/lib.rs)、[uppercase 的 trait impl](examples/plugins/uppercase/src/lib.rs) 和 [共享 Uppercase 契约](examples/plugins/contracts/src/lib.rs)。
+独立 guest crate 依赖 `kernel-sdk`。专有功能可以直接导出结构体的普通 impl，无需业务 trait 或共享接口 crate。需要共享契约、多方实现时，用 `#[kernel_sdk::interface(id = "…", version = "…")]` 声明真实 Rust trait，同时生成 `TraitNameClient` 调用代理；Client 也实现该 trait，但调用经 Kernel 转发，不携带提供者业务对象。对照 [greeter 的专有普通 impl](crates/ostler/examples/plugins/greeter/src/lib.rs)、[uppercase 的 trait impl](crates/ostler/examples/plugins/uppercase/src/lib.rs) 和 [共享 Uppercase 契约](crates/ostler/examples/plugins/contracts/src/lib.rs)。
 
 - `#[kernel_sdk::plugin] mod plugin` 的插件 id 和发布版本默认取使用方 Cargo `package.name` 和 `package.version`，支持 `id`、`version` 独立覆盖；不扫描文件、不取宏 crate 自己的版本。普通 impl 导出的能力使用插件 id 和显式的 `api_version`；trait 导出的能力 id/协议版本仍由 interface 独立定义，`api_version` 不覆盖它们。
 - 存在实际启用的普通公开导出时，必须声明 `#[kernel_sdk::plugin(api_version = "1.0.0")]`，不回退到插件版本。多个普通导出 impl 共用这一版本；仅有 trait 导出或普通方法全部被 cfg 禁用时不要求填写，也允许为其他构建配置预置该参数。缺参、重复参数及非字符串参数在编译期报错，版本格式沿用清单解析时的 SemVer 校验。
@@ -683,7 +686,7 @@ mod plugin {
 
 停止释放实例的 Store，不自动移除编译制品。宿主不用该制品时，可调用 `Kernel::unload_artifact(id)` 同步归还一个制品名额并移除对应包登记。非 Ended 的实例会阻止卸载，`Error::ArtifactInUse` 给出占用者 ID；卸载不等待、不级联停止，也不清除已结束实例的诊断。
 
-计划和排队激活不保留制品。旧 `ArtifactId` 不会随同名包重载而复活；激活执行时重新查验，使用已卸载 ID 的批次不能启动。磁盘包和集合索引不变，仍可按当前授权及索引校验重新加载，获得新 ID。卸载保证归还名额，不保证进程 RSS 立即下降。见 [`artifact_unload` 示例](examples/README.md#停止实例与释放编译制品)。
+计划和排队激活不保留制品。旧 `ArtifactId` 不会随同名包重载而复活；激活执行时重新查验，使用已卸载 ID 的批次不能启动。磁盘包和集合索引不变，仍可按当前授权及索引校验重新加载，获得新 ID。卸载保证归还名额，不保证进程 RSS 立即下降。见 [`artifact_unload` 示例](crates/ostler/examples/README.md#停止实例与释放编译制品)。
 
 ### 限额不是完整沙箱承诺
 

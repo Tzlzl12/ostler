@@ -28,7 +28,7 @@ fn binaries() -> &'static ExampleBinaries {
     static BINARIES: LazyLock<ExampleBinaries> = LazyLock::new(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         // Nested so this build does not take the outer `cargo test` target lock.
-        let target = target_dir(&root).join("library-examples-build");
+        let target = target_dir().join("library-examples-build");
         fs::create_dir_all(&target).expect("create target directory");
         let lock_path = target.join("library-examples.lock");
         let lock_file = OpenOptions::new()
@@ -65,17 +65,19 @@ fn binaries() -> &'static ExampleBinaries {
     &BINARIES
 }
 
-fn target_dir(root: &Path) -> PathBuf {
+fn target_dir() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = root.parent().unwrap().parent().unwrap();
     std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .map(|path| {
             if path.is_absolute() {
                 path
             } else {
-                root.join(path)
+                workspace.join(path)
             }
         })
-        .unwrap_or_else(|| root.join("target"))
+        .unwrap_or_else(|| workspace.join("target"))
 }
 
 fn example_bin(target: &Path, name: &str) -> PathBuf {
@@ -159,8 +161,7 @@ fn examples_load_fixed_packages_and_print_the_documented_stdout() {
     );
     assert_eq!(minimal.stdout, b"HELLO\n");
 
-    let runtime =
-        target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-runtime-tests");
+    let runtime = target_dir().join("interaction-runtime-tests");
     let _ = fs::remove_dir_all(&runtime);
     let greeter = runtime.join("pkgs/greeter");
     let upper = runtime.join("pkgs/upper");
@@ -416,8 +417,7 @@ fn greeter_unknown_method_is_rejected_before_the_guest() {
 #[test]
 fn interaction_rejects_illegal_limit_documents_without_a_guest_response() {
     let built = binaries();
-    let runtime =
-        target_dir(Path::new(env!("CARGO_MANIFEST_DIR"))).join("interaction-limit-rejection");
+    let runtime = target_dir().join("interaction-limit-rejection");
     let _ = fs::remove_dir_all(&runtime);
     let cfg = runtime.join("cfg");
     fs::create_dir_all(&cfg).unwrap();

@@ -45,7 +45,7 @@ impl Drop for BuildLock {
     }
 }
 
-fn repository_root() -> &'static Path {
+fn crates_directory() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("CLI crate belongs to the repository workspace")
@@ -53,7 +53,10 @@ fn repository_root() -> &'static Path {
 
 fn build_directory() -> PathBuf {
     // Never contend with the outer cargo test process's target lock.
-    repository_root().join("target/cli-integration-build")
+    crates_directory()
+        .parent()
+        .unwrap()
+        .join("target/cli-integration-build")
 }
 
 fn build_lock() -> BuildLock {
@@ -71,7 +74,7 @@ fn build_lock() -> BuildLock {
 
 fn build(manifest: &str, extra: &[&str]) {
     let output = Command::new("cargo")
-        .current_dir(repository_root())
+        .current_dir(crates_directory().join("ostler"))
         .env(
             "CARGO_BUILD_JOBS",
             std::env::var_os("CARGO_BUILD_JOBS").unwrap_or_else(|| "1".into()),
@@ -145,7 +148,9 @@ pub fn failure(output: &Output, code: i32) {
 
 pub fn copy_package(name: &str, directory: &Path) {
     fs::create_dir_all(directory).expect("create package fixture directory");
-    let source = repository_root().join("examples/packages").join(name);
+    let source = crates_directory()
+        .join("ostler/examples/packages")
+        .join(name);
     for file in ["plugin.wasm", "plugin.toml"] {
         fs::copy(source.join(file), directory.join(file))
             .unwrap_or_else(|error| panic!("copy fixed {name}/{file}: {error}"));

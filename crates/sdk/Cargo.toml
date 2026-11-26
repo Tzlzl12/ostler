@@ -1,0 +1,10 @@
+[package]
+name = "kernel-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Rust author interface for kernel WebAssembly plugins"
+
+[dependencies]
+kernel-sdk-macros.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "std"] }

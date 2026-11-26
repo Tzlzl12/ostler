@@ -79,7 +79,12 @@ fn same_policy(actual: &BehaviorPolicy, expected: BehaviorPolicy) {
 }
 
 fn fixture_target() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/policy-fixtures")
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    root.parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/policy-fixtures")
 }
 
 fn kernel_path_toml() -> String {

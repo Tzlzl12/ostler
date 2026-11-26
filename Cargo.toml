@@ -1,64 +1,34 @@
-[package]
-name = "ostler"
+[workspace]
+members = [
+    "crates/ostler",
+    "crates/cli",
+    "crates/sdk",
+    "crates/sdk-macros",
+    "crates/policy-macros",
+]
+default-members = ["crates/ostler"]
+exclude = ["crates/ostler/examples/plugins"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-description = "A capability-oriented host for runtime-loaded WebAssembly plugins"
 
-[workspace]
-members = ["cli", "sdk", "sdk/macros", "policy-macros"]
-default-members = ["."]
-exclude = ["examples/plugins"]
-resolver = "3"
-
-[features]
-packaging = ["dep:wit-component", "dep:tempfile", "dep:rustix", "dep:windows-sys"]
-client-generation = ["dep:quote", "dep:syn"]
-
-[[example]]
-name = "prepare_plugins"
-required-features = ["packaging"]
-
-[[example]]
-name = "packaging"
-required-features = ["packaging"]
-
-[[example]]
-name = "build_plugin"
-required-features = ["packaging"]
-
-[dependencies]
-async-lock = "3.4.2"
-event-listener = "5.4.2"
+[workspace.dependencies]
 futures = "0.3"
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
-kernel-policy-macros = { version = "0.1.0", path = "policy-macros" }
-pin-project-lite = "0.2"
-quote = { version = "1", optional = true }
-semver = { version = "1", features = ["serde"] }
+kernel-policy-macros = { version = "0.1.0", path = "crates/policy-macros" }
+kernel-sdk-macros = { version = "0.1.0", path = "crates/sdk-macros" }
+ostler = { path = "crates/ostler" }
+quote = "1"
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-syn = { version = "3", optional = true, default-features = false, features = ["parsing", "printing"] }
-thiserror = "2"
-tempfile = { version = "3.27", optional = true }
-toml = "1"
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-wit-component = { version = "=0.263.0", optional = true }
-wasmparser = "=0.263.0"
-wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "async", "component-model"] }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1.1.6", optional = true, features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", optional = true, features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
-
-[dev-dependencies]
 serde_json = "1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry"] }
+toml = "1"
 wasm-encoder = "=0.263.0"
+wasmparser = "=0.263.0"
+wasmtime = { version = "=50.0.1", default-features = false }
+wit-bindgen = { version = "=0.63.0", default-features = false }
 wit-component = "=0.263.0"
-wat = "=1.263.0"
 
 [profile.dev]
 debug = 1

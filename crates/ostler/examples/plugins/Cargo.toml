@@ -3,7 +3,7 @@ members = ["contracts", "uppercase", "greeter"]
 resolver = "3"
 
 [workspace.dependencies]
-kernel-sdk = { path = "../../sdk" }
+kernel-sdk = { path = "../../../sdk" }
 example-contracts = { path = "contracts" }
 
 [profile.dev]

@@ -94,7 +94,7 @@ kernel-sdk = {{ path = {:?} }}
     "#,
     )
     .unwrap();
-    let target = root.join("target/authoring-build");
+    let target = root.parent().unwrap().join("target/authoring-build");
     let compiled = std::process::Command::new("cargo")
         .current_dir(directory.path())
         .env("CARGO_BUILD_JOBS", "1")

@@ -1,0 +1,55 @@
+[package]
+name = "ostler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A capability-oriented host for runtime-loaded WebAssembly plugins"
+
+[features]
+packaging = ["dep:wit-component", "dep:tempfile", "dep:rustix", "dep:windows-sys"]
+client-generation = ["dep:quote", "dep:syn"]
+
+[[example]]
+name = "prepare_plugins"
+required-features = ["packaging"]
+
+[[example]]
+name = "packaging"
+required-features = ["packaging"]
+
+[[example]]
+name = "build_plugin"
+required-features = ["packaging"]
+
+[dependencies]
+async-lock = "3.4.2"
+event-listener = "5.4.2"
+futures.workspace = true
+futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
+kernel-policy-macros.workspace = true
+pin-project-lite = "0.2"
+quote = { workspace = true, optional = true }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+sha2 = "0.10"
+syn = { version = "3", optional = true, default-features = false, features = ["parsing", "printing"] }
+thiserror = "2"
+tempfile = { version = "3.27", optional = true }
+toml.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+wit-component = { workspace = true, optional = true }
+wasmparser.workspace = true
+wasmtime = { workspace = true, features = ["std", "runtime", "cranelift", "async", "component-model"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", optional = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry"] }
+wasm-encoder.workspace = true
+wit-component.workspace = true
+wat = "=1.263.0"
