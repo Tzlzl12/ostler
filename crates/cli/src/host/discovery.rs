@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fs,
+    fmt, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -29,11 +29,12 @@ struct ToolConfig {
 }
 
 pub(crate) struct DiscoveredPackage {
-    package: PackageRef,
+    pub(super) package: PackageRef,
     descriptions: Descriptions,
 }
 
 pub(crate) struct Tool<'a> {
+    pub(super) package_index: usize,
     pub manifest: &'a Manifest,
     pub capability: &'a str,
     pub provided: &'a ProvidedCapability,
@@ -42,13 +43,14 @@ pub(crate) struct Tool<'a> {
 }
 
 impl DiscoveredPackage {
-    pub(crate) fn tools(&self) -> impl Iterator<Item = Tool<'_>> {
+    fn tools(&self, package_index: usize) -> impl Iterator<Item = Tool<'_>> {
         let manifest = self.package.manifest();
         manifest
             .provides
             .iter()
             .flat_map(move |(capability, provided)| {
                 provided.commands.keys().map(move |method| Tool {
+                    package_index,
                     manifest,
                     capability,
                     provided,
@@ -57,6 +59,27 @@ impl DiscoveredPackage {
                 })
             })
     }
+}
+
+impl fmt::Display for Tool<'_> {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            output,
+            "{} {}  {} {}  {}",
+            self.manifest.id,
+            self.manifest.version,
+            self.capability,
+            self.provided.version,
+            self.method
+        )
+    }
+}
+
+pub(crate) fn tools(packages: &[DiscoveredPackage]) -> impl Iterator<Item = Tool<'_>> {
+    packages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, package)| package.tools(index))
 }
 
 pub(crate) fn discover(config_path: &Path) -> HostResult<Vec<DiscoveredPackage>> {

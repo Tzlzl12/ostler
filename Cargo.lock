@@ -700,6 +700,7 @@ dependencies = [
  "clap",
  "futures",
  "ostler",
+ "semver",
  "serde",
  "serde_json",
  "toml",

@@ -49,6 +49,41 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Discover a plugin command, start its dependencies, and run it once.
+    Run(RunArgs),
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct RunArgs {
+    #[arg(long, value_name = "path")]
+    pub tool_config: PathBuf,
+    #[arg(long, value_name = "name", required_unless_present = "interactive")]
+    pub capability: Option<String>,
+    #[arg(long, value_name = "name", required_unless_present = "interactive")]
+    pub method: Option<String>,
+    #[arg(long, value_name = "package-id")]
+    pub plugin: Option<String>,
+    #[arg(long, value_name = "semver", requires = "plugin")]
+    pub plugin_version: Option<semver::Version>,
+    /// Prompt for a command and any missing inputs before executing.
+    #[arg(long, conflicts_with = "stdin")]
+    pub interactive: bool,
+    /// Supply a described JSON field. May be repeated for distinct keys.
+    #[arg(long = "arg", value_name = "key=value", group = "input")]
+    pub fields: Vec<String>,
+    /// Supply the complete JSON input object.
+    #[arg(long, value_name = "json", group = "input")]
+    pub json_input: Option<String>,
+    /// Supply UTF-8 request bytes.
+    #[arg(long, value_name = "text", group = "input")]
+    pub data: Option<String>,
+    /// Read bounded request bytes from this file.
+    #[arg(long, value_name = "path", group = "input")]
+    pub input_file: Option<PathBuf>,
+    /// Explicitly read bounded request bytes from standard input.
+    #[arg(long, group = "input")]
+    pub stdin: bool,
 }
 
 #[derive(Args)]

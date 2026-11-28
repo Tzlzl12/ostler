@@ -6,11 +6,11 @@ use std::{
 use serde_json::json;
 
 use super::CommandResult;
-use crate::host::{self, DiscoveredPackage};
+use crate::host;
 
 pub(super) fn list(config: &Path, json: bool) -> CommandResult<()> {
     let packages = host::discover(config)?;
-    let tools = packages.iter().flat_map(DiscoveredPackage::tools);
+    let tools = host::tools(&packages);
     let mut stdout = io::stdout().lock();
     if json {
         let tools: Vec<_> = tools
@@ -34,15 +34,7 @@ pub(super) fn list(config: &Path, json: bool) -> CommandResult<()> {
         writeln!(stdout)?;
     } else {
         for tool in tools {
-            writeln!(
-                stdout,
-                "{} {}  {} {}  {}",
-                tool.manifest.id,
-                tool.manifest.version,
-                tool.capability,
-                tool.provided.version,
-                tool.method
-            )?;
+            writeln!(stdout, "{tool}")?;
             if let Some(description) = tool.description {
                 if let Some(summary) = &description.summary {
                     writeln!(stdout, "  {}", summary.escape_debug())?;

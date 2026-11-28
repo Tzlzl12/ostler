@@ -1,5 +1,7 @@
 mod description;
 mod discovery;
+mod invocation;
+mod payload;
 
 use std::{
     error::Error,
@@ -10,7 +12,10 @@ use std::{
 
 use serde::de::DeserializeOwned;
 
-pub(crate) use discovery::{DiscoveredPackage, discover};
+pub(crate) use description::{Encoding, Parameter};
+pub(crate) use discovery::{Tool, discover, tools};
+pub(crate) use invocation::{InvocationOutcome, execute_tool, invoke};
+pub(crate) use payload::JsonArguments;
 
 type HostResult<T> = Result<T, Box<dyn Error>>;
 

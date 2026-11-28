@@ -1,15 +1,20 @@
+mod run;
 mod tools;
 
 use std::{
     error::Error,
     fs::File,
     io::{self, Read, Write},
+    path::Path,
 };
 
 use futures::executor::block_on;
 use ostler::{BehaviorPolicy, Kernel, Manifest, PluginPackager};
 
-use crate::args::{CallArgs, Command};
+use crate::{
+    args::{CallArgs, Command},
+    host::{self, InvocationOutcome},
+};
 
 type CommandResult<T> = Result<T, Box<dyn Error>>;
 
@@ -59,6 +64,7 @@ pub(crate) fn run(command: Command) -> CommandResult<()> {
         }
         Command::Call(args) => call(args),
         Command::Tools { tool_config, json } => tools::list(&tool_config, json),
+        Command::Run(args) => run::execute(args),
     }
 }
 
@@ -92,7 +98,7 @@ fn inspect_text(output: &mut impl Write, manifest: &Manifest) -> io::Result<()> 
     }
     Ok(())
 }
-fn call(mut args: CallArgs) -> CommandResult<()> {
+fn call(args: CallArgs) -> CommandResult<()> {
     let policy = BehaviorPolicy::default()
         .allow_config_read()
         .allow_package_loading()
@@ -103,55 +109,56 @@ fn call(mut args: CallArgs) -> CommandResult<()> {
         .prepare()?;
     // Preparation resolves the actual configuration limits but executes no guest
     // code. Reject invalid input before driving the queued startup operation.
-    let payload = read_payload(&mut args, kernel.limits().max_payload_bytes)?;
-    let response = block_on(async {
-        kernel.drive().await;
-        let enabled = startup.wait().await?;
-        let response: CommandResult<Vec<u8>> = async {
-            let instance = enabled
-                .instance(&args.instance)
-                .ok_or("call instance was not started by this request")?;
-            let capability = kernel.capability(instance, &args.capability)?;
-            let operation = kernel.submit(&capability, &args.method, payload)?;
-            kernel.drive().await;
-            Ok(operation.wait().await?)
+    let payload = read_payload(
+        args.data,
+        args.input_file.as_deref(),
+        args.stdin,
+        kernel.limits().max_payload_bytes,
+    )?;
+    let outcome = block_on(host::invoke(
+        &mut kernel,
+        startup,
+        &args.instance,
+        &args.capability,
+        None,
+        &args.method,
+        payload,
+    ))?;
+    write_response(outcome)
+}
+
+fn write_response(outcome: InvocationOutcome) -> CommandResult<()> {
+    let mut cleanup_failed = false;
+    for entry in outcome.stopped.results {
+        if let Err(error) = entry.result {
+            eprintln!(
+                "{}",
+                format!("cleanup failed for {}: {error}", entry.name).escape_debug()
+            );
+            cleanup_failed = true;
         }
-        .await;
-        // Always attempt every stop, even after lookup, admission, or call errors.
-        let stopped = kernel.stop_batch(&enabled).await;
-        let mut cleanup_failed = false;
-        for entry in stopped.results {
-            if let Err(error) = entry.result {
-                eprintln!(
-                    "{}",
-                    format!("cleanup failed for {}: {error}", entry.name).escape_debug()
-                );
-                cleanup_failed = true;
-            }
-        }
-        if cleanup_failed {
-            return match response {
-                Err(error) => Err(error),
-                Ok(_) => Err("one or more plugins failed to stop".into()),
-            };
-        }
-        response
-    })?;
+    }
+    let response = outcome.response?;
+    if cleanup_failed {
+        return Err("one or more plugins failed to stop".into());
+    }
     // The response is a byte protocol: do not append a newline or render it.
     io::stdout().lock().write_all(&response)?;
     Ok(())
 }
 
-fn read_payload(args: &mut CallArgs, limit: usize) -> CommandResult<Vec<u8>> {
-    if let Some(data) = args.data.take() {
+fn read_payload(
+    data: Option<String>, input_file: Option<&Path>, stdin: bool, limit: usize,
+) -> CommandResult<Vec<u8>> {
+    if let Some(data) = data {
         check_payload_size(data.len(), limit)?;
         return Ok(data.into_bytes());
     }
-    if let Some(path) = &args.input_file {
+    if let Some(path) = input_file {
         let file = File::open(path)?;
         return read_bounded(file, limit);
     }
-    if args.stdin {
+    if stdin {
         return read_bounded(io::stdin().lock(), limit);
     }
     Ok(Vec::new())

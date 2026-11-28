@@ -55,9 +55,9 @@ pub(crate) struct Parameter {
     pub name: String,
     kind: ParameterKind,
     #[serde(default)]
-    required: bool,
+    pub required: bool,
     default: Option<toml::Value>,
-    help: Option<String>,
+    pub help: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,8 +161,8 @@ impl CommandDescription {
             if let Some(help) = &param.help {
                 property.insert("description".into(), json!(help));
             }
-            if let Some(default) = &param.default {
-                property.insert("default".into(), json!(default));
+            if let Some(default) = param.default_value() {
+                property.insert("default".into(), default);
             }
             properties.insert(param.name.clone(), Value::Object(property));
             if param.required {
@@ -175,6 +175,39 @@ impl CommandDescription {
             "required": required,
             "additionalProperties": false,
         }))
+    }
+}
+
+impl Parameter {
+    pub(super) fn default_value(&self) -> Option<Value> {
+        self.default.as_ref().map(|value| json!(value))
+    }
+
+    pub(crate) fn parse_text(&self, text: &str) -> Result<Value, String> {
+        let result = match self.kind {
+            ParameterKind::String => return Ok(Value::String(text.to_owned())),
+            ParameterKind::Integer => text.parse::<i64>().map(Value::from).ok(),
+            ParameterKind::Boolean => text.parse::<bool>().map(Value::from).ok(),
+        };
+        result.ok_or_else(|| self.type_error())
+    }
+
+    pub(super) fn validate_value(&self, value: &Value) -> Result<(), String> {
+        let valid = match self.kind {
+            ParameterKind::String => value.is_string(),
+            ParameterKind::Integer => value.is_i64(),
+            ParameterKind::Boolean => value.is_boolean(),
+        };
+        valid.then_some(()).ok_or_else(|| self.type_error())
+    }
+
+    fn type_error(&self) -> String {
+        let expected = match self.kind {
+            ParameterKind::String => "string",
+            ParameterKind::Integer => "signed 64-bit integer",
+            ParameterKind::Boolean => "boolean (true or false)",
+        };
+        format!("parameter {:?} expects {expected}", self.name)
     }
 }
 
