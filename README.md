@@ -540,13 +540,28 @@ kernel call --config runtime.toml --instance welcome \
   --capability example:greeter --method greet --data Ada
 ```
 
+将以下内容保存为仓库根目录下的 `tools.toml`，即可使用随仓库交付的插件集合。
+
+```toml
+format_version = 1
+collections = ["crates/ostler/examples/packages/plugins.toml"]
+```
+
+```sh
+kernel tools --tool-config tools.toml --json
+kernel run --tool-config tools.toml \
+  --capability example:greeter --method greet --data Ada
+kernel run --tool-config tools.toml --interactive
+```
+
 - `package` 必须显式指定 `--out-dir <directory>`，目标必须不存在，不默认输出到当前目录，也不追加 `dist/`、插件名或其他子目录。复用库的 `PluginPackager`，严格新目录发布及平台／失败边界与库 API 相同，不调用 Cargo。
 - `inspect <package-directory>` 默认显示身份、能力、命令、依赖及命令授权；`--json` 输出 Manifest。它复用 `read_package_manifest` 的固定文件名、64 KiB 限长和普通文件检查，只读 `plugin.toml`，不读取或核对 `plugin.wasm`。
 - `generate-client <package-directory>` 同样只读取清单，必须显式指定 `--capability`、`--client-name` 和 `--output`。复用库生成器，不运行 Wasm 或 Cargo。完成校验和源码生成后才创建输出文件；不创建父目录、不覆盖已有文件，IO 写入失败可能留下新建的部分文件。成功时 stdout 输出文件路径。
 - `call` 读取运行配置并驱动启动、一次调用和本批显式停止。`--data`、`--input-file`、`--stdin` 互斥；全部省略时发送空字节，不隐式等待标准输入。按配置实际 `max_payload_bytes` 检查输入，文件和 stdin 有界读取；启动准备可同步读取和编译组件，但输入错误在 guest 执行前返回。
-- CLI 程序固定授予读取所选配置、加载显式包目录和补充依赖的行为；运行文档不能授予权限，不扫描、下载或热更新插件。实例仅在该进程内存在，无后台服务或独立 start/stop 命令。
-- 调用或本地准入失败仍尝试清理；清理失败不返回成功。清理成功后才将响应原始字节写到 stdout，不追加换行、不自动包 JSON。声明查询的文本／JSON 和打包产物目录同样写到 stdout，诊断仅写 stderr。
-- 退出码为成功 `0`、操作失败 `1`、参数错误 `2`；`--help`、`--version` 正常退出。无交互确认；stderr 诊断转义控制字符，不输出 ANSI 颜色。为保持业务协议，call 的 stdout 不做终端过滤，不要直接显示不可信原始字节。
+- `tools` 按工具配置发现插件，输出命令目录。默认输出文本，`--json` 同时输出已声明的输入 schema。发现阶段读取清单和可选的 `commands.toml`，无需加载 Wasm。
+- `run` 按能力和方法选择命令，可用 `--plugin` 和 `--plugin-version` 消歧。校验参数后，只启动目标与所需依赖。声明 JSON 输入的命令接受重复的 `--arg key=value` 或一个 `--json-input` 对象。其余命令接受 `--data`、`--input-file` 或 `--stdin`。`--interactive` 会在执行前提示选择目标或补齐输入，与 `--stdin` 互斥。配置字段和输入规则见[命令行章节](docs/src/cli.md)。
+- CLI 程序负责授权。配置文件只提供输入，`run` 仅授权发现所得的包目录及依赖启动。实例随单次调用进程存在。
+- `call` 和 `run` 在成功启动后都会尝试清理本批实例，清理失败会报错。成功响应以原始字节写到 stdout，不附加换行或自动包装成 JSON。交互提示、日志和诊断写到 stderr，诊断转义控制字符且不输出 ANSI 颜色。CLI 的退出码为成功 `0`、操作失败 `1`、参数错误 `2`，`--help` 和 `--version` 正常退出。
 
 ## 编写插件
 
