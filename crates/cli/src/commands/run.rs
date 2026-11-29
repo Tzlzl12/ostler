@@ -81,10 +81,17 @@ fn prepare_payload(
         } else {
             let mut arguments = JsonArguments::from_fields(&args.fields, description)?;
             if let Some(wizard) = wizard {
+                let mut size = arguments.encoded_len()?;
+                check_payload_size(size, limit)?;
                 for param in &description.params {
                     if !arguments.contains(&param.name)
-                        && let Some(value) = wizard.parameter(param, limit)?
+                        && let Some(value) = wizard
+                            .parameter(param, limit)?
+                            .or_else(|| param.default_value())
                     {
+                        let separator = usize::from(size > 2); // `{}` has no entries yet.
+                        size += separator + JsonArguments::encoded_entry_len(&param.name, &value)?;
+                        check_payload_size(size, limit)?;
                         arguments.insert(param.name.clone(), value);
                     }
                 }

@@ -45,6 +45,16 @@ impl JsonArguments {
         self.0.insert(name, value);
     }
 
+    pub(crate) fn encoded_len(&self) -> HostResult<usize> {
+        Ok(self.encode_values()?.len())
+    }
+
+    pub(crate) fn encoded_entry_len(name: &str, value: &Value) -> HostResult<usize> {
+        // A compact JSON pair [key,value] uses the same bytes as key:value,
+        // except for the surrounding brackets (both separators are one byte).
+        Ok(serde_json::to_vec(&(name, value))?.len() - 2)
+    }
+
     pub(crate) fn encode(mut self, description: &CommandDescription) -> HostResult<Vec<u8>> {
         for (key, value) in &self.0 {
             description.parameter(key)?.validate_value(value)?;
@@ -60,6 +70,10 @@ impl JsonArguments {
                 self.insert(param.name.clone(), default);
             }
         }
+        self.encode_values()
+    }
+
+    fn encode_values(&self) -> HostResult<Vec<u8>> {
         Ok(serde_json::to_vec(&self.0)?)
     }
 }

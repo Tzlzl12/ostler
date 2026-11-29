@@ -179,7 +179,7 @@ impl CommandDescription {
 }
 
 impl Parameter {
-    pub(super) fn default_value(&self) -> Option<Value> {
+    pub(crate) fn default_value(&self) -> Option<Value> {
         self.default.as_ref().map(|value| json!(value))
     }
 
