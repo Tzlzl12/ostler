@@ -55,11 +55,13 @@ impl Kernel {
                             path: index.clone(),
                             source,
                         })?;
-                    self.authorize_package_directory(
-                        absolute
-                            .parent()
-                            .expect("an absolute index path has a parent"),
-                    )?;
+                    let directory = absolute.parent().ok_or_else(|| {
+                        ManagementError::InvalidConfig(format!(
+                            "collection index path has no parent directory: {}",
+                            absolute.display()
+                        ))
+                    })?;
+                    self.authorize_package_directory(directory)?;
                     Ok(PluginCollection::read(&absolute, &collection_limits)?)
                 })
                 .collect::<Result<Vec<_>, ManagementError>>()?;
