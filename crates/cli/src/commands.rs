@@ -143,7 +143,9 @@ fn write_response(outcome: InvocationOutcome) -> CommandResult<()> {
         return Err("one or more plugins failed to stop".into());
     }
     // The response is a byte protocol: do not append a newline or render it.
-    io::stdout().lock().write_all(&response)?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&response)?;
+    stdout.flush()?;
     Ok(())
 }
 
