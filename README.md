@@ -234,6 +234,8 @@ plugins/
 
 `build_collection_index(root, relative_package_directories, &CollectionLimits)` 逐包有界读取明确给出的目录，比较外部清单与最终组件内嵌清单，计算 SHA-256，返回确定性 TOML，不写盘或创建 Kernel。部署者将结果与完整包目录一起发布；包内容不原地修改，版本切换、旧目录保留和删除均不由 Kernel 自动管理。
 
+宿主已有部署元数据时，可直接用 `PackageRef::from_declaration(directory, manifest, expected_sha256)` 构造候选并传给 `InstanceCandidate::new`。摘要是完整 `plugin.wasm` 的 32 字节 SHA-256。构造时固定目录并校验清单，此时目录可以尚未创建。选中该包后，Kernel 按目录授权和已验证制品的复用规则准备组件；首次加载会核验摘要和内嵌清单。这条路径无需 `plugins.toml` 或包内的 `plugin.toml`。
+
 `PluginCollection::read(index_path, &CollectionLimits)` 只读取索引，固定集合根目录并校验格式版本、身份、相对路径、摘要格式和嵌套 Manifest。它不读取各包 TOML 或 Wasm，不证明依赖完整、ABI 有效或实际可启动。`collection.package(&PackageId)` 精确查询并返回绑定此快照的 `PackageRef`，不是提前分配的 `ArtifactId`。
 
 ```rust

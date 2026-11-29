@@ -75,7 +75,7 @@ pub enum CollectionError {
     UnknownPackage(PackageId),
     #[error("invalid SHA-256 digest for package directory: {0}")]
     InvalidDigest(PathBuf),
-    #[error("component SHA-256 digest differs from collection declaration: {0}")]
+    #[error("component SHA-256 digest differs from package declaration: {0}")]
     DigestMismatch(PathBuf),
     #[error("package manifests disagree at {0}")]
     ManifestMismatch(PathBuf),
@@ -133,7 +133,7 @@ struct PackageSnapshot {
 
 #[derive(Debug)]
 enum SnapshotOrigin {
-    Indexed([u8; 32]),
+    ExpectedDigest([u8; 32]),
     Directory(u64),
 }
 
@@ -160,6 +160,33 @@ impl PackageRef {
         })))
     }
 
+    /// Declare a package from host metadata without reading its files.
+    ///
+    /// Relative directories are anchored to the current working directory now.
+    /// The manifest is validated here. The digest is an expected SHA-256 of
+    /// `plugin.wasm`; preparing this source requires the same authorization and
+    /// content verification as a package declared by a collection index.
+    pub fn from_declaration(
+        directory: impl AsRef<Path>, manifest: Manifest, expected_sha256: [u8; 32],
+    ) -> Result<Self, CollectionError> {
+        let directory = directory.as_ref();
+        let directory = std::path::absolute(directory).map_err(|source| CollectionError::Io {
+            path: directory.to_owned(),
+            source,
+        })?;
+        manifest
+            .validate()
+            .map_err(|source| CollectionError::Metadata {
+                path: directory.clone(),
+                source,
+            })?;
+        Ok(Self(Arc::new(PackageSnapshot {
+            directory,
+            manifest,
+            origin: SnapshotOrigin::ExpectedDigest(expected_sha256),
+        })))
+    }
+
     pub fn identity(&self) -> PackageId {
         identity(&self.0.manifest)
     }
@@ -174,14 +201,14 @@ impl PackageRef {
 
     pub(crate) fn digest(&self) -> Option<&[u8; 32]> {
         match &self.0.origin {
-            SnapshotOrigin::Indexed(digest) => Some(digest),
+            SnapshotOrigin::ExpectedDigest(digest) => Some(digest),
             SnapshotOrigin::Directory(_) => None,
         }
     }
 
     pub(crate) fn local_identity(&self) -> Option<u64> {
         match self.0.origin {
-            SnapshotOrigin::Indexed(_) => None,
+            SnapshotOrigin::ExpectedDigest(_) => None,
             SnapshotOrigin::Directory(id) => Some(id),
         }
     }
@@ -236,21 +263,10 @@ impl PluginCollection {
             if !paths.insert(path.clone()) {
                 return Err(CollectionError::DuplicatePath(path));
             }
-            let package_directory = directory.join(&path);
-            entry
-                .manifest
-                .validate()
-                .map_err(|source| CollectionError::Metadata {
-                    path: package_directory.clone(),
-                    source,
-                })?;
             let digest = parse_digest(&entry.sha256, &path)?;
-            let identity = identity(&entry.manifest);
-            let package = PackageRef(Arc::new(PackageSnapshot {
-                directory: package_directory,
-                manifest: entry.manifest,
-                origin: SnapshotOrigin::Indexed(digest),
-            }));
+            let package =
+                PackageRef::from_declaration(directory.join(path), entry.manifest, digest)?;
+            let identity = package.identity();
             if packages.insert(identity.clone(), package).is_some() {
                 return Err(CollectionError::DuplicatePackage(identity));
             }

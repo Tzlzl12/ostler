@@ -180,13 +180,13 @@ impl Kernel {
             // already supplied exactly the same verified compiled content.
             let directory = self.authorize_package_directory(package.directory())?;
             let identity = package.identity();
-            let indexed_digest = package.digest();
+            let expected_digest = package.digest();
             let existing = {
                 let state = self.shared.state();
                 match state.packages.get(&identity) {
                     Some(entry) => {
                         let manifest_matches = entry.info.manifest == *package.manifest();
-                        if indexed_digest.is_some_and(|digest| {
+                        if expected_digest.is_some_and(|digest| {
                             entry.digest != *digest || !manifest_matches
                         }) {
                             return Err(ManagementError::PackageContentConflict {
@@ -194,7 +194,7 @@ impl Kernel {
                             });
                         }
                         let known_source = entry.info.directories.contains(&directory);
-                        if indexed_digest.is_some() && entry.verified && known_source {
+                        if expected_digest.is_some() && entry.verified && known_source {
                             return Ok((entry.info_for_source(directory), false));
                         }
                         Some((entry.digest, manifest_matches, entry.verified, known_source))
@@ -202,19 +202,19 @@ impl Kernel {
                     None => None,
                 }
             };
-            // A directory snapshot without an indexed digest must always read
+            // A directory snapshot without an expected digest must always read
             // and verify the component before it can reuse a registration.
             let path = directory.join(package::COMPONENT_FILE);
             let bytes = context.measure(ProfilePhase::ComponentRead, || {
                 package::read_bytes(&path, self.shared.limits.max_component_bytes)
             })?;
             let digest = collection::digest(&bytes);
-            if indexed_digest.is_some_and(|expected| *expected != digest) {
+            if expected_digest.is_some_and(|expected| *expected != digest) {
                 return Err(CollectionError::DigestMismatch(path).into());
             }
             // Matching bytes and declarations inherit the artifact's previous
             // embedded-manifest check, but an explicit registration has none.
-            if indexed_digest.is_none() || !matches!(existing, Some((_, _, true, _))) {
+            if expected_digest.is_none() || !matches!(existing, Some((_, _, true, _))) {
                 context.measure(ProfilePhase::ManifestValidate, || {
                     collection::validate_embedded(package.manifest(), &bytes, &path)
                 })?;

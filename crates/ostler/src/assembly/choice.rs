@@ -129,7 +129,7 @@ fn source(hash: &mut Sha256, local: &mut Vec<LocalIdentity>, source: &PluginSour
             let manifest = package.manifest();
             text(hash, &manifest.id);
             version(hash, &manifest.version);
-            hash.update(package.digest().expect("indexed package digest"));
+            hash.update(package.digest().expect("declared package digest"));
         }
         PluginSource::Artifact(id) => {
             hash.update([1]);
