@@ -129,7 +129,7 @@ pub fn generate_host_client(
                     <Self as ::ostler::HostClient>::CAPABILITY,
                     <Self as ::ostler::HostClient>::VERSION,
                 )?;
-                Ok(Self { handle })
+                ::core::result::Result::Ok(Self { handle })
             }
 
             fn handle(&self) -> &::ostler::CapabilityHandle {
