@@ -137,23 +137,22 @@ impl Kernel {
     /// This host-only grant does not add it to a request or authorize another
     /// incarnation with the same name. Ended or foreign IDs cannot be granted.
     pub fn grant_existing(&mut self, instance: InstanceId) -> Result<()> {
-        let live = {
-            let state = self.shared.state();
-            let entry = state
-                .instances
-                .get(&instance)
-                .ok_or(Error::UnknownInstance)?;
-            if entry.phase != Phase::Running {
-                return Err(Error::NotReady);
-            }
+        let state = self.shared.state();
+        let entry = state
+            .instances
+            .get(&instance)
+            .ok_or(Error::UnknownInstance)?;
+        if entry.phase != Phase::Running {
+            return Err(Error::NotReady);
+        }
+        // Keep state locked through the grant so pruning sees the validated state.
+        // When both locks are held, acquire state before policy.
+        self.shared.policy().grant_existing(instance, |id| {
             state
                 .instances
-                .iter()
-                .filter(|(_, entry)| entry.phase == Phase::Running)
-                .map(|(&id, _)| id)
-                .collect()
-        };
-        self.shared.policy().grant_existing(instance, &live);
+                .get(id)
+                .is_some_and(|entry| entry.phase == Phase::Running)
+        });
         Ok(())
     }
 

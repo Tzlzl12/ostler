@@ -97,10 +97,12 @@ impl BehaviorPolicy {
         self
     }
 
-    pub(crate) fn grant_existing(&mut self, instance: InstanceId, live: &BTreeSet<InstanceId>) {
+    pub(crate) fn grant_existing(
+        &mut self, instance: InstanceId, is_running: impl FnMut(&InstanceId) -> bool,
+    ) {
         if let Scope::Only(instances) = &mut self.existing_instances {
             // Bound retained grants by live instances, not lifetime activations.
-            instances.retain(|instance| live.contains(instance));
+            instances.retain(is_running);
             instances.insert(instance);
         }
     }
