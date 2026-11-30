@@ -362,6 +362,8 @@ if !stopped.is_success() {
 
 ### 可选的编译期策略文件
 
+默认启用的 `compiled-policy` Cargo feature 提供 `behavior_policy!` 宏。只用 Rust 构造 `BehaviorPolicy` 的宿主可以设置 `default-features = false`。已关闭默认功能且调用该宏的宿主，需要在 `ostler` 依赖中显式添加 `features = ["compiled-policy"]`。
+
 行为策略既可以继续用 Rust 函数构造，也可以使用下面的编译期宏，无需宿主编写 `build.rs`：
 
 ```rust

@@ -55,10 +55,13 @@ pub use profiler::{
     ProfileSnapshot, Profiler,
 };
 
+#[cfg(feature = "compiled-policy")]
 #[doc(hidden)]
 pub use kernel_policy_macros::__behavior_policy;
 
 /// Read and validate a host policy TOML file during compilation.
+///
+/// Available with the default `compiled-policy` feature.
 ///
 /// Takes a string literal, relative to the calling package's manifest directory
 /// (not its source directory), or an absolute source path. No host build.rs is
@@ -78,6 +81,7 @@ pub use kernel_policy_macros::__behavior_policy;
 /// `allow_*` calls may append grants; they do not narrow a prior grant. Specific
 /// instance IDs still require the host's runtime `Kernel::grant_existing` call.
 /// See `examples/host-policy.toml` and `examples/interaction.rs` for a full use.
+#[cfg(feature = "compiled-policy")]
 #[macro_export]
 macro_rules! behavior_policy {
     ($source:literal $(,)?) => {

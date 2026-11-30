@@ -6,6 +6,8 @@ rust-version.workspace = true
 description = "A capability-oriented host for runtime-loaded WebAssembly plugins"
 
 [features]
+default = ["compiled-policy"]
+compiled-policy = ["dep:kernel-policy-macros"]
 packaging = ["dep:wit-component", "dep:tempfile", "dep:rustix", "dep:windows-sys"]
 client-generation = ["dep:quote", "dep:syn"]
 
@@ -21,12 +23,24 @@ required-features = ["packaging"]
 name = "build_plugin"
 required-features = ["packaging"]
 
+[[example]]
+name = "interaction"
+required-features = ["compiled-policy"]
+
+[[example]]
+name = "profiler"
+required-features = ["compiled-policy"]
+
+[[test]]
+name = "compiled_policy"
+required-features = ["compiled-policy"]
+
 [dependencies]
 async-lock = "3.4.2"
 event-listener = "5.4.2"
 futures.workspace = true
 futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
-kernel-policy-macros.workspace = true
+kernel-policy-macros = { workspace = true, optional = true }
 pin-project-lite = "0.2"
 quote = { workspace = true, optional = true }
 semver = { version = "1", features = ["serde"] }
