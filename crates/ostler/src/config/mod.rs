@@ -149,7 +149,11 @@ impl RuntimeConfig {
                 }
             }
         }
-        let snapshots = kernel.instances();
+        let snapshots = if self.allow_existing.is_empty() {
+            Vec::new()
+        } else {
+            kernel.instances()
+        };
         let mut existing = BTreeMap::new();
         let mut request = AssemblyRequest::new(self.roots.clone());
         for name in &self.allow_existing {
