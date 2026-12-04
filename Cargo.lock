@@ -703,6 +703,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "toml",
  "tracing-subscriber",
  "wasm-encoder 0.263.0",

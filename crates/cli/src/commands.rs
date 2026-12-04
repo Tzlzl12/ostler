@@ -42,8 +42,22 @@ pub(crate) fn run(command: Command) -> CommandResult<()> {
         } => {
             let manifest = ostler::read_package_manifest(directory)?;
             let source = ostler::generate_guest_client(&manifest, &capability, &client_name)?;
-            let mut file = File::options().write(true).create_new(true).open(&output)?;
-            file.write_all(source.as_bytes())?;
+            let parent = output
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".kernel-client-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let mut staging = builder.tempfile_in(parent)?;
+            staging.write_all(source.as_bytes())?;
+            staging
+                .persist_noclobber(&output)
+                .map_err(|error| error.error)?;
             writeln!(
                 io::stdout().lock(),
                 "{}",
