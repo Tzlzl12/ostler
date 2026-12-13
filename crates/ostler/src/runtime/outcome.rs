@@ -12,6 +12,8 @@ pub struct CycleEdge {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("request rejected: {self:?}")]
 pub enum Rejection {
+    ReentrantHostAccess,
+    InvalidDescriptor,
     AdmissionWaitFull,
     CommandTooLarge,
     Closing,
@@ -39,6 +41,7 @@ pub type NotStartedReason = Rejection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessFailure {
+    ReentrantHostAccess,
     DriverGone,
 }
 
@@ -46,10 +49,12 @@ pub enum AccessFailure {
 pub struct FaultSummary {
     pub id: InstanceId,
     pub fault: Fault,
+    pub disposal_failure: Option<Fault>,
 }
 
 #[derive(Debug, Clone)]
 pub enum ReturnedError {
+    NativeApplication(Box<[u8]>),
     GuestReported(GuestError),
 }
 
@@ -122,10 +127,11 @@ pub struct ShutdownReport {
 impl ShutdownReport {
     pub fn is_clean(&self) -> bool {
         self.terminated.iter().all(|m| {
-            matches!(
-                m.cleanup,
-                CleanupOutcome::Completed | CleanupOutcome::NotRequired
-            )
+            m.disposal_failure.is_none()
+                && matches!(
+                    m.cleanup,
+                    CleanupOutcome::Completed | CleanupOutcome::NotRequired
+                )
         })
     }
 }
@@ -135,6 +141,7 @@ pub struct MemberTermination {
     pub batch_key: Option<BatchKey>,
     pub reason: TerminationReason,
     pub cleanup: CleanupOutcome,
+    pub disposal_failure: Option<Fault>,
 }
 #[derive(Debug, Clone)]
 pub enum TerminationReason {
@@ -152,6 +159,7 @@ pub enum CleanupOutcome {
 }
 #[derive(Debug, Clone)]
 pub enum CleanupFailure {
+    NativeApplication(Box<[u8]>),
     Fault(Fault),
     Returned(GuestError),
     AfterExecution(CompletionFailure),
@@ -161,6 +169,8 @@ pub enum CleanupFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("shutdown failed: {self:?}")]
 pub enum ShutdownError {
+    ReentrantHostAccess,
+    OutcomeUnknown(AccessFailure),
     AlreadyClosed,
     ObserverLimit,
     DriverGone,

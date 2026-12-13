@@ -35,6 +35,9 @@ impl Runtime {
     /// Dropping this Future after registration releases the observation slot.
     /// The closing signal remains in effect.
     pub async fn shutdown(&self) -> Result<Arc<ShutdownReport>, ShutdownError> {
+        self.port
+            .check_access()
+            .map_err(|_| ShutdownError::ReentrantHostAccess)?;
         let (sender, receiver) = oneshot::channel();
         let (first, slot) = {
             let mut transport = self.port.transport.lock().unwrap();
@@ -50,7 +53,13 @@ impl Runtime {
             self.port.signal();
         }
         let _registration = registration?;
-        receiver.await.map_err(|_| ShutdownError::DriverGone)
+        self.port
+            .observe(receiver)
+            .await
+            .map_err(|reason| match reason {
+                AccessFailure::DriverGone => ShutdownError::DriverGone,
+                reason => ShutdownError::OutcomeUnknown(reason),
+            })
     }
 }
 
@@ -85,6 +94,7 @@ enum Phase {
 
 #[derive(Default)]
 struct Transport {
+    failed_disposal: bool,
     phase: Phase,
     queue: VecDeque<Command>,
     observers: Vec<Option<Observer>>,
@@ -116,6 +126,9 @@ impl Transport {
     }
 
     fn rejection(&self) -> Option<Rejection> {
+        if self.failed_disposal {
+            return Some(Rejection::DriverGone);
+        }
         match self.phase {
             Phase::Open => None,
             Phase::Finished(ShutdownError::DriverGone) => Some(Rejection::DriverGone),
@@ -132,7 +145,33 @@ pub(super) struct Port {
     driver: AtomicWaker,
 }
 
+pub(super) enum Submission {
+    Rejected(Rejection),
+    Unknown(AccessFailure),
+}
+
 impl Port {
+    pub(super) fn check_access(&self) -> Result<(), Rejection> {
+        if native::reentrant(self.id) {
+            Err(Rejection::ReentrantHostAccess)
+        } else {
+            Ok(())
+        }
+    }
+
+    // A ready reply remains authoritative even when the waiter moves into a
+    // callback. A pending reply would depend on this same Driver.
+    async fn observe<T>(&self, mut receiver: oneshot::Receiver<T>) -> Result<T, AccessFailure> {
+        poll_fn(|cx| match std::pin::Pin::new(&mut receiver).poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result.map_err(|_| AccessFailure::DriverGone)),
+            Poll::Pending if native::reentrant(self.id) => {
+                Poll::Ready(Err(AccessFailure::ReentrantHostAccess))
+            }
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+    }
+
     pub(super) fn register(&self, cx: &Context<'_>) {
         self.driver.register(cx.waker());
     }
@@ -157,12 +196,27 @@ impl Port {
         self.transport.lock().unwrap().queue.pop_front()
     }
 
+    pub(super) fn fail_disposal(&self) {
+        let mut transport = self.transport.lock().unwrap();
+        if matches!(transport.phase, Phase::Finished(_)) {
+            return;
+        }
+        transport.failed_disposal = true;
+        drop(transport);
+        self.driver.wake();
+    }
+
+    pub(super) fn failed_disposal(&self) -> bool {
+        self.transport.lock().unwrap().failed_disposal
+    }
+
     pub(super) fn finish(&self, report: Option<&Arc<ShutdownReport>>) {
-        let (queue, observers) = {
+        let (queue, observers, report) = {
             let mut transport = self.transport.lock().unwrap();
             if matches!(transport.phase, Phase::Finished(_)) {
                 return;
             }
+            let report = report.filter(|_| !transport.failed_disposal);
             transport.phase = Phase::Finished(if report.is_some() {
                 ShutdownError::AlreadyClosed
             } else {
@@ -171,6 +225,7 @@ impl Port {
             (
                 std::mem::take(&mut transport.queue),
                 std::mem::take(&mut transport.observers),
+                report,
             )
         };
         drop(self.driver.take());
@@ -190,6 +245,7 @@ impl Port {
         let mut acquire = pin!(self.admission.acquire(bytes, call));
         let mut timer = None;
         poll_fn(|cx| {
+            self.check_access()?;
             if clock.now() >= deadline {
                 return Poll::Ready(Err(Rejection::DeadlineExceeded));
             }
@@ -218,32 +274,56 @@ impl Port {
     where
         E: From<Rejection> + From<AccessFailure>,
     {
+        match self.submit(bytes, call, timeout, make).await {
+            Ok(reply) => reply,
+            Err(Submission::Rejected(reason)) => Err(reason.into()),
+            Err(Submission::Unknown(reason)) => Err(reason.into()),
+        }
+    }
+
+    // Before envelope creation the caller retains its input. Afterwards
+    // rejection travels with the envelope, returning the original provider.
+    pub(super) async fn submit<T, E>(
+        &self, bytes: usize, call: bool, timeout: Duration,
+        make: impl FnOnce(Ticket<T, E>) -> Command,
+    ) -> Result<Result<T, E>, Submission> {
+        use Submission::Rejected;
+        self.check_access().map_err(Rejected)?;
         let clock = &self.config.clock;
         let deadline = clock
             .now()
             .checked_add(timeout)
-            .ok_or(Rejection::InvalidTimeout)?;
-        let permit = self.reserve(bytes, call, deadline).await?;
+            .ok_or(Rejected(Rejection::InvalidTimeout))?;
+        let permit = self
+            .reserve(bytes, call, deadline)
+            .await
+            .map_err(Rejected)?;
         let (reply, receiver) = oneshot::channel();
         let command = make(Ticket {
             deadline,
             permit,
             reply,
         });
-        // Clock is host code. Never invoke it under the transport lock.
-        if clock.now() >= deadline {
-            return Err(Rejection::DeadlineExceeded.into());
-        }
+        // Keep compaction, host clocks, rejection, drops and wakes outside
+        // the short transport lock.
+        let expired = clock.now() >= deadline;
         {
             let mut transport = self.transport.lock().unwrap();
-            if let Some(reason) = transport.rejection() {
-                return Err(reason.into());
+            let rejection = self
+                .check_access()
+                .err()
+                .or_else(|| transport.rejection())
+                .or_else(|| expired.then_some(Rejection::DeadlineExceeded));
+            if let Some(reason) = rejection {
+                drop(transport);
+                command.reject(reason);
+            } else {
+                transport.queue.push_back(command);
+                drop(transport);
+                self.driver.wake();
             }
-            transport.queue.push_back(command);
         }
-        self.driver.wake();
-        // Only the Driver may decide expiration after handoff.
-        receiver.await.map_err(|_| AccessFailure::DriverGone)?
+        self.observe(receiver).await.map_err(Submission::Unknown)
     }
 }
 
@@ -271,11 +351,18 @@ impl Engine {
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| RuntimeCreateError::IdExhausted)?;
+        // Each queued command owns an admission permit. Reserve the exact
+        // maximum before sharing the transport, avoiding allocation under lock.
+        let mut transport = Transport::default();
+        transport
+            .queue
+            .try_reserve_exact(config.limits.admission.max_external_requests)
+            .map_err(|_| RuntimeCreateError::Invalid("max_external_requests"))?;
         let port = Arc::new(Port {
             id: RuntimeId(id),
             admission: Admission::new(&config.limits.admission),
             config,
-            transport: Mutex::default(),
+            transport: Mutex::new(transport),
             driver: AtomicWaker::new(),
         });
         let runtime = Runtime {

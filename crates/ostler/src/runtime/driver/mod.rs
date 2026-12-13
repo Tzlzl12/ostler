@@ -3,7 +3,7 @@ mod execution;
 mod lifecycle;
 mod plan;
 use super::*;
-use crate::engine::backend::{Backend, Invocation};
+use crate::engine::backend::{Backend as WasmBackend, Invocation};
 use execution::{Active, Internal, Pending, Work};
 use futures::{
     channel::{mpsc, oneshot},
@@ -11,6 +11,8 @@ use futures::{
     stream::{FuturesUnordered, Stream},
 };
 use lifecycle::{Activation, Drain};
+use native::Native;
+use provide::{Offering, Provide};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::poll_fn,
@@ -25,6 +27,7 @@ type Stop = Ticket<StopReport, StopError>;
 type Root = Ticket<Vec<u8>, CallError>;
 
 pub(super) enum Command {
+    Provide(Offering, Provide),
     Start(ActivationBatch, Start),
     Stop(Box<[InstanceId]>, Stop),
     Call(InstanceId, Call, Root),
@@ -49,6 +52,7 @@ impl Command {
             };
         }
         match self {
+            Self::Provide(_, t) => check!(t),
             Self::Start(_, t) => check!(t),
             Self::Stop(_, t) => check!(t),
             Self::Call(_, _, t) => check!(t),
@@ -57,8 +61,9 @@ impl Command {
             Self::Snapshot(t) => check!(t),
         }
     }
-    fn reject(self, reason: Rejection) {
+    pub(super) fn reject(self, reason: Rejection) {
         match self {
+            Self::Provide(spec, t) => t.send(Err((reason, spec))),
             Self::Start(batch, t) => {
                 drop(batch);
                 t.send(Err(reason.into()))
@@ -85,11 +90,15 @@ struct Entry {
     slot: Slot,
     queue: VecDeque<Pending>,
     initialized: bool,
-    entered_init: bool,
+    needs_stop: bool,
+}
+enum Backend {
+    Wasm(Box<WasmBackend>),
+    Native(Native),
 }
 enum Slot {
     Pending(Component),
-    Idle(Box<Backend>),
+    Idle(Backend),
     Active(Active),
     Absent,
 }
@@ -105,7 +114,7 @@ impl Entry {
             slot: Slot::Pending(component),
             queue: VecDeque::new(),
             initialized: false,
-            entered_init: false,
+            needs_stop: false,
         }
     }
 }
@@ -168,6 +177,9 @@ impl Driver {
         let result = poll_fn(|cx| self.core.as_mut().unwrap().turn(cx)).await;
         drop(self.core.take());
         self.port.finish(result.as_ref().ok());
+        if self.port.failed_disposal() {
+            return Err(DriverFailure("abandoned native disposal failed"));
+        }
         result
     }
 }
@@ -200,7 +212,9 @@ impl Core {
             return Ok(());
         }
         match cmd {
-            Command::Start(..) | Command::Stop(..) => self.management.push_back(cmd),
+            Command::Provide(..) | Command::Start(..) | Command::Stop(..) => {
+                self.management.push_back(cmd)
+            }
             Command::Call(id, call, t) => self.root(id, call, t, cx)?,
             Command::Lookup(id, t) => t.send(
                 self.entry(id)
@@ -230,10 +244,18 @@ impl Core {
         Ok(())
     }
 
+    fn check_disposal(&self) -> Result<(), DriverFailure> {
+        if self.port.failed_disposal() {
+            return Err(DriverFailure("abandoned native disposal failed"));
+        }
+        Ok(())
+    }
+
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<DriverOutcome> {
         self.port.register(cx);
         let limit = self.port.config.limits.driver_turn_events;
         for _ in 0..limit {
+            self.check_disposal()?;
             let mut progress = false;
             if !self.closing && self.port.closing() {
                 self.closing = true;
@@ -244,24 +266,29 @@ impl Core {
             }
             if let Some(cmd) = self.port.pop() {
                 self.accept(cmd, cx)?;
+                self.check_disposal()?;
                 progress = true;
             }
             if let Poll::Ready(Some(req)) = Pin::new(&mut self.internal).poll_next(cx) {
                 self.route(req, cx)?;
                 progress = true;
             }
-            if let Poll::Ready(Some(work)) = Pin::new(&mut self.works).poll_next(cx) {
+            let work = Pin::new(&mut self.works).poll_next(cx);
+            self.check_disposal()?;
+            if let Poll::Ready(Some(work)) = work {
                 self.complete(work)?;
                 progress = true;
             }
             let mut nearest = None;
             progress |= self.prune(cx, &mut nearest);
+            self.check_disposal()?;
             if self.settle_residual()? {
                 progress = true;
             }
             if self.lifecycle(cx)? {
                 progress = true;
             }
+            self.check_disposal()?;
             if self.dispatch(cx)? {
                 progress = true;
             }
@@ -321,6 +348,7 @@ impl Core {
                 break;
             }
             track(match cmd {
+                Command::Provide(_, t) => t.deadline,
                 Command::Start(_, t) => t.deadline,
                 Command::Stop(_, t) => t.deadline,
                 _ => unreachable!(),

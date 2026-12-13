@@ -103,7 +103,7 @@ impl Core {
             let info = Arc::new(InstanceInfo {
                 id,
                 label: spec.label,
-                source: spec.component.info().clone(),
+                source: InstanceSource::Wasm(spec.component.info().clone()),
             });
             members.push((key, id));
             entries.push((id, Entry::pending(info, spec.component, bindings)));

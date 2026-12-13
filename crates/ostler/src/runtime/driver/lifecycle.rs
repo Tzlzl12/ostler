@@ -48,6 +48,7 @@ impl Core {
         }
         if let Some(cmd) = self.management.pop_front() {
             match cmd {
+                Command::Provide(spec, ticket) => self.provide(spec, ticket, cx),
                 Command::Start(batch, mut ticket) => {
                     let plan = match self.plan(batch) {
                         Ok(p) => p,
@@ -89,6 +90,49 @@ impl Core {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn provide(&mut self, spec: Offering, mut ticket: Provide, cx: &mut Context<'_>) {
+        let limits = &self.port.config.limits.instances;
+        let serial = self.last_id.checked_add(1);
+        let rejection = if spec.descriptor.contract().imports().next().is_some()
+            || spec
+                .descriptor
+                .validate(&self.engine.config().contract)
+                .is_err()
+        {
+            Some(Rejection::InvalidDescriptor)
+        } else if self.entries.len() >= limits.max_instances {
+            Some(Rejection::InstanceLimit)
+        } else if serial.is_none() {
+            Some(Rejection::IdExhausted)
+        } else {
+            self.before_commit(&mut ticket, cx)
+        };
+        if let Some(reason) = rejection {
+            ticket.send(Err((reason, spec)));
+            return;
+        }
+        self.last_id = serial.unwrap();
+        let id = InstanceId(self.port.id, self.last_id);
+        let info = Arc::new(InstanceInfo {
+            id,
+            label: spec.label,
+            source: InstanceSource::Native(*spec.descriptor),
+        });
+        self.entries.insert(
+            id,
+            Entry {
+                info: info.clone(),
+                bindings: BTreeMap::new(),
+                phase: InstanceStatus::Running,
+                slot: Slot::Idle(Backend::Native(spec.provider)),
+                queue: VecDeque::new(),
+                initialized: true,
+                needs_stop: true,
+            },
+        );
+        ticket.send(Ok(info));
     }
 
     fn before_commit<T, E>(
@@ -199,9 +243,10 @@ impl Core {
                         .get_or_insert(StartCause::Instantiate(FaultSummary {
                             id,
                             fault: f.clone(),
+                            disposal_failure: None,
                         }));
                 }
-                self.fault(id, f);
+                self.fault(id, f, None);
             }
         }
         Ok(())
@@ -225,7 +270,7 @@ impl Core {
         }
     }
 
-    pub(super) fn fault(&mut self, id: InstanceId, fault: Fault) {
+    pub(super) fn fault(&mut self, id: InstanceId, fault: Fault, disposal_failure: Option<Fault>) {
         self.record_activation_fault(id);
         let mut entry = self.entries.remove(&id).unwrap();
         for p in entry.queue.drain(..) {
@@ -234,8 +279,13 @@ impl Core {
         let mut member = MemberTermination {
             id,
             batch_key: None,
-            reason: TerminationReason::ExecutionFault(FaultSummary { id, fault }),
-            cleanup: if entry.entered_init {
+            reason: TerminationReason::ExecutionFault(FaultSummary {
+                id,
+                fault,
+                disposal_failure: disposal_failure.clone(),
+            }),
+            disposal_failure,
+            cleanup: if entry.needs_stop {
                 CleanupOutcome::UnsafeToInvoke
             } else {
                 CleanupOutcome::NotRequired
@@ -290,7 +340,7 @@ impl Core {
         }
         if let Some(&id) = d.order.last() {
             if let Some(e) = self.entries.get_mut(&id) {
-                if e.entered_init {
+                if e.needs_stop {
                     e.phase = InstanceStatus::Stopping;
                     if let Some(at) = self
                         .now()
@@ -298,13 +348,10 @@ impl Core {
                     {
                         self.stop(id, at)?;
                     } else {
-                        self.terminate(
-                            id,
-                            CleanupOutcome::Failed(CleanupFailure::InvalidDeadline),
-                        )?;
+                        self.dispose_without_stop(id)?;
                     }
                 } else {
-                    self.terminate(id, CleanupOutcome::NotRequired)?;
+                    self.terminate(id, CleanupOutcome::NotRequired, None)?;
                 }
             } else {
                 self.drain.as_mut().unwrap().order.pop();
@@ -338,17 +385,22 @@ impl Core {
         self.report.terminated = all.into_boxed_slice();
     }
     pub(super) fn stopped(
-        &mut self, id: InstanceId, result: Completed,
+        &mut self, id: InstanceId, result: Completed, native: bool, disposal_failure: Option<Fault>,
     ) -> Result<(), DriverFailure> {
         let cleanup = match result {
             Completed::Safe(Ok(_)) => CleanupOutcome::Completed,
+            Completed::Safe(Err(GuestError::Application(bytes))) if native => {
+                CleanupOutcome::Failed(CleanupFailure::NativeApplication(bytes.into_boxed_slice()))
+            }
             Completed::Safe(Err(error)) => CleanupOutcome::Failed(CleanupFailure::Returned(error)),
             Completed::Failed(f) => CleanupOutcome::Failed(CleanupFailure::AfterExecution(f)),
             Completed::Fault(f) => CleanupOutcome::Failed(CleanupFailure::Fault(f)),
         };
-        self.terminate(id, cleanup)
+        self.terminate(id, cleanup, disposal_failure)
     }
-    fn terminate(&mut self, id: InstanceId, cleanup: CleanupOutcome) -> Result<(), DriverFailure> {
+    pub(super) fn terminate(
+        &mut self, id: InstanceId, cleanup: CleanupOutcome, disposal_failure: Option<Fault>,
+    ) -> Result<(), DriverFailure> {
         let d = self
             .drain
             .as_mut()
@@ -366,6 +418,7 @@ impl Core {
             id,
             batch_key: d.keys.remove(&id),
             reason,
+            disposal_failure,
             cleanup,
         });
         Ok(())

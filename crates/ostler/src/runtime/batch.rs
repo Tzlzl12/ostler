@@ -124,36 +124,45 @@ impl ActivationBatch {
                     BindingTarget::New(k) => k.0.len(),
                 })?;
             }
-            let desc = spec.component.info().descriptor();
-            if let Some(m) = desc.metadata() {
-                charge(UNIT)?;
-                charge(m.name().len())?;
-                charge(m.version().to_string().len())?;
-            }
-            let contract = desc.contract();
-            for (alias, import) in contract.imports() {
-                charge(alias.len())?;
-                charge(match import.requirement() {
-                    crate::Requirement::Required => "required".len(),
-                    crate::Requirement::Optional => "optional".len(),
-                })?;
-            }
-            for (cap, methods) in contract.exports().chain(
-                contract
-                    .imports()
-                    .map(|(_, i)| (i.capability(), i.methods())),
-            ) {
-                charge(UNIT)?;
-                charge(cap.name().len())?;
-                charge(cap.version().to_string().len())?;
-                for method in methods.iter() {
-                    charge(UNIT)?;
-                    charge(method.len())?;
-                }
-            }
+            charge(descriptor_weight(spec.component.info().descriptor())?)?;
         }
         Ok(n)
     }
+}
+
+pub(super) fn descriptor_weight(desc: &PluginDescriptor) -> Result<usize, Rejection> {
+    let mut n = 0usize;
+    let mut charge = |bytes| {
+        n = n.checked_add(bytes).ok_or(Rejection::CommandTooLarge)?;
+        Ok::<_, Rejection>(())
+    };
+    if let Some(m) = desc.metadata() {
+        charge(UNIT)?;
+        charge(m.name().len())?;
+        charge(m.version().to_string().len())?;
+    }
+    let contract = desc.contract();
+    for (alias, import) in contract.imports() {
+        charge(alias.len())?;
+        charge(match import.requirement() {
+            crate::Requirement::Required => "required".len(),
+            crate::Requirement::Optional => "optional".len(),
+        })?;
+    }
+    for (cap, methods) in contract.exports().chain(
+        contract
+            .imports()
+            .map(|(_, i)| (i.capability(), i.methods())),
+    ) {
+        charge(UNIT)?;
+        charge(cap.name().len())?;
+        charge(cap.version().to_string().len())?;
+        for method in methods.iter() {
+            charge(UNIT)?;
+            charge(method.len())?;
+        }
+    }
+    Ok(n)
 }
 
 pub struct InstanceBuilder {
@@ -239,6 +248,7 @@ impl Port {
     async fn start(
         self: &Arc<Self>, mut batch: ActivationBatch, timeout: Duration,
     ) -> Result<InstanceGroup, StartError> {
+        self.check_access()?;
         if timeout > self.config.limits.lifecycle.max_activation_timeout {
             return Err(Rejection::InvalidTimeout.into());
         }

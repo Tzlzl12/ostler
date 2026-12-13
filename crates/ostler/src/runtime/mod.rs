@@ -4,10 +4,12 @@ mod admission;
 mod batch;
 mod driver;
 mod limits;
+mod native;
 mod outcome;
 mod port;
+mod provide;
 
-use crate::{CapabilityId, Component, ComponentInfo, Engine, PluginContract};
+use crate::{CapabilityId, Component, ComponentInfo, Engine, PluginContract, PluginDescriptor};
 use admission::command_weight;
 use driver::Command;
 use port::{Port, Ticket};
@@ -18,8 +20,13 @@ pub use batch::{
 };
 pub use driver::Driver;
 pub use limits::*;
+pub use native::{
+    Caller, HostProvider, ProviderFuture, ProviderRequest, ProviderResult, ProviderSpec,
+    StopContext,
+};
 pub use outcome::*;
 pub use port::Runtime;
+pub use provide::ProvideError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeId(u64);
@@ -32,11 +39,25 @@ impl InstanceId {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum InstanceSource {
+    Wasm(ComponentInfo),
+    Native(PluginDescriptor),
+}
+impl InstanceSource {
+    pub fn descriptor(&self) -> &PluginDescriptor {
+        match self {
+            Self::Wasm(info) => info.descriptor(),
+            Self::Native(descriptor) => descriptor,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct InstanceInfo {
     id: InstanceId,
     label: Option<Label>,
-    source: ComponentInfo,
+    source: InstanceSource,
 }
 impl InstanceInfo {
     pub fn id(&self) -> InstanceId {
@@ -48,7 +69,7 @@ impl InstanceInfo {
     pub fn contract(&self) -> &PluginContract {
         self.source.descriptor().contract()
     }
-    pub fn source(&self) -> &ComponentInfo {
+    pub fn source(&self) -> &InstanceSource {
         &self.source
     }
 }
@@ -137,6 +158,7 @@ impl Instance {
     pub async fn call_with(
         &self, capability: &CapabilityId, method: &str, payload: Vec<u8>, options: CallOptions,
     ) -> Result<Vec<u8>, CallError> {
+        self.port.check_access()?;
         let limits = &self.port.config.limits.calls;
         if options.timeout.is_zero() {
             return Err(Rejection::DeadlineExceeded.into());
@@ -183,6 +205,7 @@ impl Port {
         self.config.limits.lifecycle.default_management_wait
     }
     async fn stop_many(&self, ids: &[InstanceId]) -> Result<StopReport, StopError> {
+        self.check_access()?;
         if ids.is_empty() || ids.len() > self.config.limits.instances.max_instances {
             return Err(Rejection::InvalidBatch.into());
         }

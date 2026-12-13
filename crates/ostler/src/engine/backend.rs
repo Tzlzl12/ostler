@@ -42,6 +42,10 @@ pub struct Fault {
     pub kind: FaultKind,
     pub message: Box<str>,
     pub truncated: bool,
+    /// Bounded secondary diagnostic when both polling and dropping the
+    /// borrowing Native future panicked. The primary message remains intact.
+    pub future_drop_failure: Option<Box<str>>,
+    pub future_drop_truncated: bool,
 }
 
 impl Fault {
@@ -75,6 +79,8 @@ impl Fault {
             kind,
             message: message.into_boxed_str(),
             truncated,
+            future_drop_failure: None,
+            future_drop_truncated: false,
         }
     }
 }

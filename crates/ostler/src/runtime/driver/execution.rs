@@ -21,7 +21,7 @@ impl<T> Sender<T> {
         self.0.send(value)
     }
 }
-type Actual = Result<(Backend, Wire<Vec<u8>>), Fault>;
+type Actual = Result<(Option<Backend>, Wire<Vec<u8>>), Fault>;
 
 pub(super) struct Internal {
     caller: InstanceId,
@@ -128,6 +128,7 @@ pub(super) struct Scope {
     pub(super) deadline: Instant,
     root: Option<u64>,
     depth: usize,
+    caller: Caller,
 }
 pub(super) struct Active {
     serial: u64,
@@ -193,6 +194,7 @@ enum Kind {
     Init,
     Call(Destination),
     Stop,
+    Dispose,
 }
 
 pub(super) struct Work {
@@ -200,6 +202,7 @@ pub(super) struct Work {
     serial: u64,
     kind: Kind,
     outcome: Actual,
+    disposal_failure: Option<Fault>,
 }
 
 pub(super) enum Completed {
@@ -209,14 +212,26 @@ pub(super) enum Completed {
 }
 
 impl Completed {
-    fn reply(self, id: InstanceId, destination: Destination) {
+    fn reply(
+        self, id: InstanceId, destination: Destination, native: bool,
+        disposal_failure: Option<Fault>,
+    ) {
         match destination {
             Destination::Root(t) => t.send(match self {
-                Self::Safe(result) => {
-                    result.map_err(|e| CallError::Returned(ReturnedError::GuestReported(e)))
-                }
+                Self::Safe(result) => result.map_err(|e| {
+                    CallError::Returned(match e {
+                        GuestError::Application(bytes) if native => {
+                            ReturnedError::NativeApplication(bytes.into_boxed_slice())
+                        }
+                        other => ReturnedError::GuestReported(other),
+                    })
+                }),
                 Self::Failed(f) => Err(CallError::AfterExecution(f)),
-                Self::Fault(fault) => Err(CallError::ExecutionFault(FaultSummary { id, fault })),
+                Self::Fault(fault) => Err(CallError::ExecutionFault(FaultSummary {
+                    id,
+                    fault,
+                    disposal_failure,
+                })),
             }),
             Destination::Child(tx) => {
                 let _ = tx.send(match self {
@@ -236,6 +251,7 @@ impl Core {
             deadline,
             root: None,
             depth: 0,
+            caller: Caller::Host,
         }
     }
     pub(super) fn root(
@@ -381,6 +397,7 @@ impl Core {
                     return Ok(());
                 }
                 scope.depth += 1;
+                scope.caller = Caller::Instance(msg.caller);
                 // Consumer-closed drains and immutable edges ensure only
                 // already admitted work or cleanup can reach a draining target.
                 if !self.entry(id).is_ok_and(|e| {
@@ -477,11 +494,16 @@ impl Core {
         self.launch(id, self.scope(deadline), Kind::Instantiate, None)
     }
     pub(super) fn init(&mut self, id: InstanceId, deadline: Instant) -> Result<(), DriverFailure> {
-        self.entries.get_mut(&id).unwrap().entered_init = true;
+        self.entries.get_mut(&id).unwrap().needs_stop = true;
         self.launch(id, self.scope(deadline), Kind::Init, Some(Invocation::Init))
     }
     pub(super) fn stop(&mut self, id: InstanceId, deadline: Instant) -> Result<(), DriverFailure> {
         self.launch(id, self.scope(deadline), Kind::Stop, Some(Invocation::Stop))
+    }
+    // Overflowing the cleanup deadline forbids starting Stop. Retain the
+    // instance and run disposal in the same owned work set as normal cleanup.
+    pub(super) fn dispose_without_stop(&mut self, id: InstanceId) -> Result<(), DriverFailure> {
+        self.launch(id, self.scope(self.now()), Kind::Dispose, None)
     }
     fn launch(
         &mut self, id: InstanceId, scope: Scope, kind: Kind, op: Option<Invocation>,
@@ -511,29 +533,66 @@ impl Core {
                 residual: None,
             }),
         );
-        let bridge = Channel {
+        let bridge = matches!(&old, Slot::Idle(Backend::Wasm(_))).then(|| Channel {
             ticket,
             caller: id,
             serial,
             tx: self.bridge.clone(),
             identifier: self.engine.config().contract.max_identifier_bytes,
             payload: self.port.config.limits.calls.max_payload_bytes,
-        };
+        });
         let limits = self.port.config.limits.clone();
-        self.works.push(Box::pin(async move {
+        let work = async move {
+            let mut disposal_failure = None;
             let outcome = match (old, op) {
-                (Slot::Pending(c), None) => Backend::instantiate(c, &limits)
+                (Slot::Idle(backend), None) if matches!(kind, Kind::Dispose) => {
+                    if let Backend::Native(provider) = backend {
+                        disposal_failure = provider.dispose();
+                    }
+                    Ok((None, Ok(Vec::new())))
+                }
+                (Slot::Pending(c), None) => WasmBackend::instantiate(c, &limits)
                     .await
-                    .map(|b| (b, Ok(Vec::new()))),
-                (Slot::Idle(b), Some(op)) => b.execute(op, Box::new(bridge)).await,
+                    .map(|b| (Some(Backend::Wasm(Box::new(b))), Ok(Vec::new()))),
+                (Slot::Idle(Backend::Wasm(b)), Some(op)) => b
+                    .execute(op, Box::new(bridge.expect("Wasm invocation has a bridge")))
+                    .await
+                    .map(|(b, result)| (Some(Backend::Wasm(Box::new(b))), result)),
+                (Slot::Idle(Backend::Native(mut provider)), Some(op)) => {
+                    let result = provider.invoke(&op, scope.caller, scope.deadline).await;
+                    // A Stop result and destruction failure are independent facts.
+                    // Finish both before the Driver can release the instance slot.
+                    let backend = if result.is_err() || matches!(op, Invocation::Stop) {
+                        disposal_failure = provider.dispose();
+                        None
+                    } else {
+                        Some(Backend::Native(provider))
+                    };
+                    result.map(|reply| (backend, reply.map_err(GuestError::Application)))
+                }
                 _ => unreachable!("driver dispatched non-exclusive backend"),
             };
             Work {
                 id,
                 serial,
                 kind,
+                disposal_failure,
                 outcome,
             }
+        };
+        // FuturesUnordered may poll several pending works in one call. A
+        // callback can drop an unread rejection and poison the domain midway.
+        let port = self.port.clone();
+        self.works.push(Box::pin(async move {
+            let mut work = std::pin::pin!(work);
+            poll_fn(|cx| {
+                if port.failed_disposal() {
+                    Poll::Pending // the enclosing turn exits with DriverFailure
+                } else {
+                    work.as_mut().poll(cx)
+                }
+            })
+            .await
         }));
         Ok(())
     }
@@ -562,6 +621,7 @@ impl Core {
             id,
             serial,
             kind,
+            disposal_failure,
             outcome,
         } = work;
         let now = self.now();
@@ -591,6 +651,7 @@ impl Core {
                     id,
                     serial,
                     kind,
+                    disposal_failure,
                     outcome,
                 })),
                 ..active
@@ -601,10 +662,24 @@ impl Core {
         if active.scope.root == Some(serial) {
             self.budgets.remove(&serial);
         }
+        if disposal_failure
+            .as_ref()
+            .is_some_and(|f| f.kind == FaultKind::InternalFailure)
+        {
+            return Err(DriverFailure("native disposal failed"));
+        }
+        if matches!(kind, Kind::Dispose) {
+            return self.terminate(
+                id,
+                CleanupOutcome::Failed(CleanupFailure::InvalidDeadline),
+                disposal_failure,
+            );
+        }
+        let native = matches!(entry.info.source, InstanceSource::Native(_));
         let expired = now >= active.scope.deadline;
         let result = match outcome {
             Err(fault) if fault.kind == FaultKind::InternalFailure => {
-                return Err(DriverFailure("lost guest bridge"));
+                return Err(DriverFailure("backend invariant failed"));
             }
             Err(fault) => Completed::Fault(fault),
             Ok((backend, result)) => {
@@ -612,7 +687,11 @@ impl Core {
                     // A late Init still established real state for rollback.
                     entry.initialized = true;
                 }
-                entry.slot = Slot::Idle(Box::new(backend));
+                if let Some(backend) = backend {
+                    entry.slot = Slot::Idle(backend);
+                } else if !native || !matches!(kind, Kind::Stop) {
+                    return Err(DriverFailure("missing safe backend"));
+                }
                 let limit = self.port.config.limits.calls.max_payload_bytes;
                 let observed = match &result {
                     Ok(v) | Err(GuestError::Application(v)) => v.len(),
@@ -638,13 +717,14 @@ impl Core {
         match kind {
             Kind::Call(dest) => {
                 if let Completed::Fault(f) = &result {
-                    self.fault(id, f.clone())
+                    self.fault(id, f.clone(), disposal_failure.clone())
                 }
-                result.reply(id, dest)
+                result.reply(id, dest, native, disposal_failure)
             }
             Kind::Instantiate => self.started(id, false, result)?,
             Kind::Init => self.started(id, true, result)?,
-            Kind::Stop => self.stopped(id, result)?,
+            Kind::Dispose => unreachable!("disposal has no invocation result"),
+            Kind::Stop => self.stopped(id, result, native, disposal_failure)?,
         }
         Ok(())
     }
