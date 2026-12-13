@@ -35,9 +35,8 @@ impl Runtime {
         let port = &self.port;
         let weight = port.check_access().and_then(|()| {
             let label = spec.label.as_ref().map_or(0, |l| l.as_str().len());
-            if label > port.config.limits.instances.max_label_bytes {
-                return Err(Rejection::InvalidLabel);
-            }
+            LimitResource::LabelBytes
+                .check_spec(port.config.limits.instances.max_label_bytes, label)?;
             command_weight(1, &[label, batch::descriptor_weight(&spec.descriptor)?])
         });
         let bytes = match weight {

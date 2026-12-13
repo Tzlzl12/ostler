@@ -187,7 +187,13 @@ fn safe_errors_and_oversize_returns_preserve_execution_facts() {
         ));
         assert!(matches!(
             pump.run(call(&i, b"12345")),
-            Err(CallError::NotStarted(Rejection::PayloadTooLarge))
+            Err(CallError::NotStarted(Rejection::PayloadTooLarge(
+                LimitViolation {
+                    resource: LimitResource::InputBytes,
+                    limit: 4,
+                    observed: ObservedAmount::Exact(5)
+                }
+            )))
         ));
         assert!(matches!(
             pump.run(call(&i, b"trap")),
@@ -199,7 +205,14 @@ fn safe_errors_and_oversize_returns_preserve_execution_facts() {
             };
             assert_eq!(failure.deadline_exceeded(), bytes == b"late");
             let limit = failure.output_limit().unwrap();
-            assert_eq!((limit.limit, limit.observed), (4, 5));
+            assert_eq!(
+                limit,
+                LimitViolation {
+                    resource: LimitResource::OutputBytes,
+                    limit: 4,
+                    observed: ObservedAmount::Exact(5)
+                }
+            );
         }
         for _ in 3..n {
             let result = pump.run(call(&i, b"pass")).unwrap();
@@ -217,7 +230,7 @@ fn safe_errors_and_oversize_returns_preserve_execution_facts() {
             assert!(matches!(
                 failure,
                 CleanupOutcome::Failed(CleanupFailure::AfterExecution(f))
-                    if f.output_limit().unwrap().observed == 5
+                    if f.output_limit().unwrap() == (LimitViolation {resource: LimitResource::OutputBytes,limit:4, observed: ObservedAmount::Exact(5)})
             ));
         }
         assert!(pump.run(i.stop()).is_err());

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::astra_sdk_build as build;
-use futures::{StreamExt, executor::block_on, task::noop_waker_ref};
+use futures::{FutureExt, StreamExt, executor::block_on, task::noop_waker_ref};
 use ostler_build::{BuildOptions, componentize};
 use std::{future::Future, pin::pin, sync::LazyLock};
 
@@ -38,9 +38,13 @@ fn drive<T>(core: &mut Core, request: impl Future<Output = T>) -> T {
     }))
 }
 
-fn setup(calls: usize, instances: usize) -> (Runtime, Driver, Instance, Instance) {
+fn setup(
+    calls: usize, instances: usize,
+) -> (Runtime, Driver, Instance, Instance, ObservationReceiver) {
     let (engine, provider, consumer) = &*GUESTS;
     let mut config = RuntimeConfig::new(Arc::new(Frozen(Instant::now())));
+    let (tx, rx) = observation_channel(Default::default()).unwrap();
+    config.observation = Some(tx);
     config.limits.instances.max_instances = instances;
     config.limits.admission.max_external_calls = calls;
     let (runtime, mut driver) = engine.runtime(config).unwrap();
@@ -53,7 +57,7 @@ fn setup(calls: usize, instances: usize) -> (Runtime, Driver, Instance, Instance
         .bind("rw", &store)
         .unwrap();
     let probe = drive(core, builder.start()).unwrap();
-    (runtime, driver, store, probe)
+    (runtime, driver, store, probe, rx)
 }
 
 fn channel(core: &Core, work: &Work) -> Channel {
@@ -77,7 +81,7 @@ fn capability(name: &str, version: &str) -> CapabilityId {
 // XA-T32/35. Real trap, mailbox, business permit and instance admission.
 #[test]
 fn trap_retains_reply_budget_permit_and_slot_until_mailbox_drains() {
-    let (runtime, mut driver, store, probe) = setup(1, 2);
+    let (runtime, mut driver, store, probe, mut rx) = setup(1, 2);
     let core = driver.core.as_mut().unwrap();
     let cx = &mut Context::from_waker(noop_waker_ref());
     let cap = capability("store", "1.0.0+one");
@@ -89,6 +93,25 @@ fn trap_retains_reply_budget_permit_and_slot_until_mailbox_drains() {
     let mut reply = channel(core, &work).is_bound("x".into());
     core.complete(work).unwrap();
     assert!(!core.settle_residual().unwrap());
+    // EO-T41. Detection precedes release of the outstanding request.
+    let snapshot = core.snapshot();
+    assert_eq!(snapshot.usage.instances, 2);
+    assert_eq!(snapshot.instances.len(), 1);
+    assert_eq!(snapshot.instances[0].info.id(), probe.id());
+    assert_eq!(snapshot.usage.internal_requests, 1);
+    let mut faults = Vec::new();
+    while let Some(Some(event)) = rx.recv().now_or_never() {
+        match event.kind {
+            EventKind::FaultDetected {
+                id,
+                execution,
+                kind,
+            } => faults.push((id, execution, kind)),
+            EventKind::InstanceTerminated { .. } => panic!("premature termination"),
+            _ => {}
+        }
+    }
+    assert_eq!(faults, [(store.id(), Some(serial), FaultKind::WasmTrap)]);
     assert!(core.entry(store.id()).is_err());
     assert!(core.budgets.contains_key(&serial));
     assert!(root.as_mut().poll(cx).is_pending());
@@ -99,7 +122,14 @@ fn trap_retains_reply_budget_permit_and_slot_until_mailbox_drains() {
     let batch = ActivationBatch::new()
         .add(BatchKey::new("more").unwrap(), InstanceSpec::new(&GUESTS.1))
         .unwrap();
-    assert!(matches!(core.plan(batch), Err(Rejection::InstanceLimit)));
+    assert!(matches!(
+        core.plan(batch),
+        Err(Rejection::InstanceLimit(LimitViolation {
+            resource: LimitResource::Instances,
+            limit: 2,
+            observed: ObservedAmount::Exact(3)
+        }))
+    ));
     let msg = core.internal.try_recv().unwrap();
     core.route(msg, cx).unwrap();
     assert!(matches!(
@@ -107,6 +137,16 @@ fn trap_retains_reply_budget_permit_and_slot_until_mailbox_drains() {
         Poll::Ready(Ok(Err(GuestError::Unavailable)))
     ));
     assert!(core.settle_residual().unwrap());
+    assert_eq!(core.snapshot().usage.instances, 1);
+    let mut terminated = Vec::new();
+    while let Some(Some(event)) = rx.recv().now_or_never() {
+        match event.kind {
+            EventKind::FaultDetected { .. } => panic!("duplicate detection"),
+            EventKind::InstanceTerminated { id } => terminated.push(id),
+            _ => {}
+        }
+    }
+    assert_eq!(terminated, [store.id()]);
     assert!(!core.budgets.contains_key(&serial));
     assert!(!core.entries.contains_key(&store.id()));
     let Poll::Ready(Err(CallError::ExecutionFault(summary))) = root.as_mut().poll(cx) else {
@@ -137,7 +177,7 @@ fn outstanding_child_requires_consistent_parent_and_exclusive_ticket() {
         Scenario::Duplicate,
         Scenario::Safe,
     ] {
-        let (runtime, mut driver, store, probe) = setup(2, 3);
+        let (runtime, mut driver, store, probe, _rx) = setup(2, 3);
         let core = driver.core.as_mut().unwrap();
         let leaf = matches!(scenario, Scenario::Grandchild)
             .then(|| drive(core, runtime.start(&GUESTS.1)).unwrap());

@@ -2,7 +2,7 @@ use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use super::{AdmissionLimits, Rejection};
+use super::{AdmissionLimits, LimitResource, Rejection};
 
 pub(super) struct Admission {
     inner: Arc<Inner>,
@@ -21,12 +21,12 @@ pub(super) fn command_weight(items: usize, fields: &[usize]) -> Result<usize, Re
     let fixed = items
         .checked_add(1)
         .and_then(|n| n.checked_mul(UNIT))
-        .ok_or(Rejection::CommandTooLarge)?;
+        .ok_or(Rejection::CommandWeightOverflow)?;
     fields
         .iter()
         .copied()
         .try_fold(fixed, usize::checked_add)
-        .ok_or(Rejection::CommandTooLarge)
+        .ok_or(Rejection::CommandWeightOverflow)
 }
 
 #[derive(Default)]
@@ -58,6 +58,17 @@ impl State {
 }
 
 impl Admission {
+    pub(super) fn usage(&self) -> super::UsageSnapshot {
+        let state = self.inner.state.lock().unwrap();
+        super::UsageSnapshot {
+            external_requests: state.requests,
+            external_request_bytes: state.request_bytes,
+            external_calls: state.calls,
+            external_call_bytes: state.call_bytes,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn new(limits: &AdmissionLimits) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -102,13 +113,20 @@ impl Waiting<'_> {
         if state.closed {
             return Poll::Ready(Err(Rejection::Closing));
         }
-        if bytes > limits.max_command_bytes
-            || (call
-                && (limits.max_external_calls == 0
-                    || limits.max_external_call_bytes == 0
-                    || bytes > limits.max_external_call_bytes))
-        {
-            return Poll::Ready(Err(Rejection::CommandTooLarge));
+        if bytes > limits.max_command_bytes {
+            return Poll::Ready(Err(Rejection::CommandTooLarge(
+                LimitResource::CommandBytes.violation(limits.max_command_bytes, bytes),
+            )));
+        }
+        if call && limits.max_external_calls == 0 {
+            return Poll::Ready(Err(Rejection::CallLimit(
+                LimitResource::ExternalCalls.violation(0, 1),
+            )));
+        }
+        if call && bytes > limits.max_external_call_bytes {
+            return Poll::Ready(Err(Rejection::CommandTooLarge(
+                LimitResource::ExternalCallBytes.violation(limits.max_external_call_bytes, bytes),
+            )));
         }
 
         // The limits bound the counters, so remaining capacity is computed
@@ -141,7 +159,10 @@ impl Waiting<'_> {
             registered.replace(waker)
         } else {
             if state.waiter_count == limits.max_admission_waiters {
-                return Poll::Ready(Err(Rejection::AdmissionWaitFull));
+                return Poll::Ready(Err(Rejection::AdmissionWaitFull(
+                    LimitResource::AdmissionWaiters
+                        .violation(limits.max_admission_waiters, state.waiter_count + 1),
+                )));
             }
             let index = match state
                 .waiters
@@ -154,7 +175,7 @@ impl Waiting<'_> {
                 }
                 None => {
                     if state.waiters.try_reserve(1).is_err() {
-                        return Poll::Ready(Err(Rejection::AdmissionWaitFull));
+                        return Poll::Ready(Err(Rejection::CapacityUnavailable));
                     }
                     let index = state.waiters.len();
                     state.waiters.push(WaiterSlot::Waiting(Some(waker)));

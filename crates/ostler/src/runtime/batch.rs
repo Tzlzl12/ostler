@@ -93,24 +93,23 @@ impl ActivationBatch {
 
     // Logical request weight. A shared descriptor still counts once per member.
     fn weight(&self, limits: &InstanceLimits) -> Result<usize, Rejection> {
-        if self.is_empty() || self.len() > limits.max_instances {
+        LimitResource::BatchMembers.check_spec(limits.max_instances, self.len())?;
+        if self.is_empty() {
             return Err(Rejection::InvalidBatch);
         }
         let mut n = command_weight(0, &[])?;
         let mut charge = |bytes| {
-            n = n.checked_add(bytes).ok_or(Rejection::CommandTooLarge)?;
+            n = n
+                .checked_add(bytes)
+                .ok_or(Rejection::CommandWeightOverflow)?;
             Ok::<_, Rejection>(())
         };
         for (key, spec) in &self.0 {
-            if key.0.len() > limits.max_batch_key_bytes {
-                return Err(Rejection::InvalidBatch);
-            }
+            LimitResource::BatchKeyBytes.check_spec(limits.max_batch_key_bytes, key.0.len())?;
             charge(2 * UNIT)?;
             charge(key.0.len())?;
             if let Some(label) = &spec.label {
-                if label.0.len() > limits.max_label_bytes {
-                    return Err(Rejection::InvalidLabel);
-                }
+                LimitResource::LabelBytes.check_spec(limits.max_label_bytes, label.0.len())?;
                 charge(label.0.len())?;
             }
             for (alias, target) in &spec.bindings {
@@ -118,10 +117,11 @@ impl ActivationBatch {
                 charge(alias.len())?;
                 charge(match target {
                     BindingTarget::Existing(_) => UNIT,
-                    BindingTarget::New(k) if k.0.len() > limits.max_batch_key_bytes => {
-                        return Err(Rejection::InvalidBatch);
+                    BindingTarget::New(k) => {
+                        LimitResource::BatchKeyBytes
+                            .check_spec(limits.max_batch_key_bytes, k.0.len())?;
+                        k.0.len()
                     }
-                    BindingTarget::New(k) => k.0.len(),
                 })?;
             }
             charge(descriptor_weight(spec.component.info().descriptor())?)?;
@@ -133,7 +133,9 @@ impl ActivationBatch {
 pub(super) fn descriptor_weight(desc: &PluginDescriptor) -> Result<usize, Rejection> {
     let mut n = 0usize;
     let mut charge = |bytes| {
-        n = n.checked_add(bytes).ok_or(Rejection::CommandTooLarge)?;
+        n = n
+            .checked_add(bytes)
+            .ok_or(Rejection::CommandWeightOverflow)?;
         Ok::<_, Rejection>(())
     };
     if let Some(m) = desc.metadata() {

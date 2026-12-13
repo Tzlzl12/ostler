@@ -22,7 +22,10 @@ impl Core {
             return Err(Rejection::InvalidBatch);
         }
         if batch.len() > limits.max_instances.saturating_sub(self.entries.len()) {
-            return Err(Rejection::InstanceLimit);
+            return Err(Rejection::InstanceLimit(
+                LimitResource::Instances
+                    .violation(limits.max_instances, self.entries.len() + batch.len()),
+            ));
         }
         let mut positions = BTreeMap::new();
         for (index, (key, spec)) in batch.0.iter().enumerate() {

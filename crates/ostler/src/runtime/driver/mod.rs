@@ -1,6 +1,7 @@
 //! The sole owner of instance state, lifecycle transitions and execution.
 mod execution;
 mod lifecycle;
+mod observe;
 mod plan;
 use super::*;
 use crate::engine::backend::{Backend as WasmBackend, Invocation};
@@ -124,6 +125,7 @@ pub struct Driver {
     core: Option<Core>,
 }
 struct Core {
+    observation: Option<ObservationProducer>,
     engine: Engine,
     port: Arc<Port>,
     last_id: u64,
@@ -143,13 +145,16 @@ struct Core {
 }
 
 impl Driver {
-    pub(super) fn new(engine: Engine, port: Arc<Port>) -> Self {
+    pub(super) fn new(
+        engine: Engine, port: Arc<Port>, observation: Option<ObservationProducer>,
+    ) -> Self {
         // One reserved sender slot per active synchronous Guest. An import
         // cannot issue another request until this one's reply has arrived.
         let (bridge, internal) = mpsc::channel(0);
         Self {
             port: port.clone(),
             core: Some(Core {
+                observation,
                 engine,
                 port,
                 last_id: 0,
@@ -167,6 +172,7 @@ impl Driver {
                 report: ShutdownReport {
                     terminated: Box::new([]),
                     interrupted_activation: None,
+                    fault_during_shutdown: false,
                 },
                 timer: None,
             }),
@@ -175,10 +181,25 @@ impl Driver {
 
     pub async fn run(mut self) -> DriverOutcome {
         let result = poll_fn(|cx| self.core.as_mut().unwrap().turn(cx)).await;
+        let events = self.core.as_mut().unwrap().observation.take();
         drop(self.core.take());
         self.port.finish(result.as_ref().ok());
-        if self.port.failed_disposal() {
-            return Err(DriverFailure("abandoned native disposal failed"));
+        let result = if self.port.failed_disposal() {
+            Err(DriverFailure("native disposal failed"))
+        } else {
+            result
+        };
+        if let Some(mut events) = events {
+            let (kind, end, text) = match &result {
+                Ok(_) => (EventKind::RuntimeClosed, ObservationEnd::Normal, None),
+                Err(error) => (
+                    EventKind::RuntimeFatal,
+                    ObservationEnd::FatalKnown,
+                    Some(error.0),
+                ),
+            };
+            events.emit(self.port.id, self.port.config.clock.now(), kind, text);
+            events.finish(end);
         }
         result
     }
@@ -186,9 +207,11 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if let Some(core) = self.core.take() {
+        if let Some(mut core) = self.core.take() {
+            let events = core.observation.take();
             drop(core);
             self.port.finish(None);
+            drop(events);
         }
     }
 }
@@ -207,7 +230,9 @@ impl Core {
             .ok_or(Rejection::Unavailable)
     }
     fn accept(&mut self, mut cmd: Command, cx: &mut Context<'_>) -> Result<(), DriverFailure> {
+        let (operation, target) = cmd.operation();
         if let Some(reason) = cmd.expired(cx, self.now(), self.closing) {
+            self.request_event(operation, target, false);
             cmd.reject(reason);
             return Ok(());
         }
@@ -216,30 +241,26 @@ impl Core {
                 self.management.push_back(cmd)
             }
             Command::Call(id, call, t) => self.root(id, call, t, cx)?,
-            Command::Lookup(id, t) => t.send(
-                self.entry(id)
-                    .and_then(|e| {
-                        if e.phase == InstanceStatus::Running {
-                            Ok(e.info.clone())
-                        } else {
-                            Err(Rejection::NotRunning)
-                        }
-                    })
-                    .map_err(Into::into),
-            ),
-            Command::Status(id, t) => t.send(self.entry(id).map(|e| e.phase).map_err(Into::into)),
-            Command::Snapshot(t) => t.send(Ok(RuntimeSnapshot {
-                id: self.port.id,
-                instances: self
-                    .entries
-                    .values()
-                    .filter(|e| !e.residual())
-                    .map(|e| InstanceSnapshot {
-                        info: e.info.clone(),
-                        status: e.phase,
-                    })
-                    .collect(),
-            })),
+            Command::Lookup(id, t) => {
+                let result = self.entry(id).and_then(|e| {
+                    if e.phase == InstanceStatus::Running {
+                        Ok(e.info.clone())
+                    } else {
+                        Err(Rejection::NotRunning)
+                    }
+                });
+                self.request_event(operation, target, result.is_ok());
+                t.send(result.map_err(Into::into));
+            }
+            Command::Status(id, t) => {
+                let result = self.entry(id).map(|e| e.phase);
+                self.request_event(operation, target, result.is_ok());
+                t.send(result.map_err(Into::into));
+            }
+            Command::Snapshot(t) => {
+                self.request_event(operation, target, true);
+                t.send(Ok(self.snapshot()));
+            }
         }
         Ok(())
     }
@@ -259,6 +280,7 @@ impl Core {
             let mut progress = false;
             if !self.closing && self.port.closing() {
                 self.closing = true;
+                self.emit(EventKind::RuntimeClosing);
                 if let Some(a) = &mut self.activation {
                     a.close();
                 }
@@ -305,6 +327,7 @@ impl Core {
                         ShutdownReport {
                             terminated: Box::new([]),
                             interrupted_activation: None,
+                            fault_during_shutdown: false,
                         },
                     );
                     return Poll::Ready(Ok(Arc::new(report)));
@@ -343,7 +366,9 @@ impl Core {
         let mut removed = false;
         for (index, cmd) in self.management.iter_mut().enumerate() {
             if let Some(reason) = cmd.expired(cx, now, self.closing) {
+                let (op, target) = cmd.operation();
                 self.management.remove(index).unwrap().reject(reason);
+                self.request_event(op, target, false);
                 removed = true;
                 break;
             }
@@ -362,7 +387,10 @@ impl Core {
             }
             for (index, item) in entry.queue.iter_mut().enumerate() {
                 if let Some(reason) = item.invalid(cx, now, self.closing, entry.phase) {
+                    let id = entry.info.id();
+                    let op = item.operation();
                     entry.queue.remove(index).unwrap().reject(reason);
+                    self.request_event(op, Some(id), false);
                     return true;
                 }
                 track(item.scope.deadline);

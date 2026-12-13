@@ -53,16 +53,25 @@ impl Core {
                     let plan = match self.plan(batch) {
                         Ok(p) => p,
                         Err(e) => {
+                            self.request_event(Operation::Start, None, false);
                             ticket.send(Err(e.into()));
                             return Ok(true);
                         }
                     };
                     if let Some(reason) = self.before_commit(&mut ticket, cx) {
+                        self.request_event(Operation::Start, None, false);
                         drop(plan);
                         ticket.send(Err(reason.into()));
                         return Ok(true);
                     }
                     self.entries.extend(plan.entries);
+                    self.request_event(Operation::Start, None, true);
+                    for &(_, id) in &plan.members {
+                        self.emit(EventKind::PhaseChanged {
+                            id,
+                            phase: InstanceStatus::Starting,
+                        });
+                    }
                     self.activation = Some(Activation {
                         members: plan.members,
                         ticket,
@@ -71,11 +80,16 @@ impl Core {
                     });
                 }
                 Command::Stop(ids, mut ticket) => match self.stop_order(&ids) {
-                    Err(e) => ticket.send(Err(e.into())),
+                    Err(e) => {
+                        self.request_event(Operation::Stop, None, false);
+                        ticket.send(Err(e.into()))
+                    }
                     Ok(order) => {
                         if let Some(reason) = self.before_commit(&mut ticket, cx) {
+                            self.request_event(Operation::Stop, None, false);
                             ticket.send(Err(reason.into()))
                         } else {
+                            self.request_event(Operation::Stop, None, true);
                             self.begin_drain(
                                 Purpose::Stop(ticket),
                                 order,
@@ -103,13 +117,16 @@ impl Core {
         {
             Some(Rejection::InvalidDescriptor)
         } else if self.entries.len() >= limits.max_instances {
-            Some(Rejection::InstanceLimit)
+            Some(Rejection::InstanceLimit(
+                LimitResource::Instances.violation(limits.max_instances, self.entries.len() + 1),
+            ))
         } else if serial.is_none() {
             Some(Rejection::IdExhausted)
         } else {
             self.before_commit(&mut ticket, cx)
         };
         if let Some(reason) = rejection {
+            self.request_event(Operation::Provide, None, false);
             ticket.send(Err((reason, spec)));
             return;
         }
@@ -132,6 +149,8 @@ impl Core {
                 needs_stop: true,
             },
         );
+        self.request_event(Operation::Provide, Some(id), true);
+        self.emit(EventKind::InstancePublished { id });
         ticket.send(Ok(info));
     }
 
@@ -167,11 +186,15 @@ impl Core {
             if matches!(e.slot, Slot::Active(_)) {
                 return Ok(false);
             }
-            if e.bindings
+            if let Some(&provider) = e
+                .bindings
                 .values()
-                .any(|k| self.entries.get(k).is_none_or(Entry::residual))
+                .find(|&k| self.entries.get(k).is_none_or(Entry::residual))
             {
-                a.failed.get_or_insert(StartCause::ProviderUnavailable);
+                a.failed.get_or_insert(StartCause::ProviderUnavailable {
+                    member: *id,
+                    provider,
+                });
             }
             if e.phase == InstanceStatus::Starting && next.is_none_or(|(prev, _)| *id < prev) {
                 next = Some((*id, matches!(e.slot, Slot::Pending(_))));
@@ -208,6 +231,10 @@ impl Core {
                 e.phase = InstanceStatus::Running;
                 published.push((key, e.info.clone()));
             }
+            // All batch members are Running before the first publication.
+            for (_, info) in &published {
+                self.emit(EventKind::InstancePublished { id: info.id() });
+            }
             a.ticket.send(Ok(published));
         }
         Ok(true)
@@ -223,30 +250,30 @@ impl Core {
         match result {
             Completed::Safe(Ok(_)) => {
                 if init {
-                    let entry = self.entries.get_mut(&id).unwrap();
-                    entry.phase = InstanceStatus::Ready;
+                    self.phase(id, InstanceStatus::Ready);
                 }
             }
             Completed::Safe(Err(err)) => {
                 a.failed.get_or_insert(StartCause::Init(id, err));
             }
             Completed::Failed(f) => {
-                a.failed.get_or_insert(if f.deadline_exceeded {
-                    StartCause::DeadlineExceeded
-                } else {
-                    StartCause::OutputLimit(id, f.output_limit.unwrap())
-                });
+                // Enrich a deadline already recorded while this work was active.
+                // A different first cause (such as Closing) keeps precedence.
+                if matches!(a.failed, None | Some(StartCause::DeadlineExceeded)) {
+                    let kind = if init {
+                        ExecutionKind::Init
+                    } else {
+                        ExecutionKind::Instantiate
+                    };
+                    a.failed = Some(StartCause::AfterExecution(id, kind, f));
+                }
             }
             Completed::Fault(f) => {
                 if !init {
                     a.failed
-                        .get_or_insert(StartCause::Instantiate(FaultSummary {
-                            id,
-                            fault: f.clone(),
-                            disposal_failure: None,
-                        }));
+                        .get_or_insert(StartCause::Instantiate(Box::new(f.clone())));
                 }
-                self.fault(id, f, None);
+                self.fault(f);
             }
         }
         Ok(())
@@ -260,30 +287,33 @@ impl Core {
             return;
         }
         if let Some(a) = &mut self.activation
-            && a.members.iter().any(|(_, member)| {
+            && let Some(&(_, member)) = a.members.iter().find(|(_, member)| {
                 self.entries
                     .get(member)
                     .is_some_and(|e| e.bindings.values().any(|p| *p == id))
             })
         {
-            a.failed.get_or_insert(StartCause::ProviderUnavailable);
+            a.failed.get_or_insert(StartCause::ProviderUnavailable {
+                member,
+                provider: id,
+            });
         }
     }
 
-    pub(super) fn fault(&mut self, id: InstanceId, fault: Fault, disposal_failure: Option<Fault>) {
+    pub(super) fn fault(&mut self, fault: FaultSummary) {
+        let id = fault.id;
+        let disposal_failure = fault.disposal_failure.clone();
         self.record_activation_fault(id);
         let mut entry = self.entries.remove(&id).unwrap();
         for p in entry.queue.drain(..) {
+            self.request_event(p.operation(), Some(id), false);
             p.reject(Rejection::Unavailable)
         }
+        self.emit(EventKind::InstanceTerminated { id });
         let mut member = MemberTermination {
             id,
             batch_key: None,
-            reason: TerminationReason::ExecutionFault(FaultSummary {
-                id,
-                fault,
-                disposal_failure: disposal_failure.clone(),
-            }),
+            reason: TerminationReason::ExecutionFault(fault),
             disposal_failure,
             cleanup: if entry.needs_stop {
                 CleanupOutcome::UnsafeToInvoke
@@ -316,7 +346,7 @@ impl Core {
             if let Some(e) = self.entries.get_mut(id)
                 && !e.residual()
             {
-                e.phase = InstanceStatus::Draining
+                self.phase(*id, InstanceStatus::Draining);
             }
         }
         self.drain = Some(Drain {
@@ -341,7 +371,7 @@ impl Core {
         if let Some(&id) = d.order.last() {
             if let Some(e) = self.entries.get_mut(&id) {
                 if e.needs_stop {
-                    e.phase = InstanceStatus::Stopping;
+                    self.phase(id, InstanceStatus::Stopping);
                     if let Some(at) = self
                         .now()
                         .checked_add(self.port.config.limits.lifecycle.stop_timeout)
@@ -421,6 +451,7 @@ impl Core {
             disposal_failure,
             cleanup,
         });
+        self.emit(EventKind::InstanceTerminated { id });
         Ok(())
     }
 }

@@ -150,7 +150,13 @@ fn single_waiter_slot_is_reclaimed_on_drop_and_deadline_without_driver_traffic()
     assert!(cancelled.as_mut().now_or_never().is_none());
     assert!(matches!(
         drive(attempt()),
-        Err(CallError::NotStarted(Rejection::AdmissionWaitFull))
+        Err(CallError::NotStarted(Rejection::AdmissionWaitFull(
+            LimitViolation {
+                resource: LimitResource::AdmissionWaiters,
+                limit: 1,
+                observed: ObservedAmount::Exact(2)
+            }
+        )))
     ));
     drop(cancelled);
 
@@ -222,7 +228,11 @@ fn active_guest_holds_its_permit_through_yields_until_fuel_fault_or_forced_exit(
                 match leaf.call(&id, "read-key", br#"["current"]"#.to_vec()).await {
                     Ok(value) if value == b"77" => break,
                     Ok(value) => assert_eq!(value, b"1"),
-                    Err(CallError::NotStarted(Rejection::QueueFull)) => continue,
+                    Err(CallError::NotStarted(Rejection::QueueFull(LimitViolation {
+                        resource: LimitResource::PendingRoots,
+                        limit: 0,
+                        observed: ObservedAmount::Exact(1),
+                    }))) => continue,
                     other => panic!("unexpected leaf probe result: {other:?}"),
                 }
             }
@@ -233,7 +243,13 @@ fn active_guest_holds_its_permit_through_yields_until_fuel_fault_or_forced_exit(
                 driver.as_mut(),
                 middle.call(&id, "read-key", br#"["local"]"#.to_vec())
             ),
-            Err(CallError::NotStarted(Rejection::QueueFull))
+            Err(CallError::NotStarted(Rejection::QueueFull(
+                LimitViolation {
+                    resource: LimitResource::PendingRoots,
+                    limit: 0,
+                    observed: ObservedAmount::Exact(1)
+                }
+            )))
         ));
         clock.advance(Duration::from_secs(5));
         full(&engine);

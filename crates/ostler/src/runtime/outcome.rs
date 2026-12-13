@@ -2,6 +2,8 @@ use super::{BatchKey, InstanceId, RuntimeCreateError};
 pub use crate::engine::backend::{Fault, FaultKind, GuestError};
 use std::sync::Arc;
 
+mod format;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CycleEdge {
     pub consumer: BatchKey,
@@ -14,8 +16,11 @@ pub struct CycleEdge {
 pub enum Rejection {
     ReentrantHostAccess,
     InvalidDescriptor,
-    AdmissionWaitFull,
-    CommandTooLarge,
+    CommandWeightOverflow,
+    CapacityUnavailable,
+    CallLimit(LimitViolation),
+    AdmissionWaitFull(LimitViolation),
+    CommandTooLarge(LimitViolation),
     Closing,
     DriverGone,
     DeadlineExceeded,
@@ -24,8 +29,9 @@ pub enum Rejection {
     WrongEngine,
     Unavailable,
     NotRunning,
-    InstanceLimit,
+    InstanceLimit(LimitViolation),
     InvalidLabel,
+    SpecificationLimit(LimitViolation),
     InvalidBinding,
     MissingBinding,
     InvalidBatch,
@@ -33,8 +39,8 @@ pub enum Rejection {
     HasConsumers,
     UnknownCapability,
     UnknownMethod,
-    PayloadTooLarge,
-    QueueFull,
+    PayloadTooLarge(LimitViolation),
+    QueueFull(LimitViolation),
     IdExhausted,
 }
 pub type NotStartedReason = Rejection;
@@ -45,14 +51,25 @@ pub enum AccessFailure {
     DriverGone,
 }
 
-#[derive(Debug, Clone)]
+/// Evidence of business entry, independent of technical dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryStatus {
+    NotEntered,
+    Entered,
+    Unknown,
+}
+
+#[derive(Clone)]
 pub struct FaultSummary {
     pub id: InstanceId,
+    pub execution: u64,
+    pub kind: super::ExecutionKind,
+    pub entry: EntryStatus,
     pub fault: Fault,
     pub disposal_failure: Option<Fault>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ReturnedError {
     NativeApplication(Box<[u8]>),
     GuestReported(GuestError),
@@ -61,20 +78,67 @@ pub enum ReturnedError {
 #[derive(Debug, Clone)]
 pub struct CompletionFailure {
     pub(super) deadline_exceeded: bool,
-    pub(super) output_limit: Option<OutputLimit>,
+    pub(super) output_limit: Option<LimitViolation>,
 }
 impl CompletionFailure {
     pub fn deadline_exceeded(&self) -> bool {
         self.deadline_exceeded
     }
-    pub fn output_limit(&self) -> Option<OutputLimit> {
+    pub fn output_limit(&self) -> Option<LimitViolation> {
         self.output_limit
     }
 }
-#[derive(Clone, Copy, Debug)]
-pub struct OutputLimit {
-    pub limit: usize,
-    pub observed: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitResource {
+    Instances,
+    BatchMembers,
+    StopTargets,
+    LabelBytes,
+    BatchKeyBytes,
+    PendingRoots,
+    AdmissionWaiters,
+    InputBytes,
+    OutputBytes,
+    CommandBytes,
+    ExternalCallBytes,
+    ExternalCalls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedAmount {
+    Exact(u64),
+    AtLeast(u64),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitViolation {
+    pub resource: LimitResource,
+    pub limit: u64,
+    pub observed: ObservedAmount,
+}
+
+impl LimitResource {
+    pub(super) fn check_spec(self, limit: usize, observed: usize) -> Result<(), Rejection> {
+        if observed > limit {
+            return Err(Rejection::SpecificationLimit(
+                self.violation(limit, observed),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn violation(self, limit: usize, observed: usize) -> LimitViolation {
+        // All supported Rust targets have pointer widths of at most 64 bits.
+        // Use checked conversion so a wider target cannot silently truncate.
+        LimitViolation {
+            resource: self,
+            limit: limit.try_into().expect("validated native limit fits u64"),
+            observed: u64::try_from(observed)
+                .map(ObservedAmount::Exact)
+                .unwrap_or(ObservedAmount::AtLeast(u64::MAX)),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,15 +160,18 @@ pub enum StartError {
     },
     OutcomeUnknown(AccessFailure),
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum StartCause {
-    Instantiate(FaultSummary),
+    Instantiate(Box<FaultSummary>),
     Init(InstanceId, GuestError),
     ExecutionFault(InstanceId),
     DeadlineExceeded,
     Closing,
-    ProviderUnavailable,
-    OutputLimit(InstanceId, OutputLimit),
+    ProviderUnavailable {
+        member: InstanceId,
+        provider: InstanceId,
+    },
+    AfterExecution(InstanceId, super::ExecutionKind, CompletionFailure),
 }
 #[derive(Debug, thiserror::Error)]
 #[error("operation failed: {self:?}")]
@@ -123,19 +190,22 @@ pub struct StopReport {
 pub struct ShutdownReport {
     pub terminated: Box<[MemberTermination]>,
     pub interrupted_activation: Option<StartCause>,
+    /// A technical failure was detected after the Driver entered Closing.
+    pub fault_during_shutdown: bool,
 }
 impl ShutdownReport {
     pub fn is_clean(&self) -> bool {
-        self.terminated.iter().all(|m| {
-            m.disposal_failure.is_none()
-                && matches!(
-                    m.cleanup,
-                    CleanupOutcome::Completed | CleanupOutcome::NotRequired
-                )
-        })
+        !self.fault_during_shutdown
+            && self.terminated.iter().all(|m| {
+                m.disposal_failure.is_none()
+                    && matches!(
+                        m.cleanup,
+                        CleanupOutcome::Completed | CleanupOutcome::NotRequired
+                    )
+            })
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MemberTermination {
     pub id: InstanceId,
     pub batch_key: Option<BatchKey>,
@@ -157,10 +227,10 @@ pub enum CleanupOutcome {
     NotRequired,
     UnsafeToInvoke,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum CleanupFailure {
     NativeApplication(Box<[u8]>),
-    Fault(Fault),
+    Fault(FaultSummary),
     Returned(GuestError),
     AfterExecution(CompletionFailure),
     InvalidDeadline,
@@ -181,7 +251,7 @@ pub enum ShutdownError {
 pub struct DriverFailure(pub(super) &'static str);
 pub type DriverOutcome = Result<Arc<ShutdownReport>, DriverFailure>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunSuccess<T> {
     pub value: T,
     pub shutdown: Arc<ShutdownReport>,
@@ -191,7 +261,7 @@ pub enum RunCleanupFailure {
     Report(Arc<ShutdownReport>),
     Driver(DriverFailure),
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum RunError<T, E> {
     Create(RuntimeCreateError),
     Business {

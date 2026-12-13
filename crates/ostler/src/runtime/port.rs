@@ -140,7 +140,7 @@ impl Transport {
 pub(super) struct Port {
     pub(super) id: RuntimeId,
     pub(super) config: RuntimeConfig,
-    admission: Admission,
+    pub(super) admission: Admission,
     transport: Mutex<Transport>,
     driver: AtomicWaker,
 }
@@ -345,7 +345,9 @@ impl<T, E> Ticket<T, E> {
 }
 
 impl Engine {
-    pub fn runtime(&self, config: RuntimeConfig) -> Result<(Runtime, Driver), RuntimeCreateError> {
+    pub fn runtime(
+        &self, mut config: RuntimeConfig,
+    ) -> Result<(Runtime, Driver), RuntimeCreateError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         config.limits.validate()?;
         let id = NEXT
@@ -357,7 +359,8 @@ impl Engine {
         transport
             .queue
             .try_reserve_exact(config.limits.admission.max_external_requests)
-            .map_err(|_| RuntimeCreateError::Invalid("max_external_requests"))?;
+            .map_err(|_| RuntimeCreateError::QueueCapacityUnavailable)?;
+        let observation = config.observation.take();
         let port = Arc::new(Port {
             id: RuntimeId(id),
             admission: Admission::new(&config.limits.admission),
@@ -369,7 +372,7 @@ impl Engine {
             _control: Arc::new(Control(Arc::clone(&port))),
             port: Arc::clone(&port),
         };
-        Ok((runtime, Driver::new(self.clone(), port)))
+        Ok((runtime, Driver::new(self.clone(), port, observation)))
     }
 
     /// Drive one operation and its domain together. If the Driver finishes

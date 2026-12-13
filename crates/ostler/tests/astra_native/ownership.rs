@@ -107,7 +107,11 @@ fn handoff_distinguishes_rejection_abandonment_and_lost_outcomes() {
     assert!(matches!(
         pump.run(make()),
         Err(ProvideError::Rejected {
-            reason: Rejection::InstanceLimit,
+            reason: Rejection::InstanceLimit(LimitViolation {
+                resource: LimitResource::Instances,
+                limit: 1,
+                observed: ObservedAmount::Exact(2)
+            }),
             ..
         })
     ));
@@ -201,7 +205,11 @@ fn waiting_and_expired_provides_never_publish_or_consume_stop_rights() {
     assert!(matches!(
         make().now_or_never(),
         Some(Err(ProvideError::Rejected {
-            reason: Rejection::AdmissionWaitFull,
+            reason: Rejection::AdmissionWaitFull(LimitViolation {
+                resource: LimitResource::AdmissionWaiters,
+                limit: 1,
+                observed: ObservedAmount::Exact(2)
+            }),
             ..
         }))
     ));

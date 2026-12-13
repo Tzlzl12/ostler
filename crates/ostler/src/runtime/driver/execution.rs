@@ -129,12 +129,28 @@ pub(super) struct Scope {
     root: Option<u64>,
     depth: usize,
     caller: Caller,
+    parent: Option<u64>,
+    queued_at: Option<Instant>,
 }
 pub(super) struct Active {
+    kind: ExecutionKind,
+    dispatched_at: Option<Instant>,
     serial: u64,
     pub(super) scope: Scope,
     ticket: Arc<AtomicU8>,
     residual: Option<Box<Work>>,
+}
+
+impl Active {
+    pub(super) fn summary(&self) -> ExecutionSummary {
+        ExecutionSummary::Active {
+            id: self.serial,
+            kind: self.kind,
+        }
+    }
+    pub(super) fn outstanding(&self) -> bool {
+        self.ticket.load(Ordering::Acquire) != IDLE
+    }
 }
 
 impl Entry {
@@ -156,6 +172,17 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn is_root(&self) -> bool {
+        matches!(self.reply, Destination::Root(_))
+    }
+    pub(super) fn operation(&self) -> Operation {
+        if self.is_root() {
+            Operation::Call
+        } else {
+            Operation::Dependency
+        }
+    }
+
     pub(super) fn invalid(
         &mut self, cx: &mut Context<'_>, now: Instant, closing: bool, phase: InstanceStatus,
     ) -> Option<Rejection> {
@@ -197,6 +224,18 @@ enum Kind {
     Dispose,
 }
 
+impl Kind {
+    fn projection(&self) -> ExecutionKind {
+        match self {
+            Self::Call(_) => ExecutionKind::Call,
+            Self::Instantiate => ExecutionKind::Instantiate,
+            Self::Init => ExecutionKind::Init,
+            Self::Stop => ExecutionKind::Stop,
+            Self::Dispose => ExecutionKind::Dispose,
+        }
+    }
+}
+
 pub(super) struct Work {
     id: InstanceId,
     serial: u64,
@@ -208,14 +247,11 @@ pub(super) struct Work {
 pub(super) enum Completed {
     Safe(Wire<Vec<u8>>),
     Failed(CompletionFailure),
-    Fault(Fault),
+    Fault(FaultSummary),
 }
 
 impl Completed {
-    fn reply(
-        self, id: InstanceId, destination: Destination, native: bool,
-        disposal_failure: Option<Fault>,
-    ) {
+    fn reply(self, destination: Destination, native: bool) {
         match destination {
             Destination::Root(t) => t.send(match self {
                 Self::Safe(result) => result.map_err(|e| {
@@ -227,11 +263,7 @@ impl Completed {
                     })
                 }),
                 Self::Failed(f) => Err(CallError::AfterExecution(f)),
-                Self::Fault(fault) => Err(CallError::ExecutionFault(FaultSummary {
-                    id,
-                    fault,
-                    disposal_failure,
-                })),
+                Self::Fault(summary) => Err(CallError::ExecutionFault(summary)),
             }),
             Destination::Child(tx) => {
                 let _ = tx.send(match self {
@@ -252,6 +284,8 @@ impl Core {
             root: None,
             depth: 0,
             caller: Caller::Host,
+            parent: None,
+            queued_at: None,
         }
     }
     pub(super) fn root(
@@ -265,11 +299,13 @@ impl Core {
         let entry = match self.entry(id) {
             Ok(e) => e,
             Err(e) => {
+                self.request_event(Operation::Call, Some(id), false);
                 pending.reject(e);
                 return Ok(());
             }
         };
         if entry.phase != InstanceStatus::Running {
+            self.request_event(Operation::Call, Some(id), false);
             pending.reject(Rejection::NotRunning);
             return Ok(());
         }
@@ -279,15 +315,18 @@ impl Core {
             .export(&pending.call.capability)
             .is_some_and(|s| s.contains(&pending.call.method))
         {
+            self.request_event(Operation::Call, Some(id), false);
             pending.reject(Rejection::UnknownMethod);
             return Ok(());
         }
         self.enqueue(id, pending, cx)
     }
     fn enqueue(
-        &mut self, id: InstanceId, pending: Pending, cx: &mut Context<'_>,
+        &mut self, id: InstanceId, mut pending: Pending, cx: &mut Context<'_>,
     ) -> Result<(), DriverFailure> {
         let now = self.now();
+        pending.scope.queued_at = self.detailed().then_some(now);
+        let op = pending.operation();
         let e = self
             .entries
             .get_mut(&id)
@@ -303,14 +342,20 @@ impl Core {
             }
         }
         if matches!(e.slot, Slot::Idle(_)) && !earlier {
+            self.request_event(op, Some(id), true);
             return self.dispatch_one(id, pending, cx);
         }
         if matches!(pending.reply, Destination::Root(_))
             && roots >= self.port.config.limits.calls.max_pending_roots_per_instance
         {
-            pending.reject(Rejection::QueueFull);
+            self.request_event(Operation::Call, Some(id), false);
+            pending.reject(Rejection::QueueFull(LimitResource::PendingRoots.violation(
+                self.port.config.limits.calls.max_pending_roots_per_instance,
+                roots + 1,
+            )));
         } else {
             e.queue.push_back(pending);
+            self.request_event(op, Some(id), true);
         }
         Ok(())
     }
@@ -345,59 +390,71 @@ impl Core {
             .get_mut(&root)
             .ok_or(DriverFailure("missing root scope"))?;
         if *remaining == 0 {
+            self.request_event(Operation::Dependency, None, false);
             msg.request.reject(GuestError::BudgetExhausted);
             return Ok(());
         }
         *remaining -= 1;
         if active.residual.is_some() {
+            self.request_event(Operation::Dependency, None, false);
             msg.request.reject(GuestError::Unavailable);
             return Ok(());
         }
         if self.now() >= scope.deadline {
+            self.request_event(Operation::Dependency, None, false);
             msg.request.reject(GuestError::DeadlineExceeded);
             return Ok(());
         }
         let alias = match &msg.request {
             Request::Excess(_) => {
+                self.request_event(Operation::Dependency, None, false);
                 msg.request.reject(GuestError::PayloadTooLarge);
                 return Ok(());
             }
             Request::Bound(a, _) | Request::Call(a, ..) => a,
         };
         if !ostler_contract::is_identifier(alias) {
+            self.request_event(Operation::Dependency, None, false);
             msg.request.reject(GuestError::UnknownImport);
             return Ok(());
         }
         if let Request::Call(_, method, ..) = &msg.request
             && !ostler_contract::is_identifier(method)
         {
+            self.request_event(Operation::Dependency, None, false);
             msg.request.reject(GuestError::MethodDenied);
             return Ok(());
         }
         let Some(import) = caller.info.contract().import(alias) else {
+            self.request_event(Operation::Dependency, None, false);
             msg.request.reject(GuestError::UnknownImport);
             return Ok(());
         };
         let target = caller.bindings.get(alias).copied();
         match msg.request {
             Request::Bound(_, tx) => {
+                self.request_event(Operation::Dependency, target, true);
                 let _ = tx.send(Ok(target.is_some()));
             }
             Request::Call(_, method, payload, tx) => {
                 let Some(id) = target else {
+                    self.request_event(Operation::Dependency, None, false);
                     let _ = tx.send(Err(GuestError::NotBound));
                     return Ok(());
                 };
                 if !import.allows(&method) {
+                    self.request_event(Operation::Dependency, None, false);
                     let _ = tx.send(Err(GuestError::MethodDenied));
                     return Ok(());
                 }
                 if scope.depth >= self.port.config.limits.calls.max_depth {
+                    self.request_event(Operation::Dependency, None, false);
                     let _ = tx.send(Err(GuestError::BudgetExhausted));
                     return Ok(());
                 }
                 scope.depth += 1;
                 scope.caller = Caller::Instance(msg.caller);
+                scope.parent = Some(msg.serial);
                 // Consumer-closed drains and immutable edges ensure only
                 // already admitted work or cleanup can reach a draining target.
                 if !self.entry(id).is_ok_and(|e| {
@@ -409,6 +466,7 @@ impl Core {
                                 | InstanceStatus::Draining
                         )
                 }) {
+                    self.request_event(Operation::Dependency, None, false);
                     let _ = tx.send(Err(GuestError::Unavailable));
                     return Ok(());
                 }
@@ -469,6 +527,7 @@ impl Core {
         let now = self.now();
         let entry = self.entries.get_mut(&id).unwrap();
         if let Some(r) = pending.invalid(cx, now, self.closing, entry.phase) {
+            self.request_event(pending.operation(), Some(id), false);
             pending.reject(r);
             return Ok(());
         }
@@ -513,6 +572,8 @@ impl Core {
             .checked_add(1)
             .ok_or(DriverFailure("execution IDs exhausted"))?;
         let serial = self.execution;
+        let projection = kind.projection();
+        let dispatched_at = self.detailed().then(|| self.now());
         let entry = self
             .entries
             .get_mut(&id)
@@ -527,6 +588,8 @@ impl Core {
         let old = std::mem::replace(
             &mut entry.slot,
             Slot::Active(Active {
+                kind: projection,
+                dispatched_at,
                 serial,
                 scope,
                 ticket: ticket.clone(),
@@ -594,6 +657,18 @@ impl Core {
             })
             .await
         }));
+        if let Some(at) = dispatched_at {
+            self.emit_at(
+                at,
+                EventKind::Dispatched {
+                    id,
+                    execution: serial,
+                    kind: projection,
+                    parent: scope.parent,
+                    queued: at.saturating_duration_since(scope.queued_at.unwrap_or(at)),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -610,13 +685,34 @@ impl Core {
             active.residual.take()
         });
         if let Some(work) = work {
-            self.complete(*work)?;
+            self.finish_work(*work, true)?;
             return Ok(true);
         }
         Ok(false)
     }
 
     pub(super) fn complete(&mut self, work: Work) -> Result<(), DriverFailure> {
+        self.finish_work(work, false)
+    }
+
+    fn finished(
+        &mut self, id: InstanceId, active: &Active, now: Instant, outcome: ExecutionOutcome,
+    ) {
+        if let Some(at) = active.dispatched_at {
+            self.emit_at(
+                now,
+                EventKind::ExecutionFinished {
+                    id,
+                    execution: active.serial,
+                    kind: active.kind,
+                    elapsed: now.saturating_duration_since(at),
+                    outcome,
+                },
+            );
+        }
+    }
+
+    fn finish_work(&mut self, work: Work, settling: bool) -> Result<(), DriverFailure> {
         let Work {
             id,
             serial,
@@ -632,20 +728,42 @@ impl Core {
         let Slot::Active(active) = std::mem::replace(&mut entry.slot, Slot::Absent) else {
             return Err(DriverFailure("inactive completion"));
         };
-        if active.serial != serial {
+        if active.serial != serial || active.kind != kind.projection() {
             return Err(DriverFailure("wrong execution"));
         }
         if active.residual.is_some() {
             return Err(DriverFailure("duplicate completion"));
         }
-        if active.ticket.load(Ordering::Acquire) != IDLE {
+        if self.closing && !settling && (outcome.is_err() || disposal_failure.is_some()) {
+            self.report.fault_during_shutdown = true;
+        }
+        if !settling && let Some(events) = &mut self.observation {
+            for f in outcome
+                .as_ref()
+                .err()
+                .into_iter()
+                .chain(disposal_failure.as_ref())
+            {
+                if f.kind != FaultKind::InternalFailure {
+                    events.emit(
+                        self.port.id,
+                        now,
+                        EventKind::FaultDetected {
+                            id,
+                            execution: Some(serial),
+                            kind: f.kind,
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+        if active.outstanding() {
             if outcome.is_ok() || matches!(&outcome, Err(f) if f.kind == FaultKind::InternalFailure)
             {
                 return Err(DriverFailure("invalid completion with outstanding import"));
             }
-            for pending in entry.queue.drain(..) {
-                pending.reject(Rejection::Unavailable);
-            }
+            let cancelled = std::mem::take(&mut entry.queue);
             entry.slot = Slot::Active(Active {
                 residual: Some(Box::new(Work {
                     id,
@@ -657,6 +775,10 @@ impl Core {
                 ..active
             });
             self.record_activation_fault(id);
+            for pending in cancelled {
+                self.request_event(pending.operation(), Some(id), false);
+                pending.reject(Rejection::Unavailable);
+            }
             return Ok(());
         }
         if active.scope.root == Some(serial) {
@@ -669,6 +791,7 @@ impl Core {
             return Err(DriverFailure("native disposal failed"));
         }
         if matches!(kind, Kind::Dispose) {
+            self.finished(id, &active, now, ExecutionOutcome::AfterExecution);
             return self.terminate(
                 id,
                 CleanupOutcome::Failed(CleanupFailure::InvalidDeadline),
@@ -681,7 +804,25 @@ impl Core {
             Err(fault) if fault.kind == FaultKind::InternalFailure => {
                 return Err(DriverFailure("backend invariant failed"));
             }
-            Err(fault) => Completed::Fault(fault),
+            Err(fault) => {
+                let entry = if matches!(kind, Kind::Instantiate)
+                    || fault.kind == FaultKind::Configuration
+                {
+                    EntryStatus::NotEntered
+                } else if native {
+                    EntryStatus::Entered
+                } else {
+                    EntryStatus::Unknown
+                };
+                Completed::Fault(FaultSummary {
+                    id,
+                    execution: serial,
+                    kind: active.kind,
+                    entry,
+                    fault,
+                    disposal_failure: disposal_failure.clone(),
+                })
+            }
             Ok((backend, result)) => {
                 if matches!(kind, Kind::Init) && result.is_ok() {
                     // A late Init still established real state for rollback.
@@ -697,7 +838,8 @@ impl Core {
                     Ok(v) | Err(GuestError::Application(v)) => v.len(),
                     _ => 0,
                 };
-                let output_limit = (observed > limit).then_some(OutputLimit { limit, observed });
+                let output_limit = (observed > limit)
+                    .then(|| LimitResource::OutputBytes.violation(limit, observed));
                 if expired || output_limit.is_some() {
                     Completed::Failed(CompletionFailure {
                         deadline_exceeded: expired,
@@ -714,12 +856,19 @@ impl Core {
                 }
             }
         };
+        let status = match &result {
+            Completed::Safe(Ok(_)) => ExecutionOutcome::Success,
+            Completed::Safe(Err(_)) => ExecutionOutcome::ReturnedError,
+            Completed::Failed(_) => ExecutionOutcome::AfterExecution,
+            Completed::Fault(_) => ExecutionOutcome::Fault,
+        };
+        self.finished(id, &active, now, status);
         match kind {
             Kind::Call(dest) => {
                 if let Completed::Fault(f) = &result {
-                    self.fault(id, f.clone(), disposal_failure.clone())
+                    self.fault(f.clone())
                 }
-                result.reply(id, dest, native, disposal_failure)
+                result.reply(dest, native)
             }
             Kind::Instantiate => self.started(id, false, result)?,
             Kind::Init => self.started(id, true, result)?,

@@ -140,7 +140,7 @@ fn each_borrowed_segment_is_guarded_and_independently_fallible() {
                     assert!(matches!(
                         &member.cleanup,
                         CleanupOutcome::Failed(CleanupFailure::Fault(f))
-                            if f.kind == FaultKind::NativePanic
+                            if f.fault.kind == FaultKind::NativePanic && f.kind == ExecutionKind::Stop && f.id == target.id() && f.entry == EntryStatus::Entered
                     ));
                 } else {
                     assert!(matches!(member.cleanup, CleanupOutcome::Completed))
@@ -236,7 +236,11 @@ fn reentry_preserves_ready_replies_and_rejects_fresh_submissions() {
         assert!(matches!(
             rejected.now_or_never(),
             Some(Err(ProvideError::Rejected {
-                reason: Rejection::InstanceLimit,
+                reason: Rejection::InstanceLimit(LimitViolation {
+                    resource: LimitResource::Instances,
+                    limit: 2,
+                    observed: ObservedAmount::Exact(3)
+                }),
                 ..
             }))
         ));

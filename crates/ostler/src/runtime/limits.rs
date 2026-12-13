@@ -11,6 +11,7 @@ pub trait Clock: Send + Sync + 'static {
 }
 
 pub struct RuntimeConfig {
+    pub observation: Option<super::ObservationProducer>,
     pub limits: Limits,
     pub clock: Arc<dyn Clock>,
 }
@@ -18,6 +19,7 @@ pub struct RuntimeConfig {
 impl RuntimeConfig {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            observation: None,
             limits: Limits::default(),
             clock,
         }
@@ -26,8 +28,13 @@ impl RuntimeConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RuntimeCreateError {
-    #[error("invalid runtime limit: {0}")]
-    Invalid(&'static str),
+    #[error("invalid runtime limit {field}: {requirement}")]
+    Invalid {
+        field: &'static str,
+        requirement: &'static str,
+    },
+    #[error("cannot reserve the external command queue")]
+    QueueCapacityUnavailable,
     #[error("runtime identifier space exhausted")]
     IdExhausted,
 }
@@ -190,7 +197,10 @@ impl Limits {
             ),
         ] {
             if value == 0 || value > isize::MAX as usize {
-                return Err(Invalid(field));
+                return Err(Invalid {
+                    field,
+                    requirement: "must be positive and fit isize",
+                });
             }
         }
 
@@ -204,26 +214,44 @@ impl Limits {
             ("max_payload_bytes", self.calls.max_payload_bytes),
         ] {
             if value > isize::MAX as usize {
-                return Err(Invalid(field));
+                return Err(Invalid {
+                    field,
+                    requirement: "must fit isize",
+                });
             }
         }
 
         if admission.max_external_calls >= admission.max_external_requests {
-            return Err(Invalid("max_external_calls"));
+            return Err(Invalid {
+                field: "max_external_calls",
+                requirement: "must be less than max_external_requests",
+            });
         }
         if admission.max_external_call_bytes >= admission.max_external_request_bytes {
-            return Err(Invalid("max_external_call_bytes"));
+            return Err(Invalid {
+                field: "max_external_call_bytes",
+                requirement: "must be less than max_external_request_bytes",
+            });
         }
         if admission.max_command_bytes > admission.max_external_request_bytes {
-            return Err(Invalid("max_command_bytes"));
+            return Err(Invalid {
+                field: "max_command_bytes",
+                requirement: "must not exceed max_external_request_bytes",
+            });
         }
         if self.wasm.fuel_per_execution == 0 {
-            return Err(Invalid("fuel_per_execution"));
+            return Err(Invalid {
+                field: "fuel_per_execution",
+                requirement: "must be positive",
+            });
         }
         if self.wasm.fuel_yield_interval == 0
             || self.wasm.fuel_yield_interval > self.wasm.fuel_per_execution
         {
-            return Err(Invalid("fuel_yield_interval"));
+            return Err(Invalid {
+                field: "fuel_yield_interval",
+                requirement: "must be positive and not exceed fuel_per_execution",
+            });
         }
 
         let lifecycle = &self.lifecycle;
@@ -250,7 +278,10 @@ impl Limits {
             ),
         ] {
             if default.is_zero() || default > max {
-                return Err(Invalid(field));
+                return Err(Invalid {
+                    field,
+                    requirement: "default must be positive and not exceed the maximum",
+                });
             }
         }
         Ok(())

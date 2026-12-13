@@ -3,8 +3,10 @@
 mod admission;
 mod batch;
 mod driver;
+mod event;
 mod limits;
 mod native;
+mod observation;
 mod outcome;
 mod port;
 mod provide;
@@ -19,11 +21,13 @@ pub use batch::{
     ActivationBatch, BatchKey, BindingTarget, InstanceBuilder, InstanceGroup, InstanceSpec, Label,
 };
 pub use driver::Driver;
+pub use event::*;
 pub use limits::*;
 pub use native::{
     Caller, HostProvider, ProviderFuture, ProviderRequest, ProviderResult, ProviderSpec,
     StopContext,
 };
+pub use observation::*;
 pub use outcome::*;
 pub use port::Runtime;
 pub use provide::ProvideError;
@@ -106,10 +110,15 @@ pub enum InstanceStatus {
 pub struct InstanceSnapshot {
     pub info: Arc<InstanceInfo>,
     pub status: InstanceStatus,
+    pub bindings: Box<[(Box<str>, InstanceId)]>,
+    pub execution: ExecutionSummary,
 }
 #[derive(Clone, Debug)]
 pub struct RuntimeSnapshot {
     pub id: RuntimeId,
+    pub captured_at: std::time::Instant,
+    pub event_watermark: Option<u64>,
+    pub usage: UsageSnapshot,
     pub instances: Box<[InstanceSnapshot]>,
 }
 
@@ -167,7 +176,10 @@ impl Instance {
             return Err(Rejection::InvalidTimeout.into());
         }
         if payload.len() > limits.max_payload_bytes {
-            return Err(Rejection::PayloadTooLarge.into());
+            return Err(Rejection::PayloadTooLarge(
+                LimitResource::InputBytes.violation(limits.max_payload_bytes, payload.len()),
+            )
+            .into());
         }
         let Some(methods) = self.contract().export(capability) else {
             return Err(Rejection::UnknownCapability.into());
@@ -206,7 +218,9 @@ impl Port {
     }
     async fn stop_many(&self, ids: &[InstanceId]) -> Result<StopReport, StopError> {
         self.check_access()?;
-        if ids.is_empty() || ids.len() > self.config.limits.instances.max_instances {
+        LimitResource::StopTargets
+            .check_spec(self.config.limits.instances.max_instances, ids.len())?;
+        if ids.is_empty() {
             return Err(Rejection::InvalidBatch.into());
         }
         let bytes = command_weight(ids.len(), &[])?;
