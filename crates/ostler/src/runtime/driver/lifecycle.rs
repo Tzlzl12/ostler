@@ -1,0 +1,373 @@
+use super::*;
+use execution::Completed;
+
+pub(super) struct Activation {
+    members: Vec<(BatchKey, InstanceId)>,
+    ticket: Start,
+    failed: Option<StartCause>,
+    faults: Vec<MemberTermination>,
+}
+
+impl Activation {
+    pub(super) fn close(&mut self) {
+        self.failed.get_or_insert(StartCause::Closing);
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.failed.is_none().then_some(self.ticket.deadline)
+    }
+}
+
+enum Purpose {
+    Stop(Stop),
+    Rollback(Start, StartCause),
+    Shutdown,
+}
+pub(super) struct Drain {
+    purpose: Purpose,
+    order: Vec<InstanceId>,
+    keys: BTreeMap<InstanceId, BatchKey>,
+    terminated: Vec<MemberTermination>,
+}
+
+impl Core {
+    pub(super) fn lifecycle(&mut self, cx: &mut Context<'_>) -> Result<bool, DriverFailure> {
+        if self.drain.is_some() {
+            return self.clean();
+        }
+        if self.activation.is_some() {
+            return self.activate();
+        }
+        if self.closing {
+            if self.entries.is_empty() {
+                return Ok(false);
+            }
+            let order = self.entries.keys().copied().collect();
+            self.begin_drain(Purpose::Shutdown, order, BTreeMap::new(), Vec::new());
+            return Ok(true);
+        }
+        if let Some(cmd) = self.management.pop_front() {
+            match cmd {
+                Command::Start(batch, mut ticket) => {
+                    let plan = match self.plan(batch) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            ticket.send(Err(e.into()));
+                            return Ok(true);
+                        }
+                    };
+                    if let Some(reason) = self.before_commit(&mut ticket, cx) {
+                        drop(plan);
+                        ticket.send(Err(reason.into()));
+                        return Ok(true);
+                    }
+                    self.entries.extend(plan.entries);
+                    self.activation = Some(Activation {
+                        members: plan.members,
+                        ticket,
+                        failed: None,
+                        faults: vec![],
+                    });
+                }
+                Command::Stop(ids, mut ticket) => match self.stop_order(&ids) {
+                    Err(e) => ticket.send(Err(e.into())),
+                    Ok(order) => {
+                        if let Some(reason) = self.before_commit(&mut ticket, cx) {
+                            ticket.send(Err(reason.into()))
+                        } else {
+                            self.begin_drain(
+                                Purpose::Stop(ticket),
+                                order,
+                                BTreeMap::new(),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                },
+                _ => return Err(DriverFailure("non-management request in lifecycle")),
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn before_commit<T, E>(
+        &self, ticket: &mut Ticket<T, E>, cx: &mut Context<'_>,
+    ) -> Option<Rejection> {
+        if self.port.closing() {
+            Some(Rejection::Closing)
+        } else if self.now() >= ticket.deadline {
+            Some(Rejection::DeadlineExceeded)
+        } else if ticket.cancelled(cx) {
+            Some(Rejection::Unavailable)
+        } else {
+            None
+        }
+    }
+
+    fn activate(&mut self) -> Result<bool, DriverFailure> {
+        let now = self.now();
+        let a = self.activation.as_mut().unwrap();
+        let deadline = a.ticket.deadline;
+        if self.closing || self.port.closing() {
+            a.failed.get_or_insert(StartCause::Closing);
+        }
+        if now >= deadline {
+            a.failed.get_or_insert(StartCause::DeadlineExceeded);
+        }
+        let mut next = None;
+        for (_, id) in &a.members {
+            let Some(e) = self.entries.get(id) else {
+                continue;
+            };
+            if matches!(e.slot, Slot::Active(_)) {
+                return Ok(false);
+            }
+            if e.bindings
+                .values()
+                .any(|k| self.entries.get(k).is_none_or(Entry::residual))
+            {
+                a.failed.get_or_insert(StartCause::ProviderUnavailable);
+            }
+            if e.phase == InstanceStatus::Starting && next.is_none_or(|(prev, _)| *id < prev) {
+                next = Some((*id, matches!(e.slot, Slot::Pending(_))));
+            }
+        }
+        if self.port.config.clock.now() >= deadline {
+            a.failed.get_or_insert(StartCause::DeadlineExceeded);
+        }
+        if self.port.closing() {
+            a.failed.get_or_insert(StartCause::Closing);
+        }
+        if let Some(cause) = a.failed.take() {
+            let a = self.activation.take().unwrap();
+            let keys: BTreeMap<_, _> = a.members.into_iter().map(|(key, id)| (id, key)).collect();
+            let order = keys.keys().copied().collect();
+            self.begin_drain(Purpose::Rollback(a.ticket, cause), order, keys, a.faults);
+        } else if let Some((id, pending)) = next {
+            if pending {
+                self.prepare(id, deadline)?
+            } else {
+                self.init(id, deadline)?
+            }
+        } else {
+            let a = self.activation.take().unwrap();
+            let mut published = Vec::with_capacity(a.members.len());
+            for (key, id) in a.members {
+                let e = self
+                    .entries
+                    .get_mut(&id)
+                    .ok_or(DriverFailure("missing ready member"))?;
+                if !e.initialized || !matches!(e.slot, Slot::Idle(_)) {
+                    return Err(DriverFailure("member not ready"));
+                }
+                e.phase = InstanceStatus::Running;
+                published.push((key, e.info.clone()));
+            }
+            a.ticket.send(Ok(published));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn started(
+        &mut self, id: InstanceId, init: bool, result: Completed,
+    ) -> Result<(), DriverFailure> {
+        let a = self
+            .activation
+            .as_mut()
+            .ok_or(DriverFailure("no active batch"))?;
+        match result {
+            Completed::Safe(Ok(_)) => {
+                if init {
+                    let entry = self.entries.get_mut(&id).unwrap();
+                    entry.phase = InstanceStatus::Ready;
+                }
+            }
+            Completed::Safe(Err(err)) => {
+                a.failed.get_or_insert(StartCause::Init(id, err));
+            }
+            Completed::Failed(f) => {
+                a.failed.get_or_insert(if f.deadline_exceeded {
+                    StartCause::DeadlineExceeded
+                } else {
+                    StartCause::OutputLimit(id, f.output_limit.unwrap())
+                });
+            }
+            Completed::Fault(f) => {
+                if !init {
+                    a.failed
+                        .get_or_insert(StartCause::Instantiate(FaultSummary {
+                            id,
+                            fault: f.clone(),
+                        }));
+                }
+                self.fault(id, f);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_activation_fault(&mut self, id: InstanceId) {
+        if let Some(a) = &mut self.activation
+            && a.members.iter().any(|(_, member)| *member == id)
+        {
+            a.failed.get_or_insert(StartCause::ExecutionFault(id));
+            return;
+        }
+        if let Some(a) = &mut self.activation
+            && a.members.iter().any(|(_, member)| {
+                self.entries
+                    .get(member)
+                    .is_some_and(|e| e.bindings.values().any(|p| *p == id))
+            })
+        {
+            a.failed.get_or_insert(StartCause::ProviderUnavailable);
+        }
+    }
+
+    pub(super) fn fault(&mut self, id: InstanceId, fault: Fault) {
+        self.record_activation_fault(id);
+        let mut entry = self.entries.remove(&id).unwrap();
+        for p in entry.queue.drain(..) {
+            p.reject(Rejection::Unavailable)
+        }
+        let mut member = MemberTermination {
+            id,
+            batch_key: None,
+            reason: TerminationReason::ExecutionFault(FaultSummary { id, fault }),
+            cleanup: if entry.entered_init {
+                CleanupOutcome::UnsafeToInvoke
+            } else {
+                CleanupOutcome::NotRequired
+            },
+        };
+        if let Some(a) = &mut self.activation
+            && let Some((key, _)) = a.members.iter().find(|(_, i)| *i == id)
+        {
+            member.batch_key = Some(key.clone());
+            a.faults.push(member);
+            return;
+        }
+        if let Some(d) = &mut self.drain
+            && d.order.contains(&id)
+        {
+            member.batch_key = d.keys.remove(&id);
+            d.terminated.push(member);
+        } else if self.closing {
+            self.append_shutdown([member])
+        }
+    }
+
+    fn begin_drain(
+        &mut self, purpose: Purpose, order: Vec<InstanceId>, keys: BTreeMap<InstanceId, BatchKey>,
+        terminated: Vec<MemberTermination>,
+    ) {
+        for id in &order {
+            if let Some(e) = self.entries.get_mut(id)
+                && !e.residual()
+            {
+                e.phase = InstanceStatus::Draining
+            }
+        }
+        self.drain = Some(Drain {
+            purpose,
+            order,
+            keys,
+            terminated,
+        });
+    }
+
+    fn clean(&mut self) -> Result<bool, DriverFailure> {
+        let d = self.drain.as_ref().unwrap();
+        // An active parent keeps its backend until every synchronous import
+        // returns. No later root may enter this consumer-closed set.
+        if d.order
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+            .any(|e| matches!(e.slot, Slot::Active(_)) || !e.queue.is_empty())
+        {
+            return Ok(false);
+        }
+        if let Some(&id) = d.order.last() {
+            if let Some(e) = self.entries.get_mut(&id) {
+                if e.entered_init {
+                    e.phase = InstanceStatus::Stopping;
+                    if let Some(at) = self
+                        .now()
+                        .checked_add(self.port.config.limits.lifecycle.stop_timeout)
+                    {
+                        self.stop(id, at)?;
+                    } else {
+                        self.terminate(
+                            id,
+                            CleanupOutcome::Failed(CleanupFailure::InvalidDeadline),
+                        )?;
+                    }
+                } else {
+                    self.terminate(id, CleanupOutcome::NotRequired)?;
+                }
+            } else {
+                self.drain.as_mut().unwrap().order.pop();
+            }
+            return Ok(true);
+        }
+        let d = self.drain.take().unwrap();
+        if self.closing || matches!(d.purpose, Purpose::Shutdown) {
+            self.append_shutdown(d.terminated.iter().cloned());
+        }
+        let terminated = d.terminated.into_boxed_slice();
+        match d.purpose {
+            Purpose::Shutdown => {}
+            Purpose::Stop(t) => t.send(Ok(StopReport { terminated })),
+            Purpose::Rollback(t, cause) => {
+                if self.closing {
+                    self.report.interrupted_activation = Some(cause.clone())
+                }
+                t.send(Err(StartError::RolledBack {
+                    cause,
+                    members: terminated,
+                }))
+            }
+        }
+        Ok(true)
+    }
+
+    fn append_shutdown(&mut self, members: impl IntoIterator<Item = MemberTermination>) {
+        let mut all = std::mem::take(&mut self.report.terminated).into_vec();
+        all.extend(members);
+        self.report.terminated = all.into_boxed_slice();
+    }
+    pub(super) fn stopped(
+        &mut self, id: InstanceId, result: Completed,
+    ) -> Result<(), DriverFailure> {
+        let cleanup = match result {
+            Completed::Safe(Ok(_)) => CleanupOutcome::Completed,
+            Completed::Safe(Err(error)) => CleanupOutcome::Failed(CleanupFailure::Returned(error)),
+            Completed::Failed(f) => CleanupOutcome::Failed(CleanupFailure::AfterExecution(f)),
+            Completed::Fault(f) => CleanupOutcome::Failed(CleanupFailure::Fault(f)),
+        };
+        self.terminate(id, cleanup)
+    }
+    fn terminate(&mut self, id: InstanceId, cleanup: CleanupOutcome) -> Result<(), DriverFailure> {
+        let d = self
+            .drain
+            .as_mut()
+            .ok_or(DriverFailure("missing teardown"))?;
+        if d.order.pop() != Some(id) {
+            return Err(DriverFailure("teardown order"));
+        }
+        drop(self.entries.remove(&id));
+        let reason = match d.purpose {
+            Purpose::Stop(_) => TerminationReason::Requested,
+            Purpose::Rollback(..) => TerminationReason::ActivationRollback,
+            Purpose::Shutdown => TerminationReason::Shutdown,
+        };
+        d.terminated.push(MemberTermination {
+            id,
+            batch_key: d.keys.remove(&id),
+            reason,
+            cleanup,
+        });
+        Ok(())
+    }
+}

@@ -1,10 +1,8 @@
 //! White-box Wasmtime reuse test. No Runtime or host bridge participates.
 
-#[path = "../../tests/astra_sdk/build.rs"]
-mod build;
-
 use super::abi::exports::kernel::plugin::guest::CapabilityId;
 use super::{CompileError, Component, Engine, EngineConfig, HostState, Plugin};
+use crate::astra_sdk_build as build;
 use ostler_build::{BuildOptions, componentize};
 use wasmtime::Store;
 

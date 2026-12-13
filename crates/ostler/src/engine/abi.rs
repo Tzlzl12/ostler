@@ -6,41 +6,63 @@ wasmtime::component::bindgen!({
     world: "plugin",
     imports: { default: async | trappable },
     exports: { default: async },
+    additional_derives: [PartialEq, Eq],
 });
 
 use kernel::plugin::host::{CallError, Host};
 
-// Each Store installs its active execution's bridge only while invoking
-// Init, Call or Stop. In particular, a core start function cannot use it.
-type Reply<T> = futures::future::BoxFuture<'static, wasmtime::Result<Result<T, CallError>>>;
+use super::backend::{Bridge, Reply};
 
-trait GuestBridge: Send {
-    fn is_bound(&mut self, alias: String) -> Reply<bool>;
-    fn call(&mut self, alias: String, method: String, payload: Vec<u8>) -> Reply<Vec<u8>>;
+#[derive(Default)]
+pub(super) enum Context {
+    #[default]
+    Instantiating,
+    Idle,
+    // Only the Driver creates this bridge, scoped to one owner and execution.
+    Invoking(Box<dyn Bridge>),
 }
 
 #[derive(Default)]
 pub(super) struct HostState {
-    active: Option<Box<dyn GuestBridge>>,
+    pub(super) context: Context,
+    pub(super) limits: wasmtime::StoreLimits,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum BridgeError {
+    #[error("host import during instantiation")]
+    Instantiating,
+    #[error("host import outside active execution")]
+    Idle,
+    #[error("active execution lost its bridge")]
+    Disconnected,
+}
+
+impl HostState {
+    fn bridge(&mut self) -> wasmtime::Result<&mut dyn Bridge> {
+        match &mut self.context {
+            Context::Instantiating => Err(BridgeError::Instantiating.into()),
+            Context::Idle => Err(BridgeError::Idle.into()),
+            Context::Invoking(bridge) => Ok(bridge.as_mut()),
+        }
+    }
+}
+
+async fn receive<T>(reply: Reply<T>) -> wasmtime::Result<Result<T, CallError>> {
+    reply
+        .await
+        .map_err(|error| error.context(BridgeError::Disconnected))
 }
 
 impl Host for HostState {
     async fn is_bound(&mut self, alias: String) -> wasmtime::Result<Result<bool, CallError>> {
-        let bridge = self
-            .active
-            .as_mut()
-            .ok_or_else(|| wasmtime::Error::msg("host query outside invocation"))?;
-        bridge.is_bound(alias).await
+        receive(self.bridge()?.is_bound(alias)).await
     }
 
     async fn call(
         &mut self, alias: String, method: String, payload: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, CallError>> {
-        let bridge = self
-            .active
-            .as_mut()
-            .ok_or_else(|| wasmtime::Error::msg("host call outside invocation"))?;
-        bridge.call(alias, method, payload).await
+        receive(self.bridge()?.call(alias, method, payload)).await
     }
 }
 

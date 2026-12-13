@@ -3,6 +3,8 @@
 //! [`Engine::inspect`] reads an Astra component's embedded contract and digest.
 //! [`Engine::compile`] validates and prelinks that same binary synchronously.
 //! Cloning a [`Component`] shares its compiled code and admission charge.
+//! [`Engine::runtime`] creates a domain and its host-driven [`Driver`].
+//! [`Engine::run`] drives both the domain and a business future through shutdown.
 //! These APIs use kernel:plugin@0.2.0. The existing [`Kernel`] runtime still
 //! consumes the earlier plugin format during migration.
 //!
@@ -30,6 +32,8 @@ mod operation;
 mod package;
 mod policy;
 mod profiler;
+pub mod runtime;
+pub use runtime::{Driver, Instance, Runtime};
 
 pub use assembly::{
     AssemblyError, AssemblyPlan, AssemblyRequest, BindingReason, EnabledPlugins, InstanceCandidate,
@@ -105,3 +109,7 @@ macro_rules! behavior_policy {
         $crate::__behavior_policy!($crate::BehaviorPolicy, $source)
     };
 }
+
+#[cfg(test)]
+#[path = "../tests/astra_sdk/build.rs"]
+pub(crate) mod astra_sdk_build;
