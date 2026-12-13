@@ -1,0 +1,10 @@
+[workspace]
+members = ["api", "provider", "consumer"]
+resolver = "3"
+
+[workspace.dependencies]
+api = { path = "api" }
+ostler-sdk = { path = "../../../ostler-sdk" }
+
+[profile.dev]
+debug = 0

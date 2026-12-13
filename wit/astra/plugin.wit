@@ -1,0 +1,32 @@
+package kernel:plugin@0.2.0;
+
+interface host {
+    variant call-error {
+        unknown-import,
+        not-bound,
+        method-denied,
+        unavailable,
+        deadline-exceeded,
+        budget-exhausted,
+        payload-too-large,
+        provider-fault,
+        application(list<u8>),
+    }
+    is-bound: func(alias: string) -> result<bool, call-error>;
+    call: func(alias: string, method: string, payload: list<u8>)
+        -> result<list<u8>, call-error>;
+}
+
+interface guest {
+    use host.{call-error};
+    record capability-id { name: string, version: string }
+    init: func() -> result<_, call-error>;
+    call: func(capability: capability-id, method: string, payload: list<u8>)
+        -> result<list<u8>, call-error>;
+    stop: func() -> result<_, call-error>;
+}
+
+world plugin {
+    import host;
+    export guest;
+}

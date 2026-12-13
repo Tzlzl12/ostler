@@ -1,5 +1,9 @@
 [workspace]
 members = [
+    "crates/ostler-sdk",
+    "crates/ostler-sdk-macros",
+    "crates/contract",
+    "crates/build",
     "crates/ostler",
     "crates/cli",
     "crates/sdk",
@@ -16,6 +20,9 @@ edition = "2024"
 rust-version = "1.97"
 
 [workspace.dependencies]
+ostler-contract = { path = "crates/contract" }
+ostler-build = { path = "crates/build" }
+ostler-sdk-macros = { path = "crates/ostler-sdk-macros" }
 futures = "0.3"
 kernel-policy-macros = { version = "0.1.0", path = "crates/policy-macros" }
 kernel-sdk-macros = { version = "0.1.0", path = "crates/sdk-macros" }

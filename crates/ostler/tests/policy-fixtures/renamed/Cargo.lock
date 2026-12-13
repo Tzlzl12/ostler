@@ -665,6 +665,7 @@ dependencies = [
  "futures",
  "futures-lite",
  "kernel-policy-macros",
+ "ostler-contract",
  "pin-project-lite",
  "semver",
  "serde",
@@ -674,6 +675,16 @@ dependencies = [
  "tracing",
  "wasmparser 0.263.0",
  "wasmtime",
+]
+
+[[package]]
+name = "ostler-contract"
+version = "0.1.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "wasmparser 0.263.0",
 ]
 
 [[package]]

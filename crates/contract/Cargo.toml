@@ -1,0 +1,14 @@
+[package]
+name = "ostler-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+wasm = ["dep:wasmparser"]
+
+[dependencies]
+semver = "1.0.28"
+serde.workspace = true
+serde_json.workspace = true
+wasmparser = { workspace = true, optional = true }

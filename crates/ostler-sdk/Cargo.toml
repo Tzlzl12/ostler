@@ -1,0 +1,15 @@
+[package]
+name = "ostler-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["json"]
+json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+ostler-sdk-macros.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "std"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }

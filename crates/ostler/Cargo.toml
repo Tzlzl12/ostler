@@ -36,6 +36,7 @@ name = "compiled_policy"
 required-features = ["compiled-policy"]
 
 [dependencies]
+ostler-contract = { workspace = true, features = ["wasm"] }
 async-lock = "3.4.2"
 event-listener = "5.4.2"
 futures.workspace = true
@@ -65,5 +66,7 @@ windows-sys = { version = "0.61.2", optional = true, features = ["Win32_Storage_
 serde_json.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "registry"] }
 wasm-encoder.workspace = true
-wit-component.workspace = true
+wit-component = { workspace = true, features = ["dummy-module"] }
+wit-parser = "=0.263.0"
+ostler-build.workspace = true
 wat = "=1.263.0"

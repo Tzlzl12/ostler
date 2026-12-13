@@ -1,6 +1,12 @@
 //! A small capability host for independently compiled WebAssembly components.
 //!
-//! Install registers a validated artifact; activation binds and starts instances.
+//! [`Engine::inspect`] reads an Astra component's embedded contract and digest.
+//! [`Engine::compile`] validates and prelinks that same binary synchronously.
+//! Cloning a [`Component`] shares its compiled code and admission charge.
+//! These APIs use kernel:plugin@0.2.0. The existing [`Kernel`] runtime still
+//! consumes the earlier plugin format during migration.
+//!
+//! In that runtime, install registers an artifact and activation starts instances.
 //! The embedding application owns execution: enqueue operations, then drive the
 //! kernel or integrate `Kernel::poll` into its own loop. There are no hidden
 //! threads, WASI permissions, or runtime-specific executors. Kernel is the sole
@@ -14,6 +20,7 @@ mod assembly;
 mod client_generation;
 mod component;
 mod config;
+mod engine;
 mod error;
 mod kernel;
 mod limits;
@@ -32,7 +39,13 @@ pub use assembly::{
 #[cfg(feature = "client-generation")]
 pub use client_generation::{ClientGenerationError, generate_guest_client, generate_host_client};
 pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
-pub use error::{ActivationInstance, ActivationSite, CleanupFailure, Error, FaultKind, ManagementError, Result};
+pub use engine::{
+    CompilationLimits, CompileError, Component, ComponentInfo, Engine, EngineConfig, EngineError,
+    InspectError,
+};
+pub use error::{
+    ActivationInstance, ActivationSite, CleanupFailure, Error, FaultKind, ManagementError, Result,
+};
 pub use kernel::{
     ArtifactCompiler, ArtifactId, CapabilityHandle, CompiledArtifact, HostClient, HostProvider,
     InstanceId, InstanceSnapshot, Kernel, Phase, Termination,
@@ -43,6 +56,10 @@ pub use manifest::{
     ProvidedCapability,
 };
 pub use operation::{CancelResult, Operation};
+pub use ostler_contract::{
+    CapabilityId, ContractError, ContractLimits, ExportDecl, Import, ImportDecl, MatchError,
+    MethodSet, PluginContract, PluginDescriptor, PluginMetadata, Requirement,
+};
 pub use package::{
     CollectionError, CollectionLimits, PackageId, PackageInfo, PackageLoadFailure,
     PackageLoadReport, PackageRef, PluginCollection, build_collection_index, read_package_manifest,
