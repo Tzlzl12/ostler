@@ -5,9 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Componentize Ostler Guest modules using their embedded contract"
 
+[features]
+files = ["dep:tempfile", "dep:rustix"]
+
+[[example]]
+name = "componentize"
+required-features = ["files"]
+
 [dependencies]
+tempfile = { version = "3.27", optional = true }
 ostler-contract = { workspace = true, features = ["wasm"] }
 thiserror = "2"
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 wit-component.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"], optional = true }

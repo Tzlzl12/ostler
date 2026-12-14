@@ -1,4 +1,21 @@
-//! Pure byte-to-byte construction. A successful build is not Engine admission.
+//! Byte-to-byte component construction. A successful build is not Engine admission.
+//! The optional `files` feature adds synchronous host-side file helpers.
+
+#[cfg(feature = "files")]
+mod publish;
+#[cfg(feature = "files")]
+mod read;
+
+/// Bounded reads and no-replace publication for paths selected by a trusted host.
+/// These helpers do not authorize paths, isolate hostile filesystems or guarantee
+/// persistence across a power failure. Keep one reader through discovery and
+/// reinspection so both phases draw from the same byte budget.
+#[cfg(feature = "files")]
+pub mod files {
+    pub use super::publish::{PublishError, publish_component};
+    pub use super::read::{ReadError, ReadLimits, SourceReader};
+}
+
 use ostler_contract::{ContractError, ContractLimits, binary, decode};
 use wasm_encoder::{ComponentSection, CustomSection};
 use wasmparser::{Encoding, Validator};

@@ -1,5 +1,26 @@
 # 库使用示例
 
+## Astra 单文件组件
+
+[componentize](../../build/examples/componentize.rs) 读取 SDK core module，将完整组件发布到新路径。目标已存在时保留原文件。包含清理失败的已发布结果与结果未知都需要核实现场，不能据此删除目标。示例需要可信且稳定的目录、支持硬链接的文件系统和 wasm32-unknown-unknown 编译目标。发布不承诺断电持久化。
+
+[assemble_files](assemble_files.rs) 把第一个路径作为根，后续路径作为宿主允许检查的候选。所有文件共用一个读取预算。规划后逐个重读选中来源，在同一份缓冲区上核对完整身份并编译。示例打印最终内容摘要和绑定，止于宿主审批前，不运行插件。
+
+从仓库根目录使用已有 SDK 测试插件运行。每次创建新目录，避免覆盖上次输出。
+
+```sh
+scripts/cargo-safe build --manifest-path crates/ostler/tests/astra_sdk/Cargo.toml --locked --workspace --target wasm32-unknown-unknown --target-dir target/astra-guest --release
+out=$(mktemp -d target/astra-files.XXXXXXXX)
+core=target/astra-guest/wasm32-unknown-unknown/release
+scripts/cargo-safe run --locked -p ostler-build --features files --example componentize -- "$core/astra_provider.wasm" "$out/provider.wasm"
+scripts/cargo-safe run --locked -p ostler-build --features files --example componentize -- "$core/astra_consumer.wasm" "$out/consumer.wasm"
+scripts/cargo-safe run --locked -p ostler --features assembly --example assemble_files -- "$out/consumer.wasm" "$out/provider.wasm"
+```
+
+预期根成员 source-0 的 ro 和 rw 均指向 source-1，可选的 opt 保持未绑定。读取单个文件默认上限 4 MiB，额外保留一个探测字节。发现与重读共享 128 MiB 累计额度，余额耗尽时无法继续确认 EOF。
+
+## 旧 Kernel 示例
+
 先运行宿主，再沿源码看各阶段。宿主只消费 `ostler` 公共 API；插件只依赖 `kernel-sdk`。正常运行使用仓库交付的预构建包，**不需要先编译插件、安装 Wasm target 或启用 `packaging`**。
 
 后续库能力的变化优先在可运行示例中说明：解决什么问题、输入是什么、经过哪些阶段、失败后如何清理。示例是阅读库设计的入口，不要求读者先通读测试或内部实现；插件交付物只在插件源码或 SDK 契约变化时显式重新生成。
