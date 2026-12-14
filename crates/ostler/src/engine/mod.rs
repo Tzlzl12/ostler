@@ -114,6 +114,11 @@ struct Prepared {
 }
 
 impl Component {
+    #[cfg(feature = "assembly")]
+    pub(crate) fn same_engine(&self, other: &Self) -> bool {
+        wasmtime::Engine::same(self.0.bindings.engine(), other.0.bindings.engine())
+    }
+
     pub fn info(&self) -> &ComponentInfo {
         &self.0.info
     }
@@ -225,3 +230,7 @@ impl Engine {
         })))
     }
 }
+
+#[cfg(all(test, feature = "assembly"))]
+#[path = "../../tests/astra_assembly/contradiction.rs"]
+mod contradiction;

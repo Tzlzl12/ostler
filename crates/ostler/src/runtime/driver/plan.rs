@@ -48,8 +48,7 @@ impl Core {
 
         // Existing immutable edges cannot point into this batch. Only New
         // contributes to the graph. Count and discharge one edge per alias.
-        let mut consumers = vec![Vec::new(); batch.len()];
-        let mut needed = vec![0usize; batch.len()];
+        let mut graph = graph::Graph::new(batch.len());
         for (index, (_, spec)) in batch.0.iter().enumerate() {
             let contract = spec.component.info().descriptor().contract();
             for (alias, import) in contract.imports() {
@@ -65,8 +64,7 @@ impl Core {
                     BindingTarget::Existing(id) => self.running_entry(*id)?.info.contract(),
                     BindingTarget::New(key) => {
                         let &position = positions.get(key).ok_or(Rejection::InvalidBinding)?;
-                        consumers[position].push(index);
-                        needed[index] += 1;
+                        graph.bind(index, alias, position);
                         batch.0[position].1.component.info().descriptor().contract()
                     }
                 };
@@ -80,7 +78,17 @@ impl Core {
             .last_id
             .checked_add(count)
             .ok_or(Rejection::IdExhausted)?;
-        let order = provider_order(needed, consumers, &batch, &positions)?;
+        let order = graph.order().map_err(|path| {
+            Rejection::Cycle(
+                path.into_iter()
+                    .map(|(consumer, alias, provider)| CycleEdge {
+                        consumer: batch.0[consumer].0.clone(),
+                        alias: alias.into(),
+                        provider: batch.0[provider].0.clone(),
+                    })
+                    .collect(),
+            )
+        })?;
         // Every provider has a smaller ID than each consumer. Descending ID
         // therefore also gives a valid teardown order across old and new edges.
         let ids: BTreeMap<_, _> = order
@@ -137,51 +145,4 @@ impl Core {
         }
         Ok(targets.into_iter().collect())
     }
-}
-
-fn provider_order(
-    mut needed: Vec<usize>, consumers: Vec<Vec<usize>>, batch: &ActivationBatch,
-    positions: &BTreeMap<&BatchKey, usize>,
-) -> Result<Vec<usize>, Rejection> {
-    let mut ready: BTreeSet<_> = (0..needed.len()).filter(|&i| needed[i] == 0).collect();
-    let mut order = Vec::with_capacity(needed.len());
-    while let Some(provider) = ready.pop_first() {
-        order.push(provider);
-        for &consumer in &consumers[provider] {
-            needed[consumer] -= 1;
-            if needed[consumer] == 0 {
-                ready.insert(consumer);
-            }
-        }
-    }
-    if let Some(mut current) = needed.iter().position(|&n| n > 0) {
-        // Every residual consumer has a residual provider. Follow one edge
-        // per vertex and discard the acyclic prefix at the first repetition.
-        let mut seen = vec![None; needed.len()];
-        let mut path = Vec::new();
-        loop {
-            if let Some(start) = seen[current] {
-                return Err(Rejection::Cycle(path.split_off(start).into_boxed_slice()));
-            }
-            seen[current] = Some(path.len());
-            let (consumer, spec) = &batch.0[current];
-            let (alias, provider) = spec
-                .bindings
-                .iter()
-                .find_map(|(alias, target)| {
-                    let BindingTarget::New(key) = target else {
-                        return None;
-                    };
-                    (needed[positions[key]] > 0).then_some((alias, key))
-                })
-                .expect("residual in-degree requires a residual binding");
-            path.push(CycleEdge {
-                consumer: consumer.clone(),
-                alias: alias.clone(),
-                provider: provider.clone(),
-            });
-            current = positions[provider];
-        }
-    }
-    Ok(order)
 }

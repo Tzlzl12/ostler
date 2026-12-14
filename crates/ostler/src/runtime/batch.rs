@@ -30,7 +30,7 @@ impl BatchKey {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum BindingTarget {
     Existing(InstanceId),
     New(BatchKey),
@@ -43,6 +43,18 @@ pub struct InstanceSpec {
 }
 
 impl InstanceSpec {
+    pub fn component(&self) -> &Component {
+        &self.component
+    }
+    pub fn label(&self) -> Option<&Label> {
+        self.label.as_ref()
+    }
+    pub fn bindings(&self) -> impl ExactSizeIterator<Item = (&str, &BindingTarget)> {
+        self.bindings
+            .iter()
+            .map(|(alias, target)| (alias.as_ref(), target))
+    }
+
     pub fn new(component: &Component) -> Self {
         Self {
             component: component.clone(),
@@ -74,6 +86,10 @@ impl InstanceSpec {
 #[derive(Debug, Default)]
 pub struct ActivationBatch(pub(super) Vec<(BatchKey, InstanceSpec)>);
 impl ActivationBatch {
+    pub fn members(&self) -> impl ExactSizeIterator<Item = (&BatchKey, &InstanceSpec)> {
+        self.0.iter().map(|(key, spec)| (key, spec))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -130,7 +146,7 @@ impl ActivationBatch {
     }
 }
 
-pub(super) fn descriptor_weight(desc: &PluginDescriptor) -> Result<usize, Rejection> {
+pub(crate) fn descriptor_weight(desc: &PluginDescriptor) -> Result<usize, Rejection> {
     let mut n = 0usize;
     let mut charge = |bytes| {
         n = n

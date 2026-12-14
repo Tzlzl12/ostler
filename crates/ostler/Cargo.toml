@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "A capability-oriented host for runtime-loaded WebAssembly plugins"
 
 [features]
+assembly = []
 default = ["compiled-policy"]
 compiled-policy = ["dep:kernel-policy-macros"]
 packaging = ["dep:wit-component", "dep:tempfile", "dep:rustix", "dep:windows-sys"]

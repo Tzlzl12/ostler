@@ -15,7 +15,7 @@ struct Inner {
 
 /// Logical bytes, independent of Rust layout. Charge one fixed unit for
 /// the envelope and each explicit identity, reference or structural item.
-pub(super) const UNIT: usize = 64;
+pub(crate) const UNIT: usize = 64;
 
 pub(super) fn command_weight(items: usize, fields: &[usize]) -> Result<usize, Rejection> {
     let fixed = items

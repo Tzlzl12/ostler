@@ -3,6 +3,9 @@
 mod admission;
 mod batch;
 mod driver;
+pub(crate) mod graph;
+#[cfg(feature = "assembly")]
+pub(crate) use {admission::UNIT, batch::descriptor_weight};
 mod event;
 mod limits;
 mod native;

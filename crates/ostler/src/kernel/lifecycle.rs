@@ -17,8 +17,8 @@ use super::{
 use crate::{
     ActivationInstance, ActivationSite, BindingTarget, CleanupFailure, Error, InstanceId,
     InstanceSpec, Limits, Operation, Result,
-    assembly::{ManifestNode, validate_manifest_graph},
     component::{Guest, Invocation},
+    kernel_assembly::{ManifestNode, validate_manifest_graph},
     observation::ObservationContext,
     operation::Completion,
 };

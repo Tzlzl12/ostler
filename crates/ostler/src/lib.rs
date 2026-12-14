@@ -17,7 +17,9 @@
 //! Business identity and exact versions live in manifests. WIT describes only
 //! the fixed transport; the host does not decode unknown business payloads.
 
-mod assembly;
+#[cfg(feature = "assembly")]
+#[path = "assembly_astra/mod.rs"]
+pub mod assembly;
 #[cfg(feature = "client-generation")]
 mod client_generation;
 mod component;
@@ -25,6 +27,8 @@ mod config;
 mod engine;
 mod error;
 mod kernel;
+#[path = "assembly/mod.rs"]
+mod kernel_assembly;
 mod limits;
 mod manifest;
 mod observation;
@@ -35,11 +39,6 @@ mod profiler;
 pub mod runtime;
 pub use runtime::{Driver, Instance, Runtime};
 
-pub use assembly::{
-    AssemblyError, AssemblyPlan, AssemblyRequest, BindingReason, EnabledPlugins, InstanceCandidate,
-    InstanceStopResult, PlannedInstance, PluginSource, ProviderAmbiguity, ProviderCandidate,
-    ProviderChoice, ResolvedBinding, StopReport,
-};
 #[cfg(feature = "client-generation")]
 pub use client_generation::{ClientGenerationError, generate_guest_client, generate_host_client};
 pub use config::{KernelBuilder, RuntimeConfig, RuntimeInstance};
@@ -53,6 +52,11 @@ pub use error::{
 pub use kernel::{
     ArtifactCompiler, ArtifactId, CapabilityHandle, CompiledArtifact, HostClient, HostProvider,
     InstanceId, InstanceSnapshot, Kernel, Phase, Termination,
+};
+pub use kernel_assembly::{
+    AssemblyError, AssemblyPlan, AssemblyRequest, BindingReason, EnabledPlugins, InstanceCandidate,
+    InstanceStopResult, PlannedInstance, PluginSource, ProviderAmbiguity, ProviderCandidate,
+    ProviderChoice, ResolvedBinding, StopReport,
 };
 pub use limits::{LimitAllowance, LimitOverrides, Limits};
 pub use manifest::{
