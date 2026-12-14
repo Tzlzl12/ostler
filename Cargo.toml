@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ostler-sdk",
+    "crates/ostler-sdk/tests/host_guest",
     "crates/ostler-sdk-macros",
     "crates/contract",
     "crates/build",
@@ -11,7 +12,7 @@ members = [
     "crates/policy-macros",
 ]
 default-members = ["crates/ostler"]
-exclude = ["crates/ostler/examples/plugins"]
+exclude = ["crates/ostler/examples/plugins", "crates/ostler/tests/astra_sdk"]
 resolver = "3"
 
 [workspace.package]
@@ -22,6 +23,7 @@ rust-version = "1.97"
 [workspace.dependencies]
 ostler-contract = { path = "crates/contract" }
 ostler-build = { path = "crates/build" }
+ostler-sdk = { path = "crates/ostler-sdk" }
 ostler-sdk-macros = { path = "crates/ostler-sdk-macros" }
 futures = "0.3"
 kernel-policy-macros = { version = "0.1.0", path = "crates/policy-macros" }

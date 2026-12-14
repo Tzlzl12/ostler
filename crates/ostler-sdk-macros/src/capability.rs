@@ -3,8 +3,47 @@ use ostler_contract::{ContractLimits, ExportDecl, PluginContract};
 use quote::{format_ident, quote};
 use syn::{
     FnArg, GenericArgument, ItemTrait, LitStr, Path, PathArguments, ReturnType, TraitItem, Type,
-    ext::IdentExt, parse::Parser, visit::Visit,
+    ext::IdentExt, parse::Parser, visit::Visit, visit_mut::VisitMut,
 };
+
+// Generated methods live two modules below the authored trait. Adjust only
+// the copied syntax, including nested type arguments and array lengths.
+struct MethodScope;
+
+impl VisitMut for MethodScope {
+    // The split in <T as path::Trait>::Item moves with the trait prefix.
+    fn visit_type_path_mut(&mut self, ty: &mut syn::TypePath) {
+        let before = ty.path.segments.len();
+        syn::visit_mut::visit_type_path_mut(self, ty);
+        if let Some(qself) = &mut ty.qself {
+            qself.position += ty.path.segments.len() - before;
+        }
+    }
+
+    fn visit_expr_path_mut(&mut self, expr: &mut syn::ExprPath) {
+        let before = expr.path.segments.len();
+        syn::visit_mut::visit_expr_path_mut(self, expr);
+        if let Some(qself) = &mut expr.qself {
+            qself.position += expr.path.segments.len() - before;
+        }
+    }
+
+    fn visit_path_mut(&mut self, path: &mut Path) {
+        syn::visit_mut::visit_path_mut(self, path);
+        let Some(first) = path.segments.first_mut() else {
+            return;
+        };
+        let parent = syn::Ident::new("super", first.ident.span());
+        if first.ident == "self" {
+            first.ident = parent.clone();
+        } else if first.ident == "super" {
+            path.segments.insert(0, parent.clone().into());
+        } else {
+            return;
+        }
+        path.segments.insert(0, parent.into());
+    }
+}
 
 struct Owned(bool);
 
@@ -58,12 +97,13 @@ pub fn expand(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
         Ok(())
     })
     .parse2(args)?;
-    let (Some(name), Some(version), Some(codec)) = (name, version, codec) else {
+    let (Some(name), Some(version), Some(mut codec)) = (name, version, codec) else {
         return Err(syn::Error::new_spanned(
             interface.ident,
             "expected name, version and codec",
         ));
     };
+    MethodScope.visit_path_mut(&mut codec);
     let ident = &interface.ident;
     let vis = &interface.vis;
     let module = api(ident);
@@ -78,8 +118,10 @@ pub fn expand(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
         ));
     }
     let mut methods = Vec::new();
+    let mut permissions = Tokens::new();
     let mut clients = Tokens::new();
     let mut arms = Tokens::new();
+    let mut host_methods = Tokens::new();
     for item in &mut interface.items {
         let TraitItem::Fn(function) = item else {
             return Err(syn::Error::new_spanned(
@@ -87,7 +129,9 @@ pub fn expand(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
                 "expected a capability method",
             ));
         };
-        let sig = &function.sig;
+        let mut generated = function.sig.clone();
+        MethodScope.visit_signature_mut(&mut generated);
+        let sig = &generated;
         let method = &sig.ident;
         if sig.constness.is_some()
             || sig.asyncness.is_some()
@@ -147,20 +191,29 @@ pub fn expand(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
         let args: Vec<_> = (0..types.len()).map(|n| format_ident!("arg_{n}")).collect();
         let allow = permission(method);
         let constant = wire(method);
-        clients.extend(quote! {
+        permissions.extend(quote! {
             #[allow(non_camel_case_types)]
             pub trait #allow {}
             #[allow(non_upper_case_globals)]
             pub const #constant: &str = #wire_name;
-            impl<__Alias: ::ostler_sdk::glue::Alias + #allow> Client<__Alias> {
+        });
+        clients.extend(quote! {
+            impl<__Alias: ::ostler_sdk::glue::Alias + super::#allow> super::Client<__Alias> {
                 pub fn #method(&self, #(#args: #types),*) -> ::std::result::Result<#ok, ::ostler_sdk::TypedCallError<#error>> {
-                    ::ostler_sdk::glue::invoke::<#codec, _, _, _>(__Alias::NAME, #constant, (#(#args,)*))
+                    ::ostler_sdk::glue::invoke::<#codec, _, _, _>(__Alias::NAME, super::#constant, (#(#args,)*))
                 }
+            }
+        });
+        host_methods.extend(quote! {
+            pub async fn #method(&self, #(#args: #types),*)
+                -> ::std::result::Result<#ok, ::ostler_sdk::host::TypedCallError<#error>>
+            {
+                self.0.invoke::<#codec, _, _, _>(super::#constant, (#(#args,)*)).await
             }
         });
         arms.extend(quote! {
             #wire_name => ::ostler_sdk::glue::dispatch::<#codec, (#(#types,)*), #ok, #error>(
-                payload, |(#(#args,)*)| <__State as super::#ident>::#method(state, #(#args),*)
+                payload, |(#(#args,)*)| <__State as super::super::#ident>::#method(state, #(#args),*)
             ),
         });
     }
@@ -189,8 +242,6 @@ pub fn expand(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
         #interface
         #[allow(non_snake_case)]
         #vis mod #module {
-            #[allow(unused_imports)]
-            use super::*;
             pub const NAME: &str = #name;
             pub const VERSION: &str = #version;
             pub const IDENTITY: &str = #identity;
@@ -201,13 +252,55 @@ pub fn expand(args: Tokens, item: Tokens) -> syn::Result<Tokens> {
                     ::ostler_sdk::is_bound(A::NAME)
                 }
             }
-            #clients
-            pub fn dispatch<__State: super::#ident>(state: &mut __State, method: &str, payload: &[u8])
-                -> ::std::result::Result<Vec<u8>, ::ostler_sdk::GuestError>
-            {
-                match method {
-                    #arms
-                    _ => Err(::ostler_sdk::GuestError::MethodDenied),
+            #permissions
+            ::ostler_sdk::__ostler_host! {
+                #[derive(Clone, Debug)]
+                pub struct HostClient(::ostler_sdk::host::Client);
+
+                pub fn client(instance: &::ostler_sdk::host::Instance)
+                    -> ::std::result::Result<HostClient, ::ostler_sdk::host::ClientError>
+                {
+                    ::ostler_sdk::host::Client::bind(instance, NAME, VERSION, &[#(#methods),*])
+                        .map(HostClient)
+                }
+
+                pub fn export() -> ::ostler_sdk::host::ExportDecl {
+                    ::ostler_sdk::host::ExportDecl {
+                        name: NAME.into(), version: VERSION.into(),
+                        methods: ::std::vec![#(#methods.into()),*],
+                    }
+                }
+
+                pub fn dispatch_native<__State: super::#ident>(
+                    state: &mut __State, request: &::ostler_sdk::host::ProviderRequest<'_>,
+                ) -> ::std::result::Result<
+                    ::ostler_sdk::host::ProviderResult<::std::vec::Vec<u8>>,
+                    ::ostler_sdk::host::DispatchError,
+                > {
+                    ::ostler_sdk::host::dispatch(NAME, VERSION, request, ||
+                        dispatch(state, request.method, request.payload)
+                    )
+                }
+            }
+            // Keep business type lookup separate from generated Client and
+            // HostClient names, even when a downstream crate enables host.
+            pub use __methods::dispatch;
+            mod __methods {
+                #[allow(unused_imports)]
+                use super::super::*;
+                #clients
+                ::ostler_sdk::__ostler_host! {
+                    impl super::HostClient {
+                        #host_methods
+                    }
+                }
+                pub fn dispatch<__State: super::super::#ident>(state: &mut __State, method: &str, payload: &[u8])
+                    -> ::std::result::Result<::std::vec::Vec<u8>, ::ostler_sdk::GuestError>
+                {
+                    match method {
+                        #arms
+                        _ => Err(::ostler_sdk::GuestError::MethodDenied),
+                    }
                 }
             }
         }

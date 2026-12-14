@@ -1,0 +1,17 @@
+[package]
+name = "astra-host-guest-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[test]]
+name = "host_guest"
+path = "host_guest.rs"
+
+[dev-dependencies]
+api = { path = "../../../ostler/tests/astra_sdk/api" }
+futures.workspace = true
+ostler = { path = "../../../ostler", default-features = false }
+ostler-build.workspace = true
+ostler-sdk = { path = "../..", features = ["host"] }

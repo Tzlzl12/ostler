@@ -1,4 +1,6 @@
-//! Guest-side, synchronous access to the fixed Ostler component ABI.
+//! Synchronous Guest access to the fixed ABI and optional typed host clients.
+//! Enable the `host` feature in the native application to generate async
+//! clients and Native dispatch from the same capability declarations.
 //! Capability methods encode their arguments as an ordered tuple, including
 //! unit for no arguments. Successful and application replies encode one value.
 
@@ -11,18 +13,18 @@ pub mod bindings {
     });
 }
 
-use bindings::kernel::plugin::host;
-pub use host::CallError as GuestError;
+use bindings::kernel::plugin::host as guest_host;
+pub use guest_host::CallError as GuestError;
 pub use ostler_sdk_macros::{capability, export_plugin};
 
 /// Query the fixed binding, including a bound target that has since failed.
 pub fn is_bound(alias: &str) -> Result<bool, GuestError> {
-    host::is_bound(alias)
+    guest_host::is_bound(alias)
 }
 
 /// Dispatch on the caller's declared alias. The host enforces the method list.
 pub fn call_raw(alias: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, GuestError> {
-    host::call(alias, method, payload)
+    guest_host::call(alias, method, payload)
 }
 
 /// Each store constructs its own state. A failed init hook still permits stop.
@@ -74,3 +76,23 @@ impl<T: serde::Serialize + serde::de::DeserializeOwned> Codec<T> for Json {
 
 #[doc(hidden)]
 pub mod glue;
+
+/// Typed clients over the same Instance calls used by dynamic hosts.
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+pub mod host;
+
+// Evaluate the feature in the SDK, never in the unrelated interface crate.
+// The same capability source can be compiled in separate host and Guest graphs.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+macro_rules! __ostler_host {
+    ($($item:item)*) => { $($item)* };
+}
+
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(all(feature = "host", not(target_arch = "wasm32"))))]
+macro_rules! __ostler_host {
+    ($($item:item)*) => {};
+}

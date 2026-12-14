@@ -14,6 +14,9 @@ mod plugin;
 /// The generated client reserves `is_bound` for binding queries. To expose a
 /// business operation with that wire name, use `#[wire("is_bound")]` on a
 /// differently named method.
+/// With the SDK's host feature a trait named `Store` also generates
+/// `StoreApi::client(&instance)`, `StoreApi::export()` and
+/// `StoreApi::dispatch_native(state, &request)`.
 #[proc_macro_attribute]
 pub fn capability(args: TokenStream, item: TokenStream) -> TokenStream {
     capability::expand(args.into(), item.into())
